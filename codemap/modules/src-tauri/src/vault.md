@@ -25,7 +25,7 @@ file src-tauri/src/vault/mod.rs rust L26 module src-tauri/src/vault in2 t1 | Vau
 file src-tauri/src/vault/parsing.rs rust L3606 module src-tauri/src/vault in4 t5 t:inline | Markdown parsing primitives for the canonical `NoteEntry`.
 file src-tauri/src/vault/task.rs rust L306 module src-tauri/src/vault in4 t8 t:inline | Task data types and IPC structs for the Tasks/Tags Phase 7 work.
 file src-tauri/src/vault/task_lines.rs rust L403 module src-tauri/src/vault in1 t1 | Guarded edits of task lines located by their `🆔 td-…` anchor plus the line the caller expects there, never by line number (todoist-bisync design rule 12).
-file src-tauri/src/vault/watcher.rs rust L800 module src-tauri/src/vault in2 t1 t:inline | Native Rust file watcher (Phase 9).
+file src-tauri/src/vault/watcher.rs rust L837 module src-tauri/src/vault in2 t1 t:inline | Native Rust file watcher (Phase 9).
 ## public
 sym src-tauri/src/vault/entry.rs:54 struct OutgoingLink L13 dto:OutgoingLink | One outgoing wikilink already resolved against the `VaultIndex` — returned by `get_outgoing_links_v2` to the `OutgoingLinksPanel`.
 sym src-tauri/src/vault/entry.rs:80 struct NoteRecord L26 dto:NoteRecord | One per-note record returned by `get_all_property_records` — the projection consumed by the TS `collection.service` / kb-api.
@@ -71,8 +71,8 @@ sym src-tauri/src/vault/task_lines.rs:164 enum TaskLineEditOutcome L6 | Result o
 sym src-tauri/src/vault/task_lines.rs:184 fn apply_task_line_edits(content: &str, edits: &TaskLineEdits) -> Result<TaskLineEditOutcome, String> L74 | Applies `edits` to `content`.
 sym src-tauri/src/vault/watcher.rs:41 struct VaultFilesChangedPayload L3 dto:VaultFilesChangedPayload | Payload emitted with `vault-files-changed`.
 sym src-tauri/src/vault/watcher.rs:159 type VaultWatcherState L1 | App-managed watcher state: `Option<VaultWatcher>` behind a `Mutex`.
-sym src-tauri/src/vault/watcher.rs:318 fn replace_watcher(state: &VaultWatcherState, path: &str, on_change: F) -> Result<(), String> L15 | Starts (or replaces) the watcher held in `state`, rooted at `path`.
-sym src-tauri/src/vault/watcher.rs:337 fn stop_watcher(state: &VaultWatcherState) -> Result<(), String> L9 | Stops the watcher held in `state` (if any) and joins its bridge thread, so no emit reaches the callback after this returns.
+sym src-tauri/src/vault/watcher.rs:328 fn replace_watcher(state: &VaultWatcherState, path: &str, on_change: F) -> Result<(), String> L15 | Starts (or replaces) the watcher held in `state`, rooted at `path`.
+sym src-tauri/src/vault/watcher.rs:347 fn stop_watcher(state: &VaultWatcherState) -> Result<(), String> L9 | Stops the watcher held in `state` (if any) and joins its bridge thread, so no emit reaches the callback after this returns.
 ## effects
 fx-count rust-fs.File::create 1
 fx-count rust-fs.create_dir_all 1
