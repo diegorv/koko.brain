@@ -163,7 +163,8 @@ pub type VaultWatcherState = Mutex<Option<VaultWatcher>>;
 /// `stop_rx`. Calls `on_emit` once per debounced burst with the filtered
 /// path list. Returns when `event_rx` disconnects OR `stop_rx` fires.
 ///
-/// `vault_prefix` MUST end with `/`. The hidden-dir and `write_atomic`
+/// `vault_prefix` MUST end with `/`. Paths not strictly inside the vault
+/// (the vault root itself included) and the hidden-dir and `write_atomic`
 /// temp-file filters are applied before paths enter the buffer.
 pub fn run_debounce_loop<F>(
 	event_rx: mpsc::Receiver<String>,
@@ -208,7 +209,16 @@ pub fn run_debounce_loop<F>(
 
 		match event_rx.recv_timeout(wait) {
 			Ok(path) => {
-				if !is_inside_hidden_dir(&path, &vault_prefix) && !is_write_atomic_temp(&path) {
+				// Only paths strictly inside the vault. macOS FSEvents reports
+				// the vault root alone when only hidden content under it
+				// changed (mod data in `.kokobrain/`), and notify 9 reports it
+				// when the root is renamed or removed; the root never starts
+				// with `vault_prefix`, so it would otherwise reach the
+				// frontend and force a full rebuild.
+				if path.starts_with(&vault_prefix)
+					&& !is_inside_hidden_dir(&path, &vault_prefix)
+					&& !is_write_atomic_temp(&path)
+				{
 					buffer.insert(path);
 					last_event = Instant::now();
 				}
@@ -566,6 +576,33 @@ mod tests {
 			.expect("expected emit");
 		assert_eq!(emitted, vec!["/v/note.md".to_string()]);
 		handle.join().unwrap();
+	}
+
+	#[test]
+	fn debounce_drops_vault_root_and_outside_paths() {
+		// FSEvents reports the vault root itself when only hidden content
+		// under it changed, and notify 9 reports it again when the root is
+		// renamed or removed. Neither names a vault file.
+		let (event_tx, event_rx) = mpsc::channel::<String>();
+		let (_stop_tx, stop_rx) = mpsc::channel::<()>();
+		let (emit_tx, emit_rx) = mpsc::channel::<Vec<String>>();
+
+		let handle = thread::spawn(move || {
+			run_debounce_loop(event_rx, stop_rx, "/v/".to_string(), move |paths| {
+				let _ = emit_tx.send(paths);
+			});
+		});
+
+		event_tx.send("/v".to_string()).unwrap();
+		event_tx.send("/v/.kokobrain/mods/habits/data.json".to_string()).unwrap();
+		event_tx.send("/elsewhere/note.md".to_string()).unwrap();
+		drop(event_tx);
+
+		handle.join().unwrap();
+		assert!(
+			emit_rx.try_recv().is_err(),
+			"vault root or outside path reached the emit"
+		);
 	}
 
 	#[test]
