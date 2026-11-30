@@ -1,6 +1,7 @@
 <script lang="ts">
 	import type { PropertyConfig } from '../collection.types';
 	import type { FormulaEntry } from './toolbar.types';
+	import { columnLabel } from '../collection.logic';
 	import { toggleColumn } from './properties.logic';
 	import {
 		addFormulaEntry,
@@ -53,7 +54,7 @@
 	});
 
 	function getDisplayName(column: string): string {
-		return propertyConfigs[column]?.displayName ?? column;
+		return columnLabel(column, propertyConfigs);
 	}
 
 	let scrollContainer = $state<HTMLDivElement | null>(null);
@@ -73,14 +74,14 @@
 
 <div bind:this={scrollContainer} class="flex max-h-[300px] flex-col gap-1 overflow-y-auto">
 	{#if columnGroups.file.length > 0}
-		<p class="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground/60">File</p>
+		<p class="section-label">File</p>
 		{#each columnGroups.file as col}
-			<label class="flex cursor-pointer items-center gap-2 rounded px-1 py-0.5 text-xs hover:bg-accent">
+			<label class="flex cursor-pointer items-center gap-2 rounded-xs px-1 py-0.5 text-xs hover:bg-accent">
 				<input
 					type="checkbox"
 					checked={visibleColumns.includes(col)}
 					onchange={(e) => handleToggle(col, e.currentTarget.checked)}
-					class="size-3.5 rounded border-input accent-primary"
+					class="size-3.5 rounded-xs border-input accent-primary"
 				/>
 				{getDisplayName(col)}
 			</label>
@@ -91,14 +92,14 @@
 		{#if columnGroups.file.length > 0}
 			<div class="my-1 h-px bg-border"></div>
 		{/if}
-		<p class="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground/60">Note</p>
+		<p class="section-label">Note</p>
 		{#each columnGroups.note as col}
-			<label class="flex cursor-pointer items-center gap-2 rounded px-1 py-0.5 text-xs hover:bg-accent">
+			<label class="flex cursor-pointer items-center gap-2 rounded-xs px-1 py-0.5 text-xs hover:bg-accent">
 				<input
 					type="checkbox"
 					checked={visibleColumns.includes(col)}
 					onchange={(e) => handleToggle(col, e.currentTarget.checked)}
-					class="size-3.5 rounded border-input accent-primary"
+					class="size-3.5 rounded-xs border-input accent-primary"
 				/>
 				{getDisplayName(col)}
 			</label>
@@ -109,7 +110,7 @@
 		{#if columnGroups.file.length > 0 || columnGroups.note.length > 0}
 			<div class="my-1 h-px bg-border"></div>
 		{/if}
-		<p class="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground/60">
+		<p class="section-label">
 			Formula
 		</p>
 		{#each formulaEntries as entry (entry.id)}
@@ -122,23 +123,23 @@
 					onRemove={() => onFormulasChange(removeFormulaEntry(formulaEntries, entry.id))}
 				/>
 			{:else}
-				<div class="flex items-center gap-2 rounded px-1 py-0.5 text-xs hover:bg-accent">
+				<div class="flex items-center gap-2 rounded-xs px-1 py-0.5 text-xs hover:bg-accent">
 					<input
 						type="checkbox"
 						checked={visibleColumns.includes(`formula.${entry.name}`)}
 						onchange={(e) => handleToggle(`formula.${entry.name}`, e.currentTarget.checked)}
-						class="size-3.5 rounded border-input accent-primary"
+						class="size-3.5 rounded-xs border-input accent-primary"
 					/>
 					<span class="flex-1 truncate">{entry.name || '(unnamed)'}</span>
 					<button
-						class="text-muted-foreground/50 hover:text-foreground"
+						class="text-muted-foreground hover:text-foreground"
 						onclick={() =>
 							onFormulasChange(setFormulaEditing(formulaEntries, entry.id))}
 					>
 						<Pencil class="size-3" />
 					</button>
 					<button
-						class="text-muted-foreground/50 hover:text-destructive"
+						class="text-muted-foreground hover:text-destructive"
 						onclick={() =>
 							onFormulasChange(removeFormulaEntry(formulaEntries, entry.id))}
 					>

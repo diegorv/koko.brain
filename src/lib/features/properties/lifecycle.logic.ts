@@ -1,4 +1,4 @@
-import type { Property } from './properties.types';
+import type { Property } from '#lib/core/frontmatter/properties.types.js';
 
 /** Lifecycle state derived from frontmatter flags. */
 export type LifecycleState = 'inbox' | 'organized' | 'archived';
@@ -7,15 +7,22 @@ export type LifecycleState = 'inbox' | 'organized' | 'archived';
 export function getLifecycleState(properties: Property[]): LifecycleState {
 	const archived = properties.find((p) => p.key === '_archived');
 	if (archived?.value === true) return 'archived';
-	const organized = properties.find((p) => p.key === '_organized');
-	if (organized?.value === true) return 'organized';
-	return 'inbox';
+	return isOrganized(properties) ? 'organized' : 'inbox';
 }
 
 /** Returns whether the note is a favorite. */
 export function isFavorite(properties: Property[]): boolean {
 	const fav = properties.find((p) => p.key === '_favorite');
 	return fav?.value === true;
+}
+
+/**
+ * Returns whether the note is organized, whatever its archive state. Only a
+ * boolean `_organized: false` is not organized; a missing key or a non-boolean
+ * value reads as organized, as in the Rust index (`NoteEntry.organized`).
+ */
+export function isOrganized(properties: Property[]): boolean {
+	return properties.find((p) => p.key === '_organized')?.value !== false;
 }
 
 /**
@@ -35,23 +42,12 @@ export function setBooleanFlag(
 }
 
 /**
- * Removes a boolean flag from properties (when setting to default/false
- * and we prefer to not clutter frontmatter).
- */
-export function removeBooleanFlag(properties: Property[], key: string): Property[] {
-	return properties.filter((p) => p.key !== key);
-}
-
-/**
- * Toggles the organized state. When marking organized, also removes
- * archived flag if present.
+ * Sets the organized flag. `_archived` is left as-is: restoring an archived
+ * note is its own action, so a Cmd+E slip cannot unarchive a note (and fire
+ * its type's unarchive auto-organize).
  */
 export function toggleOrganized(properties: Property[], organized: boolean): Property[] {
-	let result = setBooleanFlag(properties, '_organized', organized);
-	if (organized) {
-		result = removeBooleanFlag(result, '_archived');
-	}
-	return result;
+	return setBooleanFlag(properties, '_organized', organized);
 }
 
 /**

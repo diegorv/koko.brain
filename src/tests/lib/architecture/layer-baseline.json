@@ -1,0 +1,5 @@
+[
+	"src/lib/utils/app-channel.ts -> src/lib/core/settings/settings.types.ts",
+	"src/lib/utils/debug.ts -> src/lib/core/settings/sentry.service.ts",
+	"src/lib/utils/debug.ts -> src/lib/core/settings/settings.store.svelte.ts"
+]

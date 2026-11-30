@@ -135,6 +135,23 @@
       ]
     },
     {
+      "identifier": "fs:allow-stat",
+      "allow": [
+        {
+          "path": "$DOCUMENT/kokobrain-vaults/**"
+        },
+        {
+          "path": "$DOCUMENT/kokobrain-vaults/**/.kokobrain/**"
+        },
+        {
+          "path": "$HOME/kokobrain-vaults/**"
+        },
+        {
+          "path": "$HOME/kokobrain-vaults/**/.kokobrain/**"
+        }
+      ]
+    },
+    {
       "identifier": "fs:allow-remove",
       "allow": [
         {
@@ -225,6 +242,9 @@
       "allow": [
         {
           "url": "https://api.todoist.com/**"
+        },
+        {
+          "url": "https://raw.githubusercontent.com/diegorv/koko.brain-themes/**"
         }
       ]
     },
@@ -233,6 +253,9 @@
       "allow": [
         {
           "url": "https://api.todoist.com/**"
+        },
+        {
+          "url": "https://raw.githubusercontent.com/diegorv/koko.brain-themes/**"
         }
       ]
     },
@@ -241,6 +264,9 @@
       "allow": [
         {
           "url": "https://api.todoist.com/**"
+        },
+        {
+          "url": "https://raw.githubusercontent.com/diegorv/koko.brain-themes/**"
         }
       ]
     },
@@ -249,6 +275,9 @@
       "allow": [
         {
           "url": "https://api.todoist.com/**"
+        },
+        {
+          "url": "https://raw.githubusercontent.com/diegorv/koko.brain-themes/**"
         }
       ]
     },

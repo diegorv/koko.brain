@@ -107,6 +107,16 @@ describe('parseCalloutHeader', () => {
 		expect(result!.title).toBe('Deep');
 	});
 
+	it('keeps the full title when the header has trailing spaces', () => {
+		const text = '> [!note] Title   ';
+		const result = parseCalloutHeader(text, 10);
+		expect(result).not.toBeNull();
+		expect(result!.title).toBe('Title');
+		expect(result!.markerTo).toBe(10 + '> [!note] '.length);
+		expect(result!.titleFrom).toBe(10 + text.indexOf('Title'));
+		expect(result!.titleTo).toBe(10 + text.indexOf('Title') + 'Title'.length);
+	});
+
 	it('detects all standard callout types', () => {
 		const types = ['note', 'tip', 'important', 'warning', 'caution', 'abstract', 'info', 'todo',
 			'success', 'check', 'done', 'question', 'help', 'faq', 'failure', 'fail', 'missing',
@@ -194,5 +204,22 @@ describe('findAllCallouts', () => {
 		expect(callouts).toHaveLength(2);
 		expect(callouts[0].header.type).toBe('note');
 		expect(callouts[1].header.type).toBe('warning');
+	});
+
+	it('detects a callout nested in another callout', () => {
+		const state = createMarkdownState('> [!warning] Outer\n> > [!note] Inner\n> > body');
+		const callouts = findAllCallouts(state);
+		expect(callouts.map((c) => [c.header.type, c.startLine, c.endLine])).toEqual([
+			['warning', 1, 3],
+			['note', 2, 3],
+		]);
+	});
+
+	it('reports a `> > [!type]` header once, as the inner blockquote, when both start on it', () => {
+		const state = createMarkdownState('> > [!tip] X\n> > body\n>\n> tail');
+		const callouts = findAllCallouts(state);
+		expect(callouts).toHaveLength(1);
+		// The outer plain quote runs on to `> tail`; the callout stops at `> > body`
+		expect(callouts[0]).toMatchObject({ from: 2, startLine: 1, endLine: 2 });
 	});
 });

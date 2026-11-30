@@ -1,40 +1,33 @@
 # File Explorer
 
-The file explorer is the left sidebar that displays every file and folder in your vault, giving you a quick way to navigate, organize, and manage your notes.
+Kokobrain's left side is the rail (see [Getting Started > The Rail](01-getting-started.md#the-rail)). Its **Files** item (the folder icon) opens the Files navigator: your vault's folders, next to the note list that shows the files of the folder you pick.
 
-![File explorer overview](screenshots/file-explorer.png)
+## The Files Navigator
 
-## Overview
+Click **Files** in the rail. Two columns open between the rail and the editor:
 
-The file explorer header contains two elements:
+- **The navigator** lists the vault root, then its folders. It shows folders only, never files; hidden folders (names starting with `.`, such as `.kokobrain`) are left out. Click a folder's arrow to expand or collapse it. Kokobrain remembers which folders you expanded. A number at the right of a folder is how many files it holds directly (its subfolders' files and hidden files not counted), the same number its note list shows; an empty folder shows none. The system folder and the templates folder (Settings > Files & Folders > System folder and Templates folder) are listed after your other top-level folders, with their names greyed out, and so are their subfolders. Other folders whose names start with `_`, such as `_notes`, are your folders and look like any other. A setting left blank leaves that folder alone.
+- **The note list** shows the picked folder's own files, of every kind: notes, canvases, views, PDFs and images. Files in subfolders are not listed; pick the subfolder to see them. Archived notes stay listed, and so do the files of the system folder (Settings > Files & Folders > System folder), which the rail's other lists leave out. The header names the folder, and the line under it reads `in <folder>/` (or `in the vault root`). A note's second line shows when it was last changed (`2h ago`); other files show their kind (`Canvas`, `Kanban`, `PDF`).
 
-- **Daily Note** — Opens today's daily note, creating it if it doesn't exist yet.
-- **Sidebar Mode Toggle** — Three icons that switch the left sidebar between **Type View**, **File Explorer**, and **Calendar**.
+Click a row to open the file in the editor. Kokobrain remembers the folder you picked, and opens on it after a restart. If that folder no longer exists, the rail opens on **Today** instead.
 
-Below the header, the file tree displays all files and folders in the vault. At the bottom of the sidebar, the name of the currently open vault is displayed.
+From the keyboard, the note list (this one and every list the rail fills) is one Tab stop: **Tab** lands on one row and the next **Tab** leaves the list. **Up** and **Down** move between rows, **Home** and **End** go to the first and the last, and **Enter** opens the focused row. Group headers and the Today sections (such as My people) are skipped by the arrows; their buttons stay in the Tab order. With the list search open, **Down** in the search field moves to the first row and **Up** on the first row goes back to the field. When the focused row leaves the list (archived, organized or moved), focus moves to the next row.
+
+`Cmd+1` hides the navigator and the note list, `Cmd+2` shows them again, and `Cmd+Shift+B` toggles them. Clicking a rail item also shows them again. The rail itself never hides.
 
 ## Creating Files and Folders
 
-There are two ways to create new items:
-
-1. **Right-click menu** — Right-click any file, folder, or empty area in the explorer and choose "New File", "New Folder", "New Canvas", "New Kanban Board", or "New Collection".
-2. **Command Palette** — Press `Cmd+P`, then type "New File", "New Folder", "New Canvas", or "New Kanban Board".
-
-New items are created inside the currently selected folder. If nothing is selected, they are placed at the vault root.
-
-After creating an item, an inline text field appears. Type a name and press **Enter** to confirm.
+- The **+** (New here) button in the note list header creates `Untitled.md` in the picked folder and opens it.
+- The **+** (New in folder) button in the Files navigator header opens a menu headed **Create in \<folder\>/** (or **Create in the vault root**) with the same create items as the folder's right-click menu. They create in the picked folder, or at the vault root when the vault is picked. Hover the **+** to see where it creates.
+- **Right-click a folder** in the navigator, or the empty space below the folders (the vault root), and choose **New note**, **New canvas**, **New table**, **New kanban board**, **New view** or **New folder**. The item is created inside that folder. If the name is taken, Kokobrain adds a number (for example `Untitled 1.md`). **New table** creates `Untitled.view`, a table that opens in the editor and is not listed in Views until you choose **Show in Views** on its row (see [View Files](25-types-and-relationships.md#creating-a-view)). **New view** first asks for the view's name and filters (see [View Files](25-types-and-relationships.md#creating-a-view)); the rail then switches to the Types navigator with the new view picked. A new folder starts in rename mode.
+- **Command Palette**: press `Cmd+P`, then type "New note", "New folder", "New canvas", or "New kanban board". From the Command Palette, new items are always created at the vault root.
 
 ## Renaming Files and Folders
 
-There are three ways to start a rename:
+- **A note or file**: right-click its row in the note list and choose **Rename**, or press **F2** while the row has focus. An inline field opens in the row.
+- **A folder**: right-click it in the navigator and choose **Rename**. If the folder was picked, it stays picked under its new name, and stays expanded.
 
-1. **Double-click** the file name (files only — folders must be renamed via the context menu or F2).
-2. Press **F2** while the item is selected.
-3. **Right-click** the item and choose "Rename".
-
-An inline input field appears with the current name pre-selected. For files, the `.md` extension is excluded from the selection so you can quickly type a new name without accidentally removing the extension.
-
-Press **Enter** to confirm or **Escape** to cancel.
+Press **Enter** to confirm or **Escape** to cancel. In the note list, focus goes back to the row, and a renamed row keeps it under its new name.
 
 ### Automatic wikilink updates on rename
 
@@ -54,45 +47,55 @@ Matching is case-insensitive, so `[[old note]]` is updated even when the file is
 
 ## Moving Files and Folders (Drag and Drop)
 
-Drag any file or folder and drop it onto a target folder to move it.
-
-When you drag an item over a collapsed folder, it automatically expands after a short delay (600 ms) so you can drop into subfolders without having to expand them first.
-
-You can also drop items onto the root area below all files to move them to the vault root.
+Drag a row from the note list, or a folder from the navigator, and drop it onto a folder in the navigator to move it there. Drop it on the vault root row to move it to the root.
 
 ## Deleting Files and Folders
 
-To delete an item:
+Right-click a note list row or a folder and choose **Move to Trash**. A confirmation dialog appears before anything is removed. Deleted items are moved to Kokobrain's internal trash, **not** the system trash. You can review, restore, or permanently delete trashed items from **Settings → Trash**. See [Trash](18-trash.md) for details.
 
-- **Right-click** it and choose **"Move to Trash"**.
+## Context Menus (Right-Click)
 
-A confirmation dialog appears before anything is removed. Deleted items are moved to Kokobrain's internal trash — **not** the system trash. You can review, restore, or permanently delete trashed items from **Settings → Trash**. See [Trash](18-trash.md) for details.
-
-## Context Menu (Right-Click)
-
-Right-clicking a file or folder opens a context menu with the following options:
+**A note list row** (the same menu in every list the rail fills, whichever item filled it):
 
 | Action | Description |
 |--------|-------------|
-| **Open in New Tab** | Opens the file in a new editor tab (files only) |
-| **New File** | Creates a new `.md` file in this location |
-| **New Folder** | Creates a new folder in this location |
-| **New Canvas** | Creates a new `.canvas` file in this location |
-| **New Kanban Board** | Creates a new `.kanban` file in this location |
-| **New Collection** | Creates a new `.collection` file in this location with a minimal table view (see [Collection](12-collection.md)) |
+| **Open in new tab** | Opens the file in a new editor tab |
 | **Duplicate** | Creates a copy with a " copy" suffix (e.g. `note copy.md`) |
-| **Bookmark / Remove Bookmark** | Adds or removes the item from your bookmarks |
-| **Change Icon** | Opens the icon picker to assign a custom icon (see [Custom File Icons](#custom-file-icons) below) |
-| **Copy Path** | Submenu with two options: Copy absolute path or Copy relative path to clipboard |
-| **Reveal in Finder** | Opens the item's location in macOS Finder |
-| **Rename** | Starts inline rename mode (same as F2) |
-| **Move to Trash** | Moves to trash with confirmation dialog |
+| **Show in Views** | Removes `_visible` and `_open_in_editor` from a hidden `.view` (one with `_visible: false`, such as a **New table**), so it is listed under Views in the Types navigator (see [View Files](25-types-and-relationships.md#creating-a-view)) |
+| **Copy path** | Submenu: copy the absolute path or the path relative to the vault |
+| **Change icon** | Opens the icon picker (Markdown notes only) |
+| **Favorite / Unfavorite** | Sets or clears `_favorite` (Markdown notes only) |
+| **Reveal in Finder** | Opens the file's location in macOS Finder |
+| **Rename** | Starts inline rename (`F2`) |
+| **Archive / Restore** | Sets or clears `_archived` on this row's note, whichever tab is active; a type's `_archive_to` folder applies (Markdown notes only) |
+| **Mark organized / Mark not organized** | Sets `_organized` on this row's note, whichever tab is active (Markdown notes only) |
+| **History** | Opens the note in the editor, then its [File History](15-file-history.md) (Markdown notes only) |
+| **Move to Trash** | Asks `Move "<file name>" to trash?`, then moves the file to the trash |
 
-![Context menu on a file](screenshots/context-menu.png)
+The last four are the same actions, in the same order, as the end of the note action bar's More menu (see [Note Action Bar](03-editor.md#note-action-bar)). A canvas, view, PDF, image or other file gets **Move to Trash** only.
+
+In the **Inbox**, the active row, and any row you hover or focus, shows a check at its top right: click it to mark that note organized without opening it. The row leaves the Inbox.
+
+**A folder in the navigator:**
+
+| Action | Description |
+|--------|-------------|
+| **New note**, **New canvas**, **New table**, **New kanban board** | Creates the file in this folder; **New table** creates a `.view` hidden from Views that opens in the editor |
+| **New view** | Opens the New view dialog and creates the `.view` in this folder |
+| **New folder** | Creates a subfolder |
+| **Change icon** | Opens the icon picker for the folder |
+| **Copy path** | Submenu: copy the absolute or the relative path |
+| **Reveal in Finder** | Opens the folder in macOS Finder |
+| **Rename** | Starts inline rename |
+| **Move to Trash** | Moves the folder and everything in it to the trash, after a confirmation |
+
+The vault root's menu has only the **New** items (New folder included).
 
 ## Sorting
 
-The file tree is sorted alphabetically by name (A-Z). Folders always appear above files.
+The navigator's folders and the note list of a folder use the same order: by name (A-Z), ignoring case. Numbers inside names sort by their value, so `Note 2` comes before `Note 10`. One exception at the vault root: the system and templates folders come after the other folders. A Sort picked in a note list's header (see [Getting Started > The Rail](01-getting-started.md#the-rail)) orders that list only; the navigator keeps this order.
+
+A custom order for the vault root's folders (`_order` on a top-level folder, or the root's entry in `folder-order.json`, both described below) replaces this rule: the folders keep your order, and the system folders stay greyed out wherever you put them.
 
 You can override the default order per note with the `_order` frontmatter field (described below).
 
@@ -106,57 +109,24 @@ _order: 1
 ---
 ```
 
-Notes with `_order` appear before notes without it, sorted by value (lower = higher). Notes without `_order` keep the default sort. Both numeric (`_order: 1`) and string (`_order: "1"`) values are accepted.
+Notes with `_order` appear before notes without it, sorted by value (lower = higher). Notes without `_order` keep the default sort. Both numeric (`_order: 1`) and string (`_order: "1"`) values are accepted; a blank `_order:`, an empty string or `true` / `false` sets no position.
 
-For folders, add `_order` to the folder note's frontmatter. For example, `Projects/Projects.md` with `_order: 1` moves the `Projects` folder to the top.
+For folders, add `_order` to the folder note's frontmatter. For example, `Projects/Projects.md` with `_order: 1` moves the `Projects` folder to the top of its level.
 
 The `folder-order.json` file (inside `.kokobrain/`) takes priority over `_order` for folders that are explicitly listed there.
 
 ## Folder Notes
 
-When enabled, clicking a folder also opens its "folder note" — a Markdown file inside the folder that shares the same name as the folder.
+When folder notes are on, picking a folder also opens its "folder note": a Markdown file inside the folder with the folder's name. For example, picking `Projects/` opens `Projects/Projects.md`. This is useful for keeping a summary or index for each folder.
 
-For example, clicking the folder `Projects/` opens `Projects/Projects.md`.
-
-Folders that have a folder note are shown with an underlined name in the tree, making them easy to spot. This feature is useful for keeping a summary or index for each folder.
-
-Folder icons are stored in the folder note's frontmatter using the `_icon` field. When you assign an icon to a folder via the icon picker, Kokobrain writes it to the folder note (creating one if needed).
+Folder icons are stored in the folder note's frontmatter, in the `_icon` field. When you assign an icon to a folder with the icon picker, Kokobrain writes it to the folder note (creating one if needed).
 
 > [!TIP]
-> You can toggle folder notes on or off in **Settings → Sidebar → Folder Notes**.
-
-## Expanding and Collapsing
-
-Click the chevron (▶) or the folder name to expand or collapse a folder.
-
-## File Count Badges
-
-Each folder displays a small badge showing how many files it contains, visible at a glance next to the folder name.
-
-## Indent Guide Lines
-
-The file tree draws vertical guide lines at each nesting depth, helping you visually track which items belong to which folder — especially useful in deeply nested vaults.
-
-## Sidebar Modes
-
-The left sidebar supports three modes, toggled via the sidebar mode switcher at the top of the panel:
-
-- **File Explorer** — The default folder tree view described in this guide.
-- **Type View** — Groups notes by their type and lifecycle stage instead of folder structure. See [Types & Relationships](25-types-and-relationships.md).
-- **Calendar** — A date-based view for navigating notes by creation date. See [Periodic Notes & Calendar](08-periodic-notes-and-calendar.md).
-
-## Bookmarks
-
-Bookmark files and folders for quick access. Right-click any file or folder and select **"Bookmark"** to pin it. To remove a bookmark, right-click and select **"Remove Bookmark"**.
-
-- Bookmarks are stored in `.kokobrain/bookmarks.json` inside your vault.
-- When you rename or move a bookmarked file, the bookmark automatically updates to the new path — no manual fix needed.
+> You can toggle folder notes on or off in **Settings → Files & Folders → Folder notes**.
 
 ## Custom File Icons
 
-You can assign custom icons to any file or folder in the file explorer. Right-click any file or folder and select **"Change Icon"** to open the icon picker.
-
-![Icon picker](screenshots/icon-picker.png)
+Right-click a note list row (Markdown notes) or a folder and choose **Change icon** to open the icon picker.
 
 ### Available icon packs
 
@@ -187,12 +157,19 @@ _title_color: "#3498db"
 | Field | Description |
 |-------|-------------|
 | `_icon` | Icon in `pack:name` format (e.g. `lucide:star`). A bare name like `star` defaults to the Lucide pack. |
-| `_color` | Icon color - accepts preset color names or custom hex/HSL values. |
+| `_color` | Icon color. A palette name (`red`, `orange`, `yellow`, `green`, `teal`, `blue`, `purple`, `pink`, `gray`) uses the active theme's shade of that color; any other value (a hex or HSL color) is used as it is. Without `_icon`, it colors the default icon (the note, folder or type icon) instead. |
 | `_title_color` | Tab title text color in the editor. |
 
 These fields are also written automatically when you use the icon picker UI. The legacy `icon` field (without underscore) is accepted as an alias for `_icon`.
 
-Icons set via frontmatter appear in the file explorer and in editor tabs.
+Icons set via frontmatter appear in the note list, the navigator and editor tabs.
+
+## Bookmarks became Favorites
+
+Kokobrain no longer has bookmarks. The first time you open a vault that still has `.kokobrain/bookmarks.json`, every bookmarked note gets `_favorite: true` and shows up in the rail's **Favorites**.
+
+- Folders and files that are not notes cannot be favorites. One message lists them, and those bookmarks are dropped.
+- The bookmarks file is deleted once every note is updated. If a note cannot be updated (for example, its frontmatter has comments), a message names it, the bookmarks file is kept, and the move runs again the next time you open the vault.
 
 ## Next Steps
 

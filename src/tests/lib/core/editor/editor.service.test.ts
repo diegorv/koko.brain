@@ -1,4 +1,15 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { setupLocalStorage } from '../../../fixtures/localStorage.fixture';
+
+setupLocalStorage();
+
+// Rejects like the real invoke outside a Tauri window; tests that expect an
+// IPC call set their own implementation.
+vi.mock('@tauri-apps/api/core', () => ({
+	invoke: vi.fn(async (cmd: string) => {
+		throw new Error(`no Tauri IPC in tests: ${cmd}`);
+	}),
+}));
 
 vi.mock('@tauri-apps/plugin-fs', () => ({
 	readTextFile: vi.fn(),
@@ -10,7 +21,7 @@ vi.mock('@tauri-apps/plugin-dialog', () => ({
 }));
 
 vi.mock('svelte-sonner', () => ({
-	toast: { error: vi.fn(), success: vi.fn() },
+	toast: { error: vi.fn(), success: vi.fn(), warning: vi.fn() },
 }));
 
 vi.mock('#lib/utils/debug.js', () => ({
@@ -44,11 +55,14 @@ vi.mock('#lib/utils/debounce.js', () => ({
 	}),
 }));
 
+import { invoke } from '@tauri-apps/api/core';
 import { readTextFile, writeTextFile } from '@tauri-apps/plugin-fs';
 import { ask } from '@tauri-apps/plugin-dialog';
 import { toast } from 'svelte-sonner';
 import { editorStore } from '#lib/core/editor/editor.store.svelte.js';
 import { fsStore } from '#lib/core/filesystem/fs.store.svelte.js';
+import { vaultStore } from '#lib/core/vault/vault.store.svelte.js';
+import { registerFileHistoryHook } from '#lib/features/file-history/file-history.service.js';
 import { TASKS_VIRTUAL_PATH } from '#lib/core/editor/editor.logic.js';
 import { addAfterSaveObserver, resetHooks } from '#lib/core/editor/editor.hooks.js';
 import {
@@ -71,8 +85,12 @@ import {
 	reloadExternallyChangedTabs,
 	toggleSourceMode,
 	syncExternalContentToEditor,
+	registerTabCloseListener,
+	registerPendingEditFlusher,
+	flushPendingEdits,
+	waitForTabSave,
 } from '#lib/core/editor/editor.service.js';
-import { queryjsSessionStore } from '#lib/plugins/queryjs/queryjs-session.store.svelte.js';
+import { error as logError } from '#lib/utils/debug.js';
 
 function addTab(path: string, content = '', overrides: Partial<{ savedContent: string; pinned: boolean }> = {}) {
 	const name = path.split('/').pop() ?? path;
@@ -100,7 +118,6 @@ describe('openFileInEditor', () => {
 		await openFileInEditor('/vault/note.md');
 
 		expect(editorStore.activeIndex).toBe(0);
-		expect(fsStore.selectedFilePath).toBe('/vault/note.md');
 		expect(readTextFile).not.toHaveBeenCalled();
 	});
 
@@ -114,15 +131,24 @@ describe('openFileInEditor', () => {
 		expect(editorStore.activeTab?.path).toBe('/vault/new.md');
 		expect(editorStore.activeTab?.content).toBe('file content');
 		expect(editorStore.activeTab?.savedContent).toBe('file content');
-		expect(fsStore.selectedFilePath).toBe('/vault/new.md');
 	});
 
-	it('sets fileType to collection for .collection files', async () => {
+	it('sets fileType to collection for .view files', async () => {
 		vi.mocked(readTextFile).mockResolvedValue('views:\n  - type: table');
 
-		await openFileInEditor('/vault/test.collection');
+		await openFileInEditor('/vault/test.view');
 
 		expect(editorStore.activeTab?.fileType).toBe('collection');
+	});
+
+	it('opens a .collection file as a text tab, with no fileType', async () => {
+		vi.mocked(readTextFile).mockResolvedValue('views:\n  - type: table');
+
+		await openFileInEditor('/vault/Foo.collection');
+
+		expect(editorStore.activeTab?.path).toBe('/vault/Foo.collection');
+		expect(editorStore.activeTab?.content).toBe('views:\n  - type: table');
+		expect(editorStore.activeTab?.fileType).toBeUndefined();
 	});
 
 	it('handles read errors gracefully', async () => {
@@ -314,6 +340,95 @@ describe('saveFileByPath', () => {
 		expect(writeTextFile).not.toHaveBeenCalled();
 		expect(editorStore.activeTab?.savedContent).toBe('original');
 	});
+
+	it('starts a second save of the same path only after the first lands, with the newest content', async () => {
+		addTab('/vault/a.md', 'original');
+		editorStore.updateContent('first');
+		let release!: () => void;
+		vi.mocked(writeTextFile).mockImplementationOnce(() => new Promise<void>((res) => { release = res; }));
+		vi.mocked(writeTextFile).mockResolvedValue(undefined);
+
+		const first = saveFileByPath('/vault/a.md');
+		editorStore.updateContent('second');
+		const second = saveFileByPath('/vault/a.md');
+		await Promise.resolve();
+
+		expect(vi.mocked(writeTextFile).mock.calls).toEqual([['/vault/a.md', 'first']]);
+		release();
+		expect(await first).toBe(true);
+		expect(await second).toBe(true);
+		expect(vi.mocked(writeTextFile).mock.calls).toEqual([['/vault/a.md', 'first'], ['/vault/a.md', 'second']]);
+		expect(editorStore.tabs[0].savedContent).toBe('second');
+	});
+
+	it('does not hold a save of another path behind a pending one', async () => {
+		addTab('/vault/a.md', 'a');
+		addTab('/vault/b.md', 'b');
+		editorStore.updateTabContentOnly('/vault/a.md', 'a2');
+		editorStore.updateTabContentOnly('/vault/b.md', 'b2');
+		let release!: () => void;
+		vi.mocked(writeTextFile).mockImplementationOnce(() => new Promise<void>((res) => { release = res; }));
+		vi.mocked(writeTextFile).mockResolvedValue(undefined);
+
+		const pending = saveFileByPath('/vault/a.md');
+
+		expect(await saveFileByPath('/vault/b.md')).toBe(true);
+		expect(editorStore.tabs[1].savedContent).toBe('b2');
+		expect(editorStore.tabs[0].savedContent).toBe('a');
+		release();
+		await pending;
+	});
+
+	it('runs the next save of a path after a failed one', async () => {
+		addTab('/vault/a.md', 'original');
+		editorStore.updateContent('modified');
+		const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+		vi.mocked(writeTextFile).mockRejectedValueOnce(new Error('disk full'));
+		vi.mocked(writeTextFile).mockResolvedValue(undefined);
+
+		const first = saveFileByPath('/vault/a.md');
+		const second = saveFileByPath('/vault/a.md');
+
+		expect(await first).toBe(false);
+		expect(await second).toBe(true);
+		expect(editorStore.tabs[0].savedContent).toBe('modified');
+		consoleSpy.mockRestore();
+	});
+});
+
+describe('waitForTabSave', () => {
+	beforeEach(() => {
+		vi.clearAllMocks();
+		editorStore.reset();
+	});
+
+	it('resolves at once when no save of the path is pending', async () => {
+		let done = false;
+		void waitForTabSave('/vault/a.md').then(() => { done = true; });
+		await Promise.resolve();
+		await Promise.resolve();
+
+		expect(done).toBe(true);
+	});
+
+	it('resolves only after the pending save of the path lands, even when it fails', async () => {
+		addTab('/vault/a.md', 'original');
+		editorStore.updateContent('modified');
+		const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+		let fail!: (err: Error) => void;
+		vi.mocked(writeTextFile).mockImplementationOnce(() => new Promise<void>((_res, rej) => { fail = rej; }));
+
+		void saveFileByPath('/vault/a.md');
+		let done = false;
+		const waited = waitForTabSave('/vault/a.md').then(() => { done = true; });
+		for (let i = 0; i < 5; i++) await Promise.resolve();
+
+		expect(done).toBe(false);
+		fail(new Error('disk full'));
+		await waited;
+		expect(done).toBe(true);
+		consoleSpy.mockRestore();
+	});
 });
 
 describe('onContentChange', () => {
@@ -487,17 +602,16 @@ describe('switchTab', () => {
 		fsStore.reset();
 	});
 
-	it('sets active index and syncs file explorer', () => {
+	it('sets the active index', () => {
 		addTab('/vault/a.md');
 		addTab('/vault/b.md');
 
 		switchTab(0);
 
 		expect(editorStore.activeIndex).toBe(0);
-		expect(fsStore.selectedFilePath).toBe('/vault/a.md');
 	});
 
-	it('does not sync file explorer for virtual tab', () => {
+	it('switches to a virtual tab', () => {
 		addTab('/vault/a.md');
 		editorStore.addTab({
 			path: TASKS_VIRTUAL_PATH,
@@ -506,12 +620,10 @@ describe('switchTab', () => {
 			savedContent: '',
 			fileType: 'tasks',
 		});
-		fsStore.setSelectedFilePath('/vault/a.md');
 
 		switchTab(1);
 
 		expect(editorStore.activeIndex).toBe(1);
-		expect(fsStore.selectedFilePath).toBe('/vault/a.md');
 	});
 });
 
@@ -528,36 +640,113 @@ describe('closeTab', () => {
 		expect(editorStore.tabs).toHaveLength(0);
 	});
 
-	it('closes a clean tab directly', async () => {
+	it('closes a clean tab directly, with no write and no prompt', async () => {
 		addTab('/vault/note.md', 'hello');
+		vi.mocked(writeTextFile).mockResolvedValue(undefined);
+		vi.mocked(ask).mockResolvedValue(true);
 
 		await closeTab(0);
 
+		expect(writeTextFile).not.toHaveBeenCalled();
 		expect(ask).not.toHaveBeenCalled();
 		expect(editorStore.tabs).toHaveLength(0);
 		expect(editorStore.activeIndex).toBe(-1);
 	});
 
-	it('prompts for dirty tab and closes on confirm', async () => {
+	it('saves a dirty tab and closes it without a prompt', async () => {
 		addTab('/vault/note.md', 'original');
 		editorStore.updateContent('modified');
-		vi.mocked(ask).mockResolvedValue(true);
-
-		await closeTab(0);
-
-		expect(ask).toHaveBeenCalled();
-		expect(editorStore.tabs).toHaveLength(0);
-	});
-
-	it('does not close dirty tab when user cancels', async () => {
-		addTab('/vault/note.md', 'original');
-		editorStore.updateContent('modified');
+		vi.mocked(writeTextFile).mockResolvedValue(undefined);
 		vi.mocked(ask).mockResolvedValue(false);
 
 		await closeTab(0);
 
-		expect(ask).toHaveBeenCalled();
-		expect(editorStore.tabs).toHaveLength(1);
+		expect(ask).not.toHaveBeenCalled();
+		expect(vi.mocked(writeTextFile).mock.calls).toEqual([['/vault/note.md', 'modified']]);
+		expect(editorStore.tabs).toHaveLength(0);
+	});
+
+	it('asks with the failed-save wording when the save fails, and closes on confirm', async () => {
+		addTab('/vault/note.md', 'original');
+		editorStore.updateContent('modified');
+		const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+		vi.mocked(writeTextFile).mockRejectedValue(new Error('disk full'));
+		vi.mocked(ask).mockResolvedValue(true);
+
+		await closeTab(0);
+
+		expect(ask).toHaveBeenCalledWith('Failed to save note.md. Close anyway and lose unsaved changes?', {
+			title: 'Unsaved Changes',
+			kind: 'warning',
+			okLabel: 'Close Anyway',
+			cancelLabel: 'Cancel',
+		});
+		expect(editorStore.tabs).toHaveLength(0);
+		consoleSpy.mockRestore();
+	});
+
+	it('keeps the tab open and dirty when the save fails and the user cancels', async () => {
+		addTab('/vault/note.md', 'original');
+		editorStore.updateContent('modified');
+		const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+		vi.mocked(writeTextFile).mockRejectedValue(new Error('disk full'));
+		vi.mocked(ask).mockResolvedValue(false);
+
+		await closeTab(0);
+
+		expect(ask).toHaveBeenCalledTimes(1);
+		expect(editorStore.tabs.map((t) => t.path)).toEqual(['/vault/note.md']);
+		expect(editorStore.tabs[0].content).toBe('modified');
+		expect(editorStore.tabs[0].savedContent).toBe('original');
+		consoleSpy.mockRestore();
+	});
+
+	it('re-saves text typed during the close-time save, then closes without a prompt', async () => {
+		addTab('/vault/note.md', 'original');
+		editorStore.updateContent('first');
+		let release!: () => void;
+		vi.mocked(writeTextFile).mockImplementationOnce(() => new Promise<void>((res) => { release = res; }));
+		vi.mocked(writeTextFile).mockResolvedValue(undefined);
+		vi.mocked(ask).mockResolvedValue(false);
+
+		const closing = closeTab(0);
+		editorStore.updateContent('second');
+		release();
+		await closing;
+
+		expect(vi.mocked(writeTextFile).mock.calls).toEqual([['/vault/note.md', 'first'], ['/vault/note.md', 'second']]);
+		expect(ask).not.toHaveBeenCalled();
+		expect(editorStore.tabs).toHaveLength(0);
+	});
+
+	it('asks when text is typed again during the re-save, and Cancel keeps the tab dirty', async () => {
+		addTab('/vault/note.md', 'original');
+		editorStore.updateContent('first');
+		let releaseFirst!: () => void;
+		let releaseSecond!: () => void;
+		vi.mocked(writeTextFile)
+			.mockImplementationOnce(() => new Promise<void>((res) => { releaseFirst = res; }))
+			.mockImplementationOnce(() => new Promise<void>((res) => { releaseSecond = res; }));
+		vi.mocked(ask).mockResolvedValue(false);
+
+		const closing = closeTab(0);
+		editorStore.updateContent('second');
+		releaseFirst();
+		await vi.waitFor(() => expect(writeTextFile).toHaveBeenCalledTimes(2));
+		editorStore.updateContent('third');
+		releaseSecond();
+		await closing;
+
+		expect(vi.mocked(writeTextFile).mock.calls).toEqual([['/vault/note.md', 'first'], ['/vault/note.md', 'second']]);
+		expect(ask).toHaveBeenCalledWith('Failed to save note.md. Close anyway and lose unsaved changes?', {
+			title: 'Unsaved Changes',
+			kind: 'warning',
+			okLabel: 'Close Anyway',
+			cancelLabel: 'Cancel',
+		});
+		expect(editorStore.tabs.map((t) => t.path)).toEqual(['/vault/note.md']);
+		expect(editorStore.tabs[0].content).toBe('third');
+		expect(editorStore.tabs[0].savedContent).toBe('second');
 	});
 
 	it('does not close a pinned tab', async () => {
@@ -568,6 +757,20 @@ describe('closeTab', () => {
 		expect(editorStore.tabs).toHaveLength(1);
 	});
 
+	it('skips a dirty pinned tab with no write and no prompt', async () => {
+		addTab('/vault/note.md', 'original', { pinned: true });
+		editorStore.updateContent('modified');
+		vi.mocked(writeTextFile).mockResolvedValue(undefined);
+		vi.mocked(ask).mockResolvedValue(true);
+
+		await closeTab(0);
+
+		expect(writeTextFile).not.toHaveBeenCalled();
+		expect(ask).not.toHaveBeenCalled();
+		expect(editorStore.tabs).toHaveLength(1);
+		expect(editorStore.tabs[0].content).toBe('modified');
+	});
+
 	it('closes an unpinned tab normally', async () => {
 		addTab('/vault/note.md', 'hello', { pinned: false });
 
@@ -576,15 +779,164 @@ describe('closeTab', () => {
 		expect(editorStore.tabs).toHaveLength(0);
 	});
 
-	it('drops the queryjs autoRun marker for the closed tab', async () => {
-		queryjsSessionStore.reset();
+	it('tells every registered tab-close listener the closed path', async () => {
+		const closed: string[] = [];
+		const unregister = registerTabCloseListener('test', (path) => closed.push(path));
 		addTab('/vault/note.md', 'hello');
-		queryjsSessionStore.markAutoRun('/vault/note.md');
-		expect(queryjsSessionStore.hasAutoRun('/vault/note.md')).toBe(true);
+		addTab('/vault/other.md', 'hello');
+
+		await closeTab(0);
+		unregister();
+		await closeTab(0);
+
+		expect(closed).toEqual(['/vault/note.md']);
+	});
+
+	it('closes the tab and runs later listeners when one tab-close listener throws', async () => {
+		const closed: string[] = [];
+		const unregisterBad = registerTabCloseListener('bad', () => {
+			throw new Error('boom');
+		});
+		const unregisterGood = registerTabCloseListener('good', (path) => closed.push(path));
+		addTab('/vault/note.md', 'hello');
+
+		await closeTab(0);
+		unregisterBad();
+		unregisterGood();
+
+		expect(editorStore.tabs).toHaveLength(0);
+		expect(closed).toEqual(['/vault/note.md']);
+	});
+
+	it('runs the closing path\'s flusher before the dirty check, saves what it wrote and closes with no prompt', async () => {
+		addTab('/vault/board.canvas', 'old');
+		vi.mocked(writeTextFile).mockResolvedValue(undefined);
+		vi.mocked(ask).mockResolvedValue(false);
+		const unregister = registerPendingEditFlusher('/vault/board.canvas', () => {
+			editorStore.updateTabContentOnly('/vault/board.canvas', 'flushed');
+		});
+
+		await closeTab(0);
+		unregister();
+
+		expect(vi.mocked(writeTextFile).mock.calls).toEqual([['/vault/board.canvas', 'flushed']]);
+		expect(ask).not.toHaveBeenCalled();
+		expect(editorStore.tabs).toHaveLength(0);
+	});
+
+	it('does not run a flusher registered for another path', async () => {
+		addTab('/vault/a.canvas', 'a');
+		addTab('/vault/b.canvas', 'b');
+		vi.mocked(writeTextFile).mockResolvedValue(undefined);
+		vi.mocked(ask).mockResolvedValue(false);
+		const flush = vi.fn();
+		const unregister = registerPendingEditFlusher('/vault/b.canvas', flush);
+
+		await closeTab(0);
+		unregister();
+
+		expect(flush).not.toHaveBeenCalled();
+		expect(writeTextFile).not.toHaveBeenCalled();
+		expect(editorStore.tabs.map((t) => t.path)).toEqual(['/vault/b.canvas']);
+	});
+
+	it('does not run a flusher after it is unregistered', async () => {
+		addTab('/vault/board.canvas', 'old');
+		vi.mocked(writeTextFile).mockResolvedValue(undefined);
+		vi.mocked(ask).mockResolvedValue(false);
+		const flush = vi.fn();
+		const unregister = registerPendingEditFlusher('/vault/board.canvas', flush);
+		unregister();
 
 		await closeTab(0);
 
-		expect(queryjsSessionStore.hasAutoRun('/vault/note.md')).toBe(false);
+		expect(flush).not.toHaveBeenCalled();
+		expect(writeTextFile).not.toHaveBeenCalled();
+		expect(editorStore.tabs).toHaveLength(0);
+	});
+
+	it('does not run a pinned tab\'s flusher', async () => {
+		addTab('/vault/board.canvas', 'old', { pinned: true });
+		vi.mocked(writeTextFile).mockResolvedValue(undefined);
+		vi.mocked(ask).mockResolvedValue(false);
+		const flush = vi.fn();
+		const unregister = registerPendingEditFlusher('/vault/board.canvas', flush);
+
+		await closeTab(0);
+		unregister();
+
+		expect(flush).not.toHaveBeenCalled();
+		expect(writeTextFile).not.toHaveBeenCalled();
+		expect(editorStore.tabs).toHaveLength(1);
+	});
+
+	it('unregistering one of two flushers for a path leaves the other registered', async () => {
+		addTab('/vault/board.canvas', 'old');
+		vi.mocked(writeTextFile).mockResolvedValue(undefined);
+		vi.mocked(ask).mockResolvedValue(false);
+		const first = vi.fn();
+		const second = vi.fn(() => {
+			editorStore.updateTabContentOnly('/vault/board.canvas', 'from second');
+		});
+		const unregisterFirst = registerPendingEditFlusher('/vault/board.canvas', first);
+		const unregisterSecond = registerPendingEditFlusher('/vault/board.canvas', second);
+		unregisterFirst();
+
+		await closeTab(0);
+		unregisterSecond();
+
+		expect(first).not.toHaveBeenCalled();
+		expect(second).toHaveBeenCalledTimes(1);
+		expect(vi.mocked(writeTextFile).mock.calls).toEqual([['/vault/board.canvas', 'from second']]);
+		expect(editorStore.tabs).toHaveLength(0);
+	});
+
+	it('flushPendingEdits returns true when no flusher is registered for the path', () => {
+		expect(flushPendingEdits('/vault/none.canvas')).toBe(true);
+	});
+
+	it('logs a throwing flusher, asks with the failed-save prompt, and Cancel keeps the clean tab open', async () => {
+		addTab('/vault/board.canvas', 'old');
+		const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+		vi.mocked(writeTextFile).mockResolvedValue(undefined);
+		vi.mocked(ask).mockResolvedValue(false);
+		const unregister = registerPendingEditFlusher('/vault/board.canvas', () => {
+			throw new Error('boom');
+		});
+
+		await closeTab(0);
+		unregister();
+
+		expect(logError).toHaveBeenCalledWith('EDITOR', expect.any(String), expect.any(Error));
+		expect(ask).toHaveBeenCalledWith('Failed to save board.canvas. Close anyway and lose unsaved changes?', {
+			title: 'Unsaved Changes',
+			kind: 'warning',
+			okLabel: 'Close Anyway',
+			cancelLabel: 'Cancel',
+		});
+		expect(writeTextFile).not.toHaveBeenCalled();
+		expect(editorStore.tabs.map((t) => t.path)).toEqual(['/vault/board.canvas']);
+		consoleSpy.mockRestore();
+	});
+
+	it('closes the tab on the confirm answer after a throwing flusher', async () => {
+		addTab('/vault/board.canvas', 'old');
+		editorStore.updateContent('modified');
+		const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+		vi.mocked(writeTextFile).mockResolvedValue(undefined);
+		vi.mocked(ask).mockResolvedValue(true);
+		const unregister = registerPendingEditFlusher('/vault/board.canvas', () => {
+			throw new Error('boom');
+		});
+
+		await closeTab(0);
+		unregister();
+
+		expect(logError).toHaveBeenCalledWith('EDITOR', expect.any(String), expect.any(Error));
+		expect(ask).toHaveBeenCalledTimes(1);
+		expect(vi.mocked(writeTextFile).mock.calls).toEqual([['/vault/board.canvas', 'modified']]);
+		expect(editorStore.tabs).toHaveLength(0);
+		consoleSpy.mockRestore();
 	});
 
 	it('does not cancel pending saves for other tabs when closing', async () => {
@@ -606,7 +958,7 @@ describe('closeTab', () => {
 		});
 	});
 
-	it('sets selectedFilePath to null when remaining active tab is virtual', async () => {
+	it('leaves the virtual tab active when the last file tab closes', async () => {
 		editorStore.addTab({
 			path: TASKS_VIRTUAL_PATH,
 			name: 'Tasks',
@@ -620,7 +972,6 @@ describe('closeTab', () => {
 
 		expect(editorStore.tabs).toHaveLength(1);
 		expect(editorStore.activeTab?.path).toBe(TASKS_VIRTUAL_PATH);
-		expect(fsStore.selectedFilePath).toBeNull();
 	});
 
 	it('closes virtual tab without dirty check even if content differs', async () => {
@@ -631,9 +982,12 @@ describe('closeTab', () => {
 			savedContent: 'original',
 			fileType: 'tasks',
 		});
+		vi.mocked(writeTextFile).mockResolvedValue(undefined);
+		vi.mocked(ask).mockResolvedValue(true);
 
 		await closeTab(0);
 
+		expect(writeTextFile).not.toHaveBeenCalled();
 		expect(ask).not.toHaveBeenCalled();
 		expect(editorStore.tabs).toHaveLength(0);
 	});
@@ -869,6 +1223,19 @@ describe('closeTabsForDeletedPath', () => {
 		expect(editorStore.tabs[0].path).toBe('/vault/b.md');
 	});
 
+	it('tells tab-close listeners each path it closes', () => {
+		const closed: string[] = [];
+		const unregister = registerTabCloseListener('test', (path) => closed.push(path));
+		addTab('/vault/folder/a.md');
+		addTab('/vault/other.md');
+		addTab('/vault/folder/b.md');
+
+		closeTabsForDeletedPath('/vault/folder');
+		unregister();
+
+		expect(closed.sort()).toEqual(['/vault/folder/a.md', '/vault/folder/b.md']);
+	});
+
 	it('closes pinned tabs when file is deleted', () => {
 		addTab('/vault/a.md', '', { pinned: true });
 
@@ -888,26 +1255,40 @@ describe('closeTabsForDeletedPath', () => {
 		expect(editorStore.tabs[0].path).toBe('/vault/other.md');
 	});
 
+	it('returns the removed tabs in tab order, with their buffers and pinned flag', () => {
+		addTab('/vault/folder/a.md', 'a body', { pinned: true });
+		addTab('/vault/other.md');
+		addTab('/vault/folder/sub/b.md', 'b body');
+		editorStore.updateContent('b body edited');
+
+		const removed = closeTabsForDeletedPath('/vault/folder');
+
+		expect(removed.map((t) => t.path)).toEqual(['/vault/folder/a.md', '/vault/folder/sub/b.md']);
+		expect(removed[0].pinned).toBe(true);
+		expect(removed[1].content).toBe('b body edited');
+		expect(removed[1].savedContent).toBe('b body');
+	});
+
 	it('does nothing if no tabs match', () => {
 		addTab('/vault/a.md');
 
-		closeTabsForDeletedPath('/vault/missing.md');
+		const removed = closeTabsForDeletedPath('/vault/missing.md');
 
 		expect(editorStore.tabs).toHaveLength(1);
+		expect(removed).toEqual([]);
 	});
 
-	it('syncs file explorer selection after closing', () => {
+	it('activates the remaining tab after closing', () => {
 		addTab('/vault/a.md');
 		addTab('/vault/b.md');
 		editorStore.setActiveIndex(0);
 
 		closeTabsForDeletedPath('/vault/a.md');
 
-		// After closing a.md, b.md becomes active and file explorer syncs
-		expect(fsStore.selectedFilePath).toBe('/vault/b.md');
+		expect(editorStore.activeTab?.path).toBe('/vault/b.md');
 	});
 
-	it('sets selectedFilePath to null when remaining active tab is virtual', () => {
+	it('leaves the virtual tab active when the last file tab is deleted', () => {
 		editorStore.addTab({
 			path: TASKS_VIRTUAL_PATH,
 			name: 'Tasks',
@@ -921,7 +1302,6 @@ describe('closeTabsForDeletedPath', () => {
 
 		expect(editorStore.tabs).toHaveLength(1);
 		expect(editorStore.activeTab?.path).toBe(TASKS_VIRTUAL_PATH);
-		expect(fsStore.selectedFilePath).toBeNull();
 	});
 });
 
@@ -1059,7 +1439,6 @@ describe('state transitions', () => {
 
 		expect(editorStore.tabs).toHaveLength(0);
 		expect(editorStore.activeIndex).toBe(-1);
-		expect(fsStore.selectedFilePath).toBeNull();
 	});
 });
 
@@ -1069,6 +1448,34 @@ describe('reloadExternallyChangedTabs', () => {
 		editorStore.reset();
 		fsStore.reset();
 		resetHooks();
+		vaultStore._reset();
+		vaultStore.open('/vault');
+		// Drops queued one-shot reads a test left unconsumed.
+		vi.mocked(readTextFile).mockReset();
+		vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+			if (cmd === 'save_snapshot') return true;
+			throw new Error(`no Tauri IPC in tests: ${cmd}`);
+		});
+	});
+
+	it('keeps the external version of a dirty tab in File History and keeps the typing', async () => {
+		registerFileHistoryHook();
+		addTab('/vault/note.md', 'base plus mine', { savedContent: 'base' });
+		vi.mocked(readTextFile).mockResolvedValueOnce('base plus external');
+
+		await reloadExternallyChangedTabs(['/vault/note.md']);
+
+		expect(invoke).toHaveBeenCalledWith('save_snapshot', {
+			filePath: 'note.md',
+			content: 'base plus external',
+		});
+		expect(editorStore.tabs[0].content).toBe('base plus mine');
+		expect(editorStore.tabs[0].savedContent).toBe('base');
+		expect(toast.warning).toHaveBeenCalledTimes(1);
+		const message = vi.mocked(toast.warning).mock.calls[0][0] as string;
+		expect(message).toContain('note.md');
+		expect(message).toContain('changed outside the app');
+		expect(message).toContain('File History');
 	});
 
 	it('silently reloads a clean tab when file changed externally', async () => {
@@ -1126,14 +1533,208 @@ describe('reloadExternallyChangedTabs', () => {
 	});
 
 	it('skips dirty tabs — editor always wins over external changes', async () => {
+		registerFileHistoryHook();
 		addTab('/vault/note.md', 'user edits', { savedContent: 'original' });
+		vi.mocked(readTextFile).mockResolvedValueOnce('external edit');
 
 		await reloadExternallyChangedTabs(['/vault/note.md']);
 
-		// Should not even read from disk — editor content is preserved
-		expect(readTextFile).not.toHaveBeenCalled();
+		// The editor content is preserved; the disk version went to File History
 		expect(editorStore.tabs[0].content).toBe('user edits');
 		expect(editorStore.tabs[0].savedContent).toBe('original');
+		expect(invoke).toHaveBeenCalledWith('save_snapshot', {
+			filePath: 'note.md',
+			content: 'external edit',
+		});
+	});
+
+	it('takes no snapshot of a dirty tab whose disk content equals savedContent', async () => {
+		registerFileHistoryHook();
+		addTab('/vault/note.md', 'base plus mine', { savedContent: 'base' });
+		vi.mocked(readTextFile).mockResolvedValueOnce('base');
+
+		await reloadExternallyChangedTabs(['/vault/note.md']);
+
+		expect(invoke).not.toHaveBeenCalled();
+		expect(toast.warning).not.toHaveBeenCalled();
+		expect(editorStore.tabs[0].content).toBe('base plus mine');
+	});
+
+	it('takes no snapshot of a dirty tab whose disk content equals its typing', async () => {
+		registerFileHistoryHook();
+		addTab('/vault/note.md', 'base plus mine', { savedContent: 'base' });
+		vi.mocked(readTextFile).mockResolvedValueOnce('base plus mine');
+
+		await reloadExternallyChangedTabs(['/vault/note.md']);
+
+		expect(invoke).not.toHaveBeenCalled();
+		expect(toast.warning).not.toHaveBeenCalled();
+	});
+
+	it('takes no snapshot when it reloads a clean tab', async () => {
+		registerFileHistoryHook();
+		addTab('/vault/note.md', 'base');
+		vi.mocked(readTextFile).mockResolvedValueOnce('base plus external');
+
+		await reloadExternallyChangedTabs(['/vault/note.md']);
+
+		expect(editorStore.tabs[0].content).toBe('base plus external');
+		expect(invoke).not.toHaveBeenCalled();
+		expect(toast.warning).not.toHaveBeenCalled();
+	});
+
+	it('reads a dirty tab only after its save in flight settles', async () => {
+		registerFileHistoryHook();
+		addTab('/vault/note.md', 'saving', { savedContent: 'base' });
+		let finishWrite!: () => void;
+		vi.mocked(writeTextFile).mockImplementationOnce(
+			() => new Promise<void>((resolve) => { finishWrite = resolve; }),
+		);
+		const save = saveFileByPath('/vault/note.md');
+		// Typing that lands while the save is in flight keeps the tab dirty
+		editorStore.updateTabContentOnly('/vault/note.md', 'saving plus more');
+		vi.mocked(readTextFile).mockResolvedValueOnce('saving');
+
+		const reload = reloadExternallyChangedTabs(['/vault/note.md']);
+		await Promise.resolve();
+		expect(readTextFile).not.toHaveBeenCalled();
+		finishWrite();
+		await save;
+		await reload;
+
+		// The disk holds the app's own save, so it is not taken for an
+		// external change
+		expect(readTextFile).toHaveBeenCalledTimes(1);
+		expect(editorStore.tabs[0].savedContent).toBe('saving');
+		expect(toast.warning).not.toHaveBeenCalled();
+		expect(editorStore.tabs[0].content).toBe('saving plus more');
+	});
+
+	/** Queues a read that resolves only when the returned function is called. */
+	function deferRead(): (content: string) => void {
+		let finishRead!: (content: string) => void;
+		vi.mocked(readTextFile).mockImplementationOnce(
+			() => new Promise<string>((resolve) => { finishRead = resolve; }),
+		);
+		return (content) => finishRead(content);
+	}
+
+	it('never reloads from a read that an auto-save overtook (tab clean after it)', async () => {
+		registerFileHistoryHook();
+		addTab('/vault/note.md', 'v2', { savedContent: 'v1' });
+		const finishRead = deferRead();
+
+		const reload = reloadExternallyChangedTabs(['/vault/note.md']);
+		await vi.waitFor(() => expect(readTextFile).toHaveBeenCalledTimes(1));
+		// The auto-save of 'v2' lands while the read of the older bytes is pending
+		await saveFileByPath('/vault/note.md');
+		finishRead('v1');
+		await reload;
+
+		expect(editorStore.tabs[0].content).toBe('v2');
+		expect(editorStore.tabs[0].savedContent).toBe('v2');
+		// The auto-save's own snapshot of 'v2' is the only one
+		expect(invoke).not.toHaveBeenCalledWith('save_snapshot', { filePath: 'note.md', content: 'v1' });
+		expect(toast.warning).not.toHaveBeenCalled();
+	});
+
+	it('takes no snapshot of the app\'s own earlier save from a read an auto-save overtook (tab dirty after it)', async () => {
+		registerFileHistoryHook();
+		addTab('/vault/note.md', 'v2', { savedContent: 'v1' });
+		const finishRead = deferRead();
+
+		const reload = reloadExternallyChangedTabs(['/vault/note.md']);
+		await vi.waitFor(() => expect(readTextFile).toHaveBeenCalledTimes(1));
+		await saveFileByPath('/vault/note.md');
+		editorStore.updateTabContentOnly('/vault/note.md', 'v3');
+		finishRead('v1');
+		await reload;
+
+		expect(editorStore.tabs[0].content).toBe('v3');
+		expect(editorStore.tabs[0].savedContent).toBe('v2');
+		// The auto-save's own snapshot of 'v2' is the only one
+		expect(invoke).not.toHaveBeenCalledWith('save_snapshot', { filePath: 'note.md', content: 'v1' });
+		expect(toast.warning).not.toHaveBeenCalled();
+	});
+
+	it('keeps an external version read while an auto-save overtook the read, and does not load it', async () => {
+		registerFileHistoryHook();
+		addTab('/vault/note.md', 'base plus mine', { savedContent: 'base' });
+		const finishRead = deferRead();
+
+		const reload = reloadExternallyChangedTabs(['/vault/note.md']);
+		await vi.waitFor(() => expect(readTextFile).toHaveBeenCalledTimes(1));
+		await saveFileByPath('/vault/note.md');
+		finishRead('base plus external');
+		await reload;
+
+		expect(editorStore.tabs[0].content).toBe('base plus mine');
+		expect(editorStore.tabs[0].savedContent).toBe('base plus mine');
+		expect(invoke).toHaveBeenCalledWith('save_snapshot', {
+			filePath: 'note.md',
+			content: 'base plus external',
+		});
+		expect(toast.warning).toHaveBeenCalledTimes(1);
+	});
+
+	it('gives the warning toast one id per note, so a repeated batch replaces it', async () => {
+		registerFileHistoryHook();
+		addTab('/vault/note.md', 'base plus mine', { savedContent: 'base' });
+		vi.mocked(readTextFile)
+			.mockResolvedValueOnce('base plus external')
+			.mockResolvedValueOnce('base plus external');
+
+		await reloadExternallyChangedTabs(['/vault/note.md']);
+		await reloadExternallyChangedTabs(['/vault/note.md']);
+
+		expect(toast.warning).toHaveBeenCalledTimes(2);
+		for (const call of vi.mocked(toast.warning).mock.calls) {
+			expect(call[1]).toEqual({ id: 'external-change:/vault/note.md' });
+		}
+	});
+
+	it('shows the error toast, not the kept-in-File-History one, when no vault is open', async () => {
+		registerFileHistoryHook();
+		vaultStore._reset();
+		addTab('/vault/note.md', 'base plus mine', { savedContent: 'base' });
+		vi.mocked(readTextFile).mockResolvedValueOnce('base plus external');
+
+		await reloadExternallyChangedTabs(['/vault/note.md']);
+
+		expect(invoke).not.toHaveBeenCalled();
+		expect(toast.warning).not.toHaveBeenCalled();
+		expect(toast.error).toHaveBeenCalledTimes(1);
+		expect(editorStore.tabs[0].content).toBe('base plus mine');
+	});
+
+	it('keeps the typing and shows an error toast when the snapshot fails', async () => {
+		registerFileHistoryHook();
+		vi.mocked(invoke).mockRejectedValue(new Error('DB error'));
+		addTab('/vault/note.md', 'base plus mine', { savedContent: 'base' });
+		vi.mocked(readTextFile).mockResolvedValueOnce('base plus external');
+
+		await reloadExternallyChangedTabs(['/vault/note.md']);
+
+		expect(editorStore.tabs[0].content).toBe('base plus mine');
+		expect(toast.warning).not.toHaveBeenCalled();
+		expect(toast.error).toHaveBeenCalledTimes(1);
+		const message = vi.mocked(toast.error).mock.calls[0][0] as string;
+		expect(message).toContain('note.md');
+		expect(message).toContain('could not be kept');
+		expect(vi.mocked(toast.error).mock.calls[0][1]).toEqual({ id: 'external-change:/vault/note.md' });
+		expect(logError).toHaveBeenCalled();
+	});
+
+	it('takes no snapshot and shows no toast with File History off (no keeper)', async () => {
+		addTab('/vault/note.md', 'base plus mine', { savedContent: 'base' });
+		vi.mocked(readTextFile).mockResolvedValueOnce('base plus external');
+
+		await reloadExternallyChangedTabs(['/vault/note.md']);
+
+		expect(editorStore.tabs[0].content).toBe('base plus mine');
+		expect(invoke).not.toHaveBeenCalled();
+		expect(toast.warning).not.toHaveBeenCalled();
+		expect(toast.error).not.toHaveBeenCalled();
 	});
 
 	it('handles read errors gracefully (file may be deleted)', async () => {

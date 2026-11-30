@@ -8,7 +8,7 @@ import {
 import type { EditorState, Range } from '@codemirror/state';
 import { syntaxTree } from '@codemirror/language';
 import { checkUpdateAction } from '../core/check-update-action';
-import { shouldShowSource } from '../core/should-show-source';
+import { revealPredicate } from '../core/reveal';
 import { isInsideBlockContext } from '../core/is-inside-block-context';
 import { expandedVisibleRanges } from '../core/expanded-ranges';
 import { ImageWidget } from '../widgets';
@@ -45,24 +45,22 @@ export function parseImageAlt(rawAlt: string): ImageSize {
  * ViewPlugin that replaces `![alt](url)` image syntax with rendered `<img>` widgets.
  *
  * - Tree traversal for `Image` nodes
- * - Per-element cursor: shows source when cursor is on the image syntax
+ * - Line-based reveal: shows source when the selection touches the image's line
+ * - An image spanning more than one line shows source
  * - `isInsideBlockContext` to skip
  * - Uses `expandedVisibleRanges(view)` for performance
  */
 export const imagePlugin = ViewPlugin.fromClass(
 	class {
 		decorations: DecorationSet;
-		lastCursorLine: number;
 
 		constructor(view: EditorView) {
 			this.decorations = buildImageDecorations(view.state, expandedVisibleRanges(view));
-			this.lastCursorLine = view.state.doc.lineAt(view.state.selection.main.head).number;
 		}
 
 		update(update: ViewUpdate) {
-			const action = checkUpdateAction(update, this.lastCursorLine);
+			const action = checkUpdateAction(update);
 			if (action === 'rebuild') {
-				this.lastCursorLine = update.state.doc.lineAt(update.state.selection.main.head).number;
 				const _t = profileStart('image');
 				this.decorations = buildImageDecorations(
 					update.view.state,
@@ -104,6 +102,7 @@ export function buildImageDecorations(
 	ranges: readonly { from: number; to: number }[],
 ): DecorationSet {
 	const decorations: Range<Decoration>[] = [];
+	const isRevealed = revealPredicate(state);
 
 	for (const { from, to } of ranges) {
 		syntaxTree(state).iterate({
@@ -114,8 +113,12 @@ export function buildImageDecorations(
 
 				if (isInsideBlockContext(node)) return false;
 
-				// Per-element: if cursor is on this image, show source
-				if (shouldShowSource(state, node.from, node.to)) return false;
+				// Selection touches the image's line: show source
+				if (isRevealed(node.from, node.to)) return false;
+
+				// The widget replaces the whole node, and a replace across a line break
+				// is illegal from a ViewPlugin (CodeMirror throws a RangeError): show source
+				if (state.doc.lineAt(node.from).number !== state.doc.lineAt(node.to).number) return false;
 
 				const marks: { from: number; to: number }[] = [];
 				const urlNode = node.node.getChild('URL');

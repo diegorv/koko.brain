@@ -1,4 +1,6 @@
 <script lang="ts">
+	import { toast } from 'svelte-sonner';
+
 	import { Button } from '#lib/components/ui/button/index.js';
 	import { Switch } from '#lib/components/ui/switch/index.js';
 	import { setTauriDebugMode } from '#lib/utils/debug.js';
@@ -6,26 +8,38 @@
 	// Deep import on purpose: `decorator-names` is a names-only module with no
 	// imports of its own, so the settings chunk stays free of katex, mermaid
 	// and DOMPurify. Never import the registry in `live-preview.ts` here.
-	import { DECORATOR_NAMES } from '#lib/core/markdown-editor/extensions/live-preview/core/decorator-names.js';
+	import { DECORATOR_LABELS, DECORATOR_NAMES } from '#lib/core/markdown-editor/extensions/live-preview/core/decorator-names.js';
 	import { settingsStore } from '../settings.store.svelte';
-	import BuildInfo from '../BuildInfo.svelte';
 	import SettingItem from './SettingItem.svelte';
 
 	function isDecoratorDisabled(name: string): boolean {
 		return settingsStore.disabledDecorators[name] ?? false;
 	}
+
+	/**
+	 * Starts the log session for a log switch just turned on. `initLogSession`
+	 * swallows its own errors, so the outcome is read from `isLogSessionActive`:
+	 * with no session, `turnOff` sets that switch back to false and no heartbeat
+	 * starts. With a session the other log switch opened, the switch stays on.
+	 */
+	async function startLogSession(turnOff: () => void) {
+		await initLogSession();
+		if (!isLogSessionActive()) {
+			toast.error('Could not start the log file');
+			turnOff();
+			return;
+		}
+		if (settingsStore.debugHeartbeat) startHeartbeat();
+	}
+
+	/** Heartbeat and profiling write only to a log file, so they need one of the log switches on. */
+	const hasLogFile = $derived(settingsStore.debugLogToFile || settingsStore.debugTauriLogToFile);
 </script>
 
 <div class="flex flex-col gap-2">
 	<h2 class="mb-4 text-lg font-semibold">Troubleshooting</h2>
 
-	<h3 class="mb-2 text-sm font-medium text-muted-foreground">About</h3>
-
-	<SettingItem label="Build" description="Release channel, version, commit hash, and build time">
-		<BuildInfo />
-	</SettingItem>
-
-	<h3 class="mb-2 text-sm font-medium text-muted-foreground">Frontend</h3>
+	<h3 class="section-label mb-2">Frontend</h3>
 
 	<SettingItem
 		label="Debug mode"
@@ -48,9 +62,7 @@
 			onCheckedChange={(v) => {
 				settingsStore.updateDebugLogToFile(v);
 				if (v) {
-					initLogSession().then(() => {
-						if (settingsStore.debugHeartbeat) startHeartbeat();
-					});
+					startLogSession(() => settingsStore.updateDebugLogToFile(false));
 				} else if (!settingsStore.debugTauriLogToFile) {
 					teardownLogSession();
 				}
@@ -59,10 +71,24 @@
 	</SettingItem>
 
 	<SettingItem
-		label="Heartbeat ([HB] alive every 250 ms)"
-		description="Emit a heartbeat tick so gaps in the log pinpoint UI freezes. Off by default — only enable when investigating a stall (requires log to file)"
+		label="Save mod run messages to file"
+		description="Save raw run.log text locally. Also requires Save debug log to file. Messages may contain note text, paths, prompts, API responses or secrets. Inspect log files before sharing. Turning this off stops future messages but does not delete content already saved. Existing ctx.log and error diagnostics are unaffected."
 	>
 		<Switch
+			aria-label="Save mod run messages to file"
+			checked={settingsStore.debugModRunMessages}
+			onCheckedChange={(v) => settingsStore.updateDebugModRunMessages(v)}
+		/>
+	</SettingItem>
+
+	<SettingItem
+		label="Heartbeat"
+		description="Log a tick every 250 ms, UI and main-thread stalls, and click-to-paint time. Needs a log file. Leave off unless you are chasing a stall."
+	>
+		<!-- An on value stays enabled so it can always be turned off. -->
+		<Switch
+			aria-label="Heartbeat"
+			disabled={!settingsStore.debugHeartbeat && !hasLogFile}
 			checked={settingsStore.debugHeartbeat}
 			onCheckedChange={(v) => {
 				settingsStore.updateDebugHeartbeat(v);
@@ -80,17 +106,19 @@
 		description="Browse saved log files in the system file manager"
 	>
 		<Button variant="outline" size="sm" onclick={() => openLogDir()}>
-			Open
+			Show in Finder
 		</Button>
 	</SettingItem>
 
-	<h3 class="mt-6 mb-2 text-sm font-medium text-muted-foreground">Live Preview</h3>
+	<h3 class="section-label mt-6 mb-2">Live preview</h3>
 
 	<SettingItem
 		label="Profile decoration plugins"
 		description="Log timing for each live preview decoration rebuild (requires log to file enabled)"
 	>
 		<Switch
+			aria-label="Profile decoration plugins"
+			disabled={!settingsStore.livePreviewProfiling && !hasLogFile}
 			checked={settingsStore.livePreviewProfiling}
 			onCheckedChange={(v) => {
 				settingsStore.updateLivePreviewProfiling(v);
@@ -98,16 +126,18 @@
 		/>
 	</SettingItem>
 
-	<p class="text-xs text-muted-foreground mt-4 mb-2">
-		Disable individual decorators for debugging. Changes require app restart.
+	<h3 class="section-label mt-6 mb-2">Live preview decorators</h3>
+
+	<p class="text-meta text-muted-foreground">
+		Turn one off to isolate a rendering problem. A change applies the next time a note opens.
 	</p>
 
 	{#each DECORATOR_NAMES as name}
 		<SettingItem
-			label={name}
-			description=""
+			label={DECORATOR_LABELS[name]}
 		>
 			<Switch
+				aria-label={DECORATOR_LABELS[name]}
 				checked={!isDecoratorDisabled(name)}
 				onCheckedChange={(v) => {
 					settingsStore.toggleDecorator(name, !v);
@@ -116,7 +146,7 @@
 		</SettingItem>
 	{/each}
 
-	<h3 class="mt-6 mb-2 text-sm font-medium text-muted-foreground">Backend (Tauri)</h3>
+	<h3 class="section-label mt-6 mb-2">Backend (Tauri)</h3>
 
 	<SettingItem
 		label="Tauri debug mode"
@@ -140,9 +170,7 @@
 			onCheckedChange={(v) => {
 				settingsStore.updateDebugTauriLogToFile(v);
 				if (v) {
-					initLogSession().then(() => {
-						if (settingsStore.debugHeartbeat) startHeartbeat();
-					});
+					startLogSession(() => settingsStore.updateDebugTauriLogToFile(false));
 				} else if (!settingsStore.debugLogToFile) {
 					teardownLogSession();
 				}

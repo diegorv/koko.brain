@@ -1,30 +1,78 @@
-import type { NoteRecord } from '#lib/features/collection/collection.types.js';
+import type { PropertyIndexRecord } from '#lib/features/collection/collection.types.js';
 import type { NoteEntryV2 } from '#lib/types/vault-v2.types.js';
 import type { KBPage, KBLink, KBElOptions } from './queryjs.types';
+import type { DataArrayV1, KBApiV1, KBDateTimeV1 } from './contract/kb-api.v1';
 import { DataArray } from './data-array';
 import { KBDateTime } from './kb-datetime';
 import { KBUI } from './kb-ui';
 import { buildKBLink, buildKBPage, buildReverseIndex, parseSource } from './queryjs.logic';
-import { buildResolutionCache } from '#lib/features/backlinks/backlinks.logic.js';
+import { buildResolutionCache } from '#lib/core/filesystem/wikilink-resolution.logic.js';
+import { isViewFile } from '#lib/core/filesystem/fs.logic.js';
 import { openFileInEditor } from '#lib/core/editor/editor.service.js';
 import { clamp } from '#lib/utils/clamp.js';
+import { IS_MAC, isMacContextClick } from '#lib/utils/platform.js';
+import { appendLog } from '#lib/utils/log.service.js';
+import { excludeSystemFolder, isListableNote } from '#lib/features/type-definitions/type-sidebar.logic.js';
+
+/** The built page set: the listed pages in property-index order, and every indexed file's page by path. */
+interface PageSet {
+	/**
+	 * The pages `pages()` lists, in property-index order: notes only, so no
+	 * `.view` file, type definition or system-folder file. Shared: `pages()`
+	 * hands out copies.
+	 */
+	list: KBPage[];
+	/** Every indexed file's page keyed by absolute file path, the left-out ones included (`page()`, `current()`). */
+	byPath: Map<string, KBPage>;
+}
+
+/**
+ * The page set shared by every block at one index state. Keyed on the
+ * entries snapshot array identity (the `getVaultEntries()` memo hands every
+ * block the same array per index version, and a vault switch invalidates it)
+ * plus `collectionStore.version` (bumped on every property-index write) and
+ * the system folder setting (it decides which pages are listed).
+ * Single slot: a new key replaces it. Page objects are shared, so a script
+ * that writes to a page (`mutate`, `p.file.tags.push`) is seen by the other
+ * blocks; only the `pages()` list is per call.
+ */
+let sharedPageSet: {
+	/** The entries snapshot the set was built from (compared by identity). */
+	entries: NoteEntryV2[];
+	/** The `collectionStore.version` the set was built at. */
+	propertyIndexVersion: number;
+	/** The system folder the list was filtered with. */
+	systemFolder: string;
+	/** The built pages. */
+	set: PageSet;
+} | null = null;
 
 /**
  * QueryJS API object.
  * Instantiated per widget render with access to the container DOM and vault data.
  * Provides the `kb` (and legacy `dv`) scripting API for inline queries.
  */
-export class KBAPI {
+export class KBAPI implements KBApiV1 {
+	/** Contract major version (`contract/kb-api.v1.ts`); scripts read it as `kb.version`. */
+	readonly version = 1;
+
 	/** The DOM container to render into */
 	readonly container: HTMLElement;
 
-	private readonly propertyIndex: Map<string, NoteRecord>;
-	private readonly entriesByPath: Map<string, NoteEntryV2>;
+	private readonly propertyIndex: Map<string, PropertyIndexRecord>;
+	private readonly entries: NoteEntryV2[];
+	private readonly propertyIndexVersion: number;
 	private readonly currentFilePath: string;
 	private readonly vaultPath: string;
+	private readonly systemFolder: string;
 	private readonly loadScript: (path: string) => Promise<string>;
-	private _pageCache: { list: KBPage[]; byPath: Map<string, KBPage> } | null = null;
 	private _ui: KBUI | null = null;
+	/**
+	 * The page set this block got on its first read. Held so a block that
+	 * awaits keeps one set (stable page identity, its own `mutate` writes)
+	 * even when a block at a newer index state replaces the shared slot.
+	 */
+	private _pageSet: PageSet | null = null;
 	/**
 	 * Pending `kb.view()` / `dv.view()` promises started during the current
 	 * script execution. The widget calls `awaitAllPending()` after running
@@ -37,39 +85,50 @@ export class KBAPI {
 
 	constructor(opts: {
 		container: HTMLElement;
-		propertyIndex: Map<string, NoteRecord>;
+		propertyIndex: Map<string, PropertyIndexRecord>;
 		entries: NoteEntryV2[];
+		/** `collectionStore.version` read together with `propertyIndex`; keys the shared page set. */
+		propertyIndexVersion: number;
 		currentFilePath: string;
 		vaultPath: string;
+		/** Settings > Files & Folders > System folder (vault-relative); its files are left out of `pages()`, blank keeps them. */
+		systemFolder: string;
 		loadScript: (path: string) => Promise<string>;
 	}) {
 		this.container = opts.container;
 		this.propertyIndex = opts.propertyIndex;
-		this.entriesByPath = new Map(opts.entries.map((e) => [e.path, e]));
+		this.entries = opts.entries;
+		this.propertyIndexVersion = opts.propertyIndexVersion;
 		this.currentFilePath = opts.currentFilePath;
 		this.vaultPath = opts.vaultPath;
+		this.systemFolder = opts.systemFolder;
 		this.loadScript = opts.loadScript;
 	}
 
 	// ── Query methods ──
 
 	/**
-	 * Returns all pages, optionally filtered by a source string.
+	 * Returns every note's page, optionally filtered by a source string. A
+	 * `.view` file, a type definition and a file under the system folder are
+	 * not pages here (`page(path)` still finds them); archived notes are.
 	 * kb.pages() — all pages
 	 * kb.pages('#tag') — pages with that tag (includes subtags)
-	 * kb.pages('"folder"') — pages in that folder
+	 * kb.pages('"folder"') — pages in that folder and its subfolders; the folder
+	 * is vault-relative, or absolute when it starts with `/`
 	 */
 	pages(source?: string): DataArray<KBPage> {
 		const cache = this.ensureCache();
 
 		if (source) {
-			const filter = parseSource(source);
+			const filter = parseSource(source, this.vaultPath);
 			if (filter) {
 				return new DataArray(cache.list.filter(filter));
 			}
 		}
 
-		return new DataArray(cache.list);
+		// A copy: the list is shared by every block at this index state, and
+		// DataArray methods such as `mutate` work on the array they were given.
+		return new DataArray(cache.list.slice());
 	}
 
 	/** Returns file paths, optionally filtered by source */
@@ -117,16 +176,16 @@ export class KBAPI {
 	 * Start and end are normalized via tryDate — accepts any date-like input.
 	 * Returns an empty DataArray if either bound is not parseable or start > end.
 	 */
-	getDaysInRange(start: unknown, end: unknown): DataArray<KBDateTime> {
+	getDaysInRange(start: unknown, end: unknown): DataArray<KBDateTimeV1> {
 		const startDt = KBDateTime.tryParse(start);
 		const endDt = KBDateTime.tryParse(end);
-		if (!startDt || !endDt) return new DataArray<KBDateTime>([]);
+		if (!startDt || !endDt) return new DataArray<KBDateTimeV1>([]);
 
 		const startDay = startDt.startOf('day');
 		const endDay = endDt.startOf('day');
-		if (startDay > endDay) return new DataArray<KBDateTime>([]);
+		if (startDay > endDay) return new DataArray<KBDateTimeV1>([]);
 
-		const days: KBDateTime[] = [];
+		const days: KBDateTimeV1[] = [];
 		let current = startDay;
 		while (current <= endDay) {
 			days.push(current);
@@ -254,7 +313,7 @@ export class KBAPI {
 	}
 
 	/** Renders a table with headers and rows */
-	table(headers: string[], rows: unknown[][] | DataArray<unknown[]>): HTMLElement {
+	table<R extends unknown[]>(headers: string[], rows: R[] | DataArrayV1<R>): HTMLElement {
 		const arr = rows instanceof DataArray ? rows.array() : rows;
 		const table = document.createElement('table');
 		table.className = 'cm-lp-qjs-table';
@@ -282,7 +341,11 @@ export class KBAPI {
 		}
 		table.appendChild(tbody);
 
-		this.container.appendChild(table);
+		// Wide tables scroll sideways inside this div; the `<table>` is still what is returned.
+		const scroll = document.createElement('div');
+		scroll.className = 'cm-lp-table-scroll';
+		scroll.appendChild(table);
+		this.container.appendChild(scroll);
 		return table;
 	}
 
@@ -364,39 +427,69 @@ export class KBAPI {
 
 	// ── Private helpers ──
 
-	/** Builds and caches all KBPages on first access, returns the cache */
-	private ensureCache(): { list: KBPage[]; byPath: Map<string, KBPage> } {
-		if (!this._pageCache) {
-			const allFilePaths = Array.from(this.propertyIndex.keys());
-			const allEntries = Array.from(this.entriesByPath.values());
-			const reverseIndex = buildReverseIndex(allEntries);
-			// Build the wikilink resolution cache ONCE (O(N)) instead of letting
-			// buildKBPage rescan allFilePaths for every outgoing wikilink of every
-			// page. Without this, outlink resolution is O(N×L) per page and
-			// O(N²×L) across all pages (~17M ops on a 1870-note vault) — that's
-			// what the 1+ s cold-start cost of the first kb.pages() call was.
-			const resolutionCache = buildResolutionCache(allFilePaths);
-			const list = allFilePaths.map((fp) => {
-				const record = this.propertyIndex.get(fp)!;
-				const entry = this.entriesByPath.get(fp);
-				return buildKBPage(
-					record,
-					entry,
-					allFilePaths,
-					reverseIndex,
-					resolutionCache,
-				);
-			});
-			const byPath = new Map<string, KBPage>();
-			for (const page of list) {
-				byPath.set(page.file.path, page);
-			}
-			this._pageCache = { list, byPath };
+	/**
+	 * Returns the shared page set for this block's entries snapshot,
+	 * property-index version and system folder, building it on a key miss. The build is logged
+	 * as `ensureCache N=<pages> <ms>` (QJS-PROFILE) to tell its cost apart
+	 * from the rest of a block run.
+	 */
+	private ensureCache(): PageSet {
+		if (this._pageSet) return this._pageSet;
+		if (
+			sharedPageSet &&
+			sharedPageSet.entries === this.entries &&
+			sharedPageSet.propertyIndexVersion === this.propertyIndexVersion &&
+			sharedPageSet.systemFolder === this.systemFolder
+		) {
+			this._pageSet = sharedPageSet.set;
+			return this._pageSet;
 		}
-		return this._pageCache;
+		const start = performance.now();
+		const entriesByPath = new Map(this.entries.map((e) => [e.path, e]));
+		const allFilePaths = Array.from(this.propertyIndex.keys());
+		const reverseIndex = buildReverseIndex(Array.from(entriesByPath.values()));
+		// Build the wikilink resolution cache ONCE (O(N)) instead of letting
+		// buildKBPage rescan allFilePaths for every outgoing wikilink of every
+		// page. Without this, outlink resolution is O(N×L) per page and
+		// O(N²×L) across all pages (~17M ops on a 1870-note vault) — that's
+		// what the 1+ s cold-start cost of the first kb.pages() call was.
+		const resolutionCache = buildResolutionCache(allFilePaths);
+		const pages = allFilePaths.map((fp) => {
+			const record = this.propertyIndex.get(fp)!;
+			const entry = entriesByPath.get(fp);
+			return buildKBPage(
+				record,
+				entry,
+				allFilePaths,
+				reverseIndex,
+				resolutionCache,
+				this.vaultPath,
+			);
+		});
+		const byPath = new Map<string, KBPage>();
+		for (const page of pages) {
+			byPath.set(page.file.path, page);
+		}
+		// Notes only: `isListableNote` on the entry, or the `.view` extension for
+		// a property-index path that has no entry, with the system folder out.
+		// Unlike the rail's rows, archived notes stay in (13-queryjs.md).
+		const listed = new Set(
+			excludeSystemFolder(Array.from(this.propertyIndex.values()), this.vaultPath, this.systemFolder)
+				.filter((record) => {
+					const entry = entriesByPath.get(record.path);
+					return entry ? isListableNote(entry) : !isViewFile(record.path);
+				})
+				.map((record) => record.path),
+		);
+		const list = pages.filter((page) => listed.has(page.file.path));
+		const set = { list, byPath };
+		this._pageSet = set;
+		sharedPageSet = { entries: this.entries, propertyIndexVersion: this.propertyIndexVersion, systemFolder: this.systemFolder, set };
+		appendLog('QJS-PROFILE', `ensureCache N=${pages.length} ${(performance.now() - start).toFixed(1)}ms`);
+		return set;
 	}
 
-	/** Renders a value into an element — KBLink as clickable <a>, HTMLElement appended directly, dates as strings */
+	/** Renders a value into an element — KBLink as clickable <a>, HTMLElement appended directly, dates as strings; dates and numbers get `cm-lp-qjs-nowrap` */
 	private renderValue(el: HTMLElement, value: unknown): void {
 		if (value instanceof HTMLElement) {
 			el.appendChild(value);
@@ -416,6 +509,8 @@ export class KBAPI {
 			a.className = 'cm-lp-qjs-link';
 			a.href = '#';
 			a.addEventListener('mousedown', (e) => {
+				// Right click and macOS Ctrl+click mean the context menu: keep the default.
+				if (e.button !== 0 || isMacContextClick(e, IS_MAC)) return;
 				e.preventDefault();
 				e.stopPropagation();
 				openFileInEditor(link.path);
@@ -423,8 +518,13 @@ export class KBAPI {
 			el.appendChild(a);
 		} else if (value instanceof KBDateTime) {
 			el.textContent = value.toISODate();
+			el.classList.add('cm-lp-qjs-nowrap');
 		} else if (value instanceof Date) {
 			el.textContent = value.toISOString().split('T')[0];
+			el.classList.add('cm-lp-qjs-nowrap');
+		} else if (typeof value === 'number') {
+			el.textContent = String(value);
+			el.classList.add('cm-lp-qjs-nowrap');
 		} else if (Array.isArray(value)) {
 			el.textContent = value.map(String).join(', ');
 		} else {
@@ -446,4 +546,20 @@ export class KBAPI {
 		}
 		return normalized;
 	}
+}
+
+/**
+ * Runs the body of a `` ```queryjs `` block against `api`, the step the block
+ * widget and the help-example contract tests share.
+ *
+ * The body is wrapped in an async IIFE so it can use top-level `await`, and
+ * `awaitAllPending()` then waits on every `kb.view()` it started, awaited or
+ * not, so the DOM is complete when this resolves. An error thrown by the body
+ * rejects the returned Promise; the caller renders it. Unlike `view()`, the
+ * body gets no `input` and is always wrapped.
+ */
+export async function runQueryjsBlock(api: KBAPI, jsContent: string): Promise<void> {
+	const fn = new Function('kb', 'dv', `return (async () => { ${jsContent} })()`);
+	await Promise.resolve(fn(api, api));
+	await api.awaitAllPending();
 }

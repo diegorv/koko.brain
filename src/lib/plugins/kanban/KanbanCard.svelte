@@ -1,13 +1,15 @@
 <script lang="ts">
-	import { untrack } from 'svelte';
+	import { tick, untrack } from 'svelte';
 	import Check from '@lucide/svelte/icons/check';
 	import GripVertical from '@lucide/svelte/icons/grip-vertical';
 	import Pencil from '@lucide/svelte/icons/pencil';
 	import Trash2 from '@lucide/svelte/icons/trash-2';
 	import Archive from '@lucide/svelte/icons/archive';
 	import Palette from '@lucide/svelte/icons/palette';
+	import Tag from '@lucide/svelte/icons/tag';
+	import ArrowRightLeft from '@lucide/svelte/icons/arrow-right-left';
 	import type { KanbanItem } from './kanban.types';
-	import { extractCardDate, setCardDate, removeCardDate, getDateProximity, extractCardWikilinks, extractCardColor, setCardColor, removeCardColor, stripCardMetadata, type DateProximity } from './kanban.logic';
+	import { extractCardDate, setCardDate, removeCardDate, cardProximity, PROXIMITY_CLASSES, secondaryTextClass, extractCardWikilinks, extractCardColor, setCardColor, removeCardColor, stripCardMetadata, extractCardTags } from './kanban.logic';
 	import { loadLinkedFileContent } from './kanban.service';
 	import { formatNow } from '#lib/utils/date.js';
 	import { COLOR_PRESET_BG, COLOR_PRESET_TEXT } from '#lib/utils/color-presets.js';
@@ -23,10 +25,16 @@
 		tagColors?: Record<string, string>;
 		onSetTagColor?: (tag: string, color: string) => void;
 		onRemoveTagColor?: (tag: string) => void;
+		/** Called with a tag (no `#`) when its chip is clicked */
+		onTagClick?: (tag: string) => void;
 		onToggle: () => void;
 		onUpdate: (text: string) => void;
 		onDelete: () => void;
 		onArchive: () => void;
+		/** The lanes "Move to" lists: every lane but the card's own */
+		moveTargets?: { id: string; title: string }[];
+		/** Called with the target lane id when a "Move to" entry is chosen */
+		onMove?: (toLaneId: string) => void;
 		onStartEdit: () => void;
 		onStopEdit: () => void;
 		onWikilinkClick?: (target: string, heading?: string) => void;
@@ -44,10 +52,13 @@
 		tagColors = {},
 		onSetTagColor,
 		onRemoveTagColor,
+		onTagClick,
 		onToggle,
 		onUpdate,
 		onDelete,
 		onArchive,
+		moveTargets = [],
+		onMove,
 		onWikilinkClick,
 		isFocused = false,
 		isDragging = false,
@@ -66,13 +77,34 @@
 	function handleKeydown(e: KeyboardEvent) {
 		if (suggestionsRef?.handleKeydown(e)) return;
 
-		if (e.key === 'Enter' && !e.shiftKey) {
+		if (e.key === 'Enter') {
+			// Card text is one line (kanban.logic toCardText): Shift+Enter inserts nothing.
 			e.preventDefault();
-			commitEdit();
+			if (!e.shiftKey) {
+				const boardRoot = findBoardRoot();
+				commitEdit();
+				focusAfterUnmount(boardRoot);
+			}
 		} else if (e.key === 'Escape') {
+			const boardRoot = findBoardRoot();
 			editText = item.text;
 			onStopEdit();
+			focusAfterUnmount(boardRoot);
 		}
+	}
+
+	function findBoardRoot(): HTMLElement | null {
+		return inputEl?.closest<HTMLElement>('[data-kanban-board]') ?? null;
+	}
+
+	/**
+	 * Hands focus to the board root so its arrow keys keep working. It waits for
+	 * the textarea to unmount: focusing earlier blurs it, and `onblur={commitEdit}`
+	 * would run a second commit against the old `item`.
+	 */
+	async function focusAfterUnmount(boardRoot: HTMLElement | null) {
+		await tick();
+		boardRoot?.focus();
 	}
 
 	function handleWikilinkSelect(filename: string, from: number, to: number) {
@@ -89,7 +121,8 @@
 	}
 
 	function commitEdit() {
-		const trimmed = editText.trim();
+		// A multi-line paste is joined into one line, the same model updateItem enforces.
+		const trimmed = editText.replace(/\r?\n/g, ' ').trim();
 		if (trimmed && trimmed !== item.text) {
 			onUpdate(trimmed);
 		} else {
@@ -106,21 +139,26 @@
 		}
 	});
 
+	// Grows the textarea to its content on open and on every edit. It measures
+	// after tick(): on open, the effect above writes `editText` in the same flush,
+	// before `bind:value` has put it into the textarea.
+	$effect(() => {
+		void editText;
+		const el = inputEl;
+		if (!el) return;
+		tick().then(() => {
+			el.style.height = 'auto';
+			el.style.height = `${el.scrollHeight}px`;
+		});
+	});
+
 	let cardDate = $derived(extractCardDate(item.text));
 	let cardColor = $derived(extractCardColor(item.text));
 	let displayText = $derived(stripCardMetadata(item.text));
-	let dateProximity = $derived(getDateProximity(cardDate, formatNow('YYYY-MM-DD')));
+	let cardTags = $derived(extractCardTags(displayText));
+	let dateProximity = $derived(cardProximity(cardDate, formatNow('YYYY-MM-DD'), item.checked));
 
 	const COLOR_NAMES = ['blue', 'green', 'red', 'orange', 'purple', 'yellow', 'gray'] as const;
-
-	const PROXIMITY_BORDER: Record<DateProximity, string> = {
-		overdue: 'border-l-4 border-l-red-500',
-		today: 'border-l-4 border-l-yellow-500',
-		tomorrow: 'border-l-4 border-l-orange-400',
-		upcoming: 'border-l-4 border-l-blue-400',
-		future: '',
-		none: '',
-	};
 
 	function handleDateChange(newDate: string | null) {
 		if (newDate) {
@@ -162,8 +200,8 @@
 	<ContextMenu.Trigger>
 		{#snippet children()}
 			<div
-				class="group flex items-start gap-1.5 rounded-lg border border-border bg-background p-2 text-sm shadow-sm transition-colors hover:border-primary/30 {PROXIMITY_BORDER[dateProximity]} {isDragging ? 'opacity-50' : ''} {isFocused ? 'ring-2 ring-primary' : ''}"
-				style={cardColor ? `background: ${COLOR_PRESET_BG[cardColor]}` : ''}
+				class="group flex items-start gap-1.5 rounded-md border border-border bg-background p-2 text-sm shadow-sm transition-colors hover:border-primary/30 {PROXIMITY_CLASSES[dateProximity].border} {isDragging ? 'opacity-50' : ''} {isFocused ? 'ring-2 ring-primary' : ''}"
+				style={cardColor ? `background-image: linear-gradient(${COLOR_PRESET_BG[cardColor]}, ${COLOR_PRESET_BG[cardColor]})` : ''}
 				draggable={!disableDrag}
 				ondragstart={disableDrag ? undefined : onDragStart}
 				ondragend={disableDrag ? undefined : onDragEnd}
@@ -172,8 +210,8 @@
 				role="listitem"
 			>
 				<button
-					class="mt-0.5 flex size-4 shrink-0 items-center justify-center rounded border transition-colors
-						{item.checked ? 'border-primary bg-primary text-primary-foreground' : 'border-muted-foreground/40 hover:border-primary'}"
+					class="mt-0.5 flex size-4 shrink-0 items-center justify-center rounded-xs border transition-colors
+						{item.checked ? 'border-primary bg-primary text-primary-foreground' : 'border-muted-foreground hover:border-primary'}"
 					onclick={onToggle}
 					aria-label={item.checked ? 'Uncheck' : 'Check'}
 				>
@@ -191,7 +229,7 @@
 							oninput={updateCursorPos}
 							onclick={updateCursorPos}
 							onblur={commitEdit}
-							class="min-h-[1.25rem] w-full resize-none border-none bg-transparent p-0 text-sm leading-5 outline-none"
+							class="min-h-[1.25rem] w-full resize-none overflow-hidden border-none bg-transparent p-0 text-sm leading-5 outline-none"
 							rows="1"
 						></textarea>
 						<KanbanWikilinkSuggestions
@@ -203,18 +241,28 @@
 					</div>
 				{:else}
 					<div class="flex flex-1 flex-col gap-1">
-						<!-- svelte-ignore a11y_no_static_element_interactions -->
-						<span
-							class="leading-5 cursor-pointer select-none {item.checked ? 'text-muted-foreground line-through' : ''}"
-							ondblclick={onStartEdit}
-						>
-							<KanbanCardText text={displayText} {tagColors} {onWikilinkClick} {onSetTagColor} {onRemoveTagColor} />
-						</span>
-						<div class="flex flex-wrap items-center gap-1">
-							<KanbanDatePicker date={cardDate} proximity={dateProximity} onDateChange={handleDateChange} />
+						<div class="flex items-start gap-1">
+							<!-- svelte-ignore a11y_no_static_element_interactions -->
+							<span
+								class="min-w-0 flex-1 leading-5 cursor-pointer select-none {item.checked ? `${secondaryTextClass(cardColor)} line-through` : ''}"
+								ondblclick={onStartEdit}
+							>
+								<KanbanCardText text={displayText} {tagColors} {onWikilinkClick} {onTagClick} />
+							</span>
+							{#if !cardDate}
+								<!-- Outside the dblclick span. The popover content is inline, so the wrapper stays opaque while it is open; WebKit does not focus a clicked button, so focus-within alone would not hold it. -->
+								<div class="shrink-0 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 has-[[data-state=open]]:opacity-100">
+									<KanbanDatePicker date={cardDate} proximity={dateProximity} onDateChange={handleDateChange} />
+								</div>
+							{/if}
 						</div>
+						{#if cardDate}
+							<div class="flex flex-wrap items-center gap-1">
+								<KanbanDatePicker date={cardDate} proximity={dateProximity} onDateChange={handleDateChange} />
+							</div>
+						{/if}
 						{#if linkedContent}
-							<div class="max-h-32 overflow-y-auto border-t border-border/50 pt-1 text-xs leading-relaxed text-muted-foreground whitespace-pre-wrap break-words">
+							<div class="line-clamp-3 border-t border-border/50 pt-1 text-xs leading-relaxed {secondaryTextClass(cardColor)} whitespace-pre-wrap break-words">
 								{linkedContent}
 							</div>
 						{/if}
@@ -231,23 +279,36 @@
 	</ContextMenu.Trigger>
 	<ContextMenu.Content class="w-40">
 		<ContextMenu.Item onclick={onStartEdit}>
-			<Pencil class="mr-2 size-4" />
+			<Pencil class="size-4" />
 			Edit
 		</ContextMenu.Item>
 		<ContextMenu.Item onclick={onArchive}>
-			<Archive class="mr-2 size-4" />
+			<Archive class="size-4" />
 			Archive
 		</ContextMenu.Item>
 		<ContextMenu.Sub>
+			<ContextMenu.SubTrigger disabled={moveTargets.length === 0}>
+				<ArrowRightLeft class="size-4" />
+				Move to
+			</ContextMenu.SubTrigger>
+			<ContextMenu.SubContent>
+				{#each moveTargets as lane (lane.id)}
+					<ContextMenu.Item onclick={() => onMove?.(lane.id)}>
+						{lane.title}
+					</ContextMenu.Item>
+				{/each}
+			</ContextMenu.SubContent>
+		</ContextMenu.Sub>
+		<ContextMenu.Sub>
 			<ContextMenu.SubTrigger>
-				<Palette class="mr-2 size-4" />
-				Card Color
+				<Palette class="size-4" />
+				Card color
 			</ContextMenu.SubTrigger>
 			<ContextMenu.SubContent>
 				<div class="flex gap-1.5 p-2">
 					{#each COLOR_NAMES as color}
 						<button
-							class="size-5 rounded-full ring-offset-1 transition-transform hover:scale-110 {cardColor === color ? 'ring-2 ring-foreground' : ''}"
+							class="size-5 rounded-full border border-input ring-offset-1 transition-opacity hover:opacity-80 {cardColor === color ? 'ring-2 ring-foreground' : ''}"
 							style="background: {COLOR_PRESET_TEXT[color]}"
 							onclick={() => handleColorChange(color)}
 							title={color}
@@ -258,14 +319,45 @@
 				{#if cardColor}
 					<ContextMenu.Separator />
 					<ContextMenu.Item onclick={handleColorRemove}>
-						Remove Color
+						Remove color
 					</ContextMenu.Item>
 				{/if}
 			</ContextMenu.SubContent>
 		</ContextMenu.Sub>
-		<ContextMenu.Separator />
-		<ContextMenu.Item onclick={onDelete} class="text-destructive">
-			<Trash2 class="mr-2 size-4" />
+		{#if cardTags.length > 0 && onSetTagColor}
+			<ContextMenu.Sub>
+				<ContextMenu.SubTrigger>
+					<Tag class="size-4" />
+					Tag color
+				</ContextMenu.SubTrigger>
+				<ContextMenu.SubContent>
+					{#each cardTags as tag, i (tag)}
+						{#if i > 0}
+							<ContextMenu.Separator />
+						{/if}
+						<ContextMenu.Label>#{tag}</ContextMenu.Label>
+						<div class="flex gap-1.5 px-2 pb-2">
+							{#each COLOR_NAMES as color}
+								<button
+									class="size-5 rounded-full border border-input ring-offset-1 transition-opacity hover:opacity-80 {tagColors[tag] === color ? 'ring-2 ring-foreground' : ''}"
+									style="background: {COLOR_PRESET_TEXT[color]}"
+									onclick={() => onSetTagColor(tag, color)}
+									title={color}
+									type="button"
+								></button>
+							{/each}
+						</div>
+						{#if tagColors[tag] && tagColors[tag] !== 'gray'}
+							<ContextMenu.Item onclick={() => onRemoveTagColor?.(tag)}>
+								Reset to default
+							</ContextMenu.Item>
+						{/if}
+					{/each}
+				</ContextMenu.SubContent>
+			</ContextMenu.Sub>
+		{/if}
+		<ContextMenu.Item variant="destructive" onclick={onDelete}>
+			<Trash2 class="size-4" />
 			Delete
 		</ContextMenu.Item>
 	</ContextMenu.Content>

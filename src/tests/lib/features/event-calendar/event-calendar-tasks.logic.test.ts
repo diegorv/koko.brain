@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { monthCellSlots, tasksByDay, tasksFromGroups, type CalendarTask } from '#lib/features/event-calendar/event-calendar-tasks.logic.js';
+import {
+	monthCellSlots,
+	monthChipCapacity,
+	taskLaneCells,
+	tasksByDay,
+	tasksFromGroups,
+	type CalendarTask,
+} from '#lib/features/event-calendar/event-calendar-tasks.logic.js';
 import { MONTH_MAX_CHIPS } from '#lib/features/event-calendar/event-calendar-view.logic.js';
 import type { FileTaskGroupV2, TaskV2 } from '#lib/types/vault-v2.types.js';
 
@@ -98,6 +105,43 @@ describe('tasksByDay', () => {
 	});
 });
 
+describe('taskLaneCells', () => {
+	const WEEK = ['2026-11-10', '2026-11-11', '2026-11-12'];
+	/** `n` tasks due on `date`, on lines 1..n. */
+	const onDay = (date: string, n: number) => Array.from({ length: n }, (_, i) => calendarTask({ date, line: i + 1 }));
+
+	it('caps a busy day of several visible days at 2 chips and counts the rest', () => {
+		const tasks = onDay('2026-11-11', 5);
+
+		const cells = taskLaneCells(tasks, WEEK);
+
+		expect(cells.map((c) => c.day)).toEqual(WEEK);
+		expect(cells[1].chips).toEqual(tasks.slice(0, 2));
+		expect(cells[1].overflow).toBe(3);
+		expect(cells[0]).toEqual({ day: '2026-11-10', chips: [], overflow: 0 });
+	});
+
+	it('shows all of a day with exactly 3 tasks', () => {
+		const tasks = onDay('2026-11-10', 3);
+
+		const [cell] = taskLaneCells(tasks, WEEK);
+
+		expect(cell.chips).toEqual(tasks);
+		expect(cell.overflow).toBe(0);
+	});
+
+	it('never caps with one visible day', () => {
+		const tasks = onDay('2026-11-10', 5);
+
+		expect(taskLaneCells(tasks, ['2026-11-10'])).toEqual([{ day: '2026-11-10', chips: tasks, overflow: 0 }]);
+	});
+
+	it('drops tasks outside the visible days and returns no cells for no days', () => {
+		expect(taskLaneCells([calendarTask({ date: '2026-12-01' })], WEEK).every((c) => c.chips.length === 0)).toBe(true);
+		expect(taskLaneCells([calendarTask({ date: '2026-11-10' })], [])).toEqual([]);
+	});
+});
+
 describe('monthCellSlots', () => {
 	it('shows every item when they fit', () => {
 		expect(monthCellSlots(1, 1)).toEqual({ events: 1, tasks: 1, hidden: 0 });
@@ -111,5 +155,37 @@ describe('monthCellSlots', () => {
 
 	it('counts every task behind "+N more" when events fill the cell', () => {
 		expect(monthCellSlots(MONTH_MAX_CHIPS + 1, 2)).toEqual({ events: MONTH_MAX_CHIPS, tasks: 0, hidden: 3 });
+	});
+
+	it('leaves the last slot to "+N more" when a measured cell overflows', () => {
+		const capacity = { all: 3, withFooter: 2 };
+
+		expect(monthCellSlots(4, 0, capacity)).toEqual({ events: 2, tasks: 0, hidden: 2 });
+		expect(monthCellSlots(1, 3, capacity)).toEqual({ events: 1, tasks: 1, hidden: 2 });
+	});
+
+	it('shows every item of a measured cell that holds them all, without "+N more"', () => {
+		expect(monthCellSlots(3, 0, { all: 3, withFooter: 2 })).toEqual({ events: 3, tasks: 0, hidden: 0 });
+		expect(monthCellSlots(1, 2, { all: 3, withFooter: 2 })).toEqual({ events: 1, tasks: 2, hidden: 0 });
+	});
+
+	it('keeps MONTH_MAX_CHIPS chips beside "+N more" without a capacity', () => {
+		expect(monthCellSlots(5, 0)).toEqual({ events: MONTH_MAX_CHIPS, tasks: 0, hidden: 5 - MONTH_MAX_CHIPS });
+	});
+});
+
+describe('monthChipCapacity', () => {
+	it('fits 3 chips, or 2 beside the footer, in a 125 px row', () => {
+		expect(monthChipCapacity(125)).toEqual({ all: 3, withFooter: 2 });
+	});
+
+	it('grows with a taller row', () => {
+		expect(monthChipCapacity(200)).toEqual({ all: 6, withFooter: 5 });
+	});
+
+	it('never drops below one chip in a short or unusable row', () => {
+		expect(monthChipCapacity(40)).toEqual({ all: 1, withFooter: 1 });
+		expect(monthChipCapacity(0)).toEqual({ all: 1, withFooter: 1 });
+		expect(monthChipCapacity(-10)).toEqual({ all: 1, withFooter: 1 });
 	});
 });

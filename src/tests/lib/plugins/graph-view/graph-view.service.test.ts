@@ -1,4 +1,8 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { setupLocalStorage } from '../../../fixtures/localStorage.fixture';
+
+// vaultStore.open() persists the recent-vaults list.
+setupLocalStorage();
 
 vi.mock('@tauri-apps/api/core', () => ({
 	invoke: vi.fn(),
@@ -7,7 +11,8 @@ vi.mock('@tauri-apps/api/core', () => ({
 import { invoke } from '@tauri-apps/api/core';
 import { editorStore } from '#lib/core/editor/editor.store.svelte.js';
 import { graphViewStore } from '#lib/plugins/graph-view/graph-view.store.svelte.js';
-import { GRAPH_VIRTUAL_PATH } from '#lib/core/editor/editor.logic.js';
+import { vaultStore } from '#lib/core/vault/vault.store.svelte.js';
+import { GRAPH_VIRTUAL_PATH, TAGS_VIRTUAL_PATH } from '#lib/core/editor/editor.logic.js';
 import {
 	buildGraph,
 	openGraphTab,
@@ -39,6 +44,21 @@ describe('buildGraph', () => {
 		expect(result.links).toHaveLength(1);
 		expect(result.links[0].source).toBe('/vault/a.md');
 		expect(result.links[0].target).toBe('/vault/b.md');
+	});
+
+	it('links a path-style target to its file under the open vault before an earlier suffix match', async () => {
+		vaultStore._reset();
+		vaultStore.open('/vault');
+		vi.mocked(invoke).mockResolvedValue([
+			entryV2WithContent('/vault/a.md', 'Link to [[b/foo.md]]'),
+			entryV2('/vault/x/b/foo.md'),
+			entryV2('/vault/b/foo.md'),
+		]);
+
+		const result = await buildGraph();
+
+		expect(result.links.map((l) => [l.source, l.target])).toEqual([['/vault/a.md', '/vault/b/foo.md']]);
+		vaultStore._reset();
 	});
 
 	it('computes link counts correctly', async () => {
@@ -114,6 +134,59 @@ describe('openGraphTab', () => {
 		expect(editorStore.tabs).toHaveLength(2);
 		expect(editorStore.activeIndex).toBe(0);
 	});
+
+	it('centers on the markdown note that was active when the graph opened', () => {
+		editorStore.addTab({ path: '/vault/A.md', name: 'A.md', content: '', savedContent: '' });
+
+		openGraphTab();
+
+		expect(editorStore.activeTabPath).toBe(GRAPH_VIRTUAL_PATH);
+		expect(graphViewStore.centerPath).toBe('/vault/A.md');
+	});
+
+	it('leaves the center null when no tab is open', () => {
+		openGraphTab();
+
+		expect(graphViewStore.centerPath).toBeNull();
+	});
+
+	it('leaves the center null when opened from another virtual tab', () => {
+		editorStore.addTab({ path: TAGS_VIRTUAL_PATH, name: 'Tags', content: '', savedContent: '', fileType: 'tags' });
+
+		openGraphTab();
+
+		expect(graphViewStore.centerPath).toBeNull();
+	});
+
+	it('leaves the center null when the active tab is not a markdown note', () => {
+		editorStore.addTab({ path: '/vault/board.canvas', name: 'board.canvas', content: '', savedContent: '', fileType: 'canvas' });
+
+		openGraphTab();
+
+		expect(graphViewStore.centerPath).toBeNull();
+	});
+
+	it('updates the center when focusing an already open graph tab from another note', () => {
+		editorStore.addTab({ path: '/vault/B.md', name: 'B.md', content: '', savedContent: '' });
+		openGraphTab();
+		expect(graphViewStore.centerPath).toBe('/vault/B.md');
+		editorStore.addTab({ path: '/vault/A.md', name: 'A.md', content: '', savedContent: '' });
+
+		openGraphTab();
+
+		expect(editorStore.activeTabPath).toBe(GRAPH_VIRTUAL_PATH);
+		expect(graphViewStore.centerPath).toBe('/vault/A.md');
+	});
+
+	it('keeps the center when called while the graph tab is already active', () => {
+		editorStore.addTab({ path: '/vault/A.md', name: 'A.md', content: '', savedContent: '' });
+		openGraphTab();
+
+		openGraphTab();
+
+		expect(editorStore.activeTabPath).toBe(GRAPH_VIRTUAL_PATH);
+		expect(graphViewStore.centerPath).toBe('/vault/A.md');
+	});
 });
 
 describe('closeGraphTab', () => {
@@ -174,6 +247,76 @@ describe('toggleGraphTab', () => {
 
 		expect(editorStore.tabs).toHaveLength(2);
 		expect(editorStore.activeIndex).toBe(0);
+	});
+
+	it('centers on the active note when it opens the graph', () => {
+		editorStore.addTab({ path: '/vault/A.md', name: 'A.md', content: '', savedContent: '' });
+
+		toggleGraphTab();
+
+		expect(graphViewStore.centerPath).toBe('/vault/A.md');
+	});
+
+	it('updates the center when it focuses the open graph tab from another note', () => {
+		openGraphTab();
+		expect(graphViewStore.centerPath).toBeNull();
+		editorStore.addTab({ path: '/vault/A.md', name: 'A.md', content: '', savedContent: '' });
+
+		toggleGraphTab();
+
+		expect(editorStore.activeTabPath).toBe(GRAPH_VIRTUAL_PATH);
+		expect(graphViewStore.centerPath).toBe('/vault/A.md');
+	});
+});
+
+describe('local depth across reopen', () => {
+	beforeEach(() => {
+		vi.clearAllMocks();
+		editorStore.reset();
+		graphViewStore.reset();
+	});
+
+	it('openGraphTab resets the depth to 1 when it creates the tab again after a close', () => {
+		openGraphTab();
+		graphViewStore.setLocalDepth(3);
+		closeGraphTab();
+
+		openGraphTab();
+
+		expect(graphViewStore.localDepth).toBe(1);
+	});
+
+	it('toggleGraphTab resets the depth to 1 when it opens the tab again after closing it', () => {
+		toggleGraphTab();
+		graphViewStore.setLocalDepth(3);
+		toggleGraphTab();
+		expect(editorStore.tabs).toHaveLength(0);
+
+		toggleGraphTab();
+
+		expect(graphViewStore.localDepth).toBe(1);
+	});
+
+	it('openGraphTab keeps the depth when it focuses the open tab', () => {
+		openGraphTab();
+		graphViewStore.setLocalDepth(3);
+		editorStore.addTab({ path: '/vault/A.md', name: 'A.md', content: '', savedContent: '' });
+
+		openGraphTab();
+
+		expect(editorStore.activeTabPath).toBe(GRAPH_VIRTUAL_PATH);
+		expect(graphViewStore.localDepth).toBe(3);
+	});
+
+	it('toggleGraphTab keeps the depth when it focuses the open tab', () => {
+		openGraphTab();
+		graphViewStore.setLocalDepth(3);
+		editorStore.addTab({ path: '/vault/A.md', name: 'A.md', content: '', savedContent: '' });
+
+		toggleGraphTab();
+
+		expect(editorStore.activeTabPath).toBe(GRAPH_VIRTUAL_PATH);
+		expect(graphViewStore.localDepth).toBe(3);
 	});
 });
 

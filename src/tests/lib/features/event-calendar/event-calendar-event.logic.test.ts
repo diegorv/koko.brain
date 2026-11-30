@@ -21,8 +21,8 @@ import {
 	type EventDefaults,
 } from '#lib/features/event-calendar/event-calendar-event.logic.js';
 import type { EventDraft, EventNote, PendingWrite } from '#lib/features/event-calendar/event-calendar.types.js';
-import { _resetParseFrontmatterCache, parseFrontmatterProperties } from '#lib/features/properties/properties.logic.js';
-import type { Property } from '#lib/features/properties/properties.types.js';
+import { _resetParseFrontmatterCache, parseFrontmatterProperties } from '#lib/core/frontmatter/properties.logic.js';
+import type { Property } from '#lib/core/frontmatter/properties.types.js';
 import type { FrontmatterValue } from '#lib/types/vault-v2.types.js';
 import { canonicalizeKey } from '#lib/utils/frontmatter-aliases.js';
 import {
@@ -175,6 +175,13 @@ describe('entryToEvent', () => {
 		expect(eventOf(entryToEvent(eventEntry(P('1-1 with manager'), { date: '2026-11-04', event_title: '1:1 with manager' }), DEFAULTS)).title).toBe('1:1 with manager');
 		expect(eventOf(entryToEvent(eventEntry(P('Standup'), { date: '2026-11-04', event_title: '' }), DEFAULTS)).title).toBe('Standup');
 		expect(eventOf(entryToEvent(eventEntry(P('Standup'), { date: '2026-11-04', event_title: 42 }), DEFAULTS)).title).toBe('Standup');
+	});
+
+	it('marks a title written in event_title as titled, even when it equals the filename base', () => {
+		expect(eventOf(entryToEvent(eventEntry(P('Retro (copy)'), { date: '2026-11-04', event_title: 'Retro (copy)' }), DEFAULTS)).titled).toBe(true);
+		expect('titled' in eventOf(entryToEvent(eventEntry(P('Standup'), { date: '2026-11-04' }), DEFAULTS))).toBe(false);
+		expect('titled' in eventOf(entryToEvent(eventEntry(P('Standup'), { date: '2026-11-04', event_title: '' }), DEFAULTS))).toBe(false);
+		expect('titled' in eventOf(entryToEvent(eventEntry(P('Standup'), { date: '2026-11-04', event_title: 42 }), DEFAULTS))).toBe(false);
 	});
 
 	it('reports a missing or empty date as unscheduled no-date', () => {
@@ -342,6 +349,19 @@ describe('eventsFromEntries', () => {
 			opts,
 		);
 		expect(projection.events.map((e) => e.path)).toEqual([P('c')]);
+		expect(projection.issues).toEqual([]);
+		expect(projection.archivedCount).toBe(2);
+	});
+
+	it('projects archived events marked as archived with includeArchived, still counting them and skipping their issues', () => {
+		const projection = eventsFromEntries(
+			[eventEntry(P('a'), { date: '2026-11-10' }, { archived: true }), eventEntry(P('b'), {}, { archived: true }), eventEntry(P('c'), { date: '2026-11-11' })],
+			{ ...opts, includeArchived: true },
+		);
+		expect(projection.events.map((e) => [e.path, e.archived ?? false])).toEqual([
+			[P('a'), true],
+			[P('c'), false],
+		]);
 		expect(projection.issues).toEqual([]);
 		expect(projection.archivedCount).toBe(2);
 	});
@@ -541,8 +561,37 @@ describe('applyEventDraft', () => {
 describe('the Rust-shaped fixture', () => {
 	it('models a bare key as null and a quoted empty as empty', () => {
 		const fm = rustFrontmatter(eventNote({ type: 'event', start: '', end: '""', all_day: 'true', count: '570', location: '"Room #4"', note: '09:30 # x' }));
-		expect(fm).toEqual({ _type: 'event', start: null, end: '', all_day: true, count: 570, location: 'Room #4', note: '09:30 # x' });
+		expect(fm).toEqual({ _type: 'event', start: null, end: '', all_day: true, count: 570, location: 'Room #4', note: '09:30' });
 		expect(eventEntryFromContent(P('a'), eventNote({ type: 'event' })).isA).toBe('Event');
+	});
+
+	// Pinned in src-tauri/tests/vault_event_frontmatter_test.rs.
+	it('drops a trailing comment, keeps a hash inside quotes and keeps quoted numbers as strings', () => {
+		const fm = rustFrontmatter(eventNote({ start: '09:30 # standup', end: '"9 #x"', date: '"2026-11-10" # x', count: '"570"' }));
+		expect(fm).toEqual({ start: '09:30', end: '9 #x', date: '2026-11-10', count: '570' });
+	});
+
+	it('reads a fallback note with the subset rules, so the comment stays', () => {
+		const fm = rustFrontmatter(eventNote({ title: 'foo: bar', start: '09:30 # standup', count: '"570"' }));
+		expect(fm).toEqual({ title: 'foo: bar', start: '09:30 # standup', count: '570' });
+	});
+});
+
+describe('trailing-comment issues from note content', () => {
+	it('reads a plain trailing comment as dropped, so the note renders', () => {
+		const result = entryToEvent(eventEntryFromContent(P('a'), eventNote({ type: 'event', date: '2026-11-10', start: '09:30 # standup' })), DEFAULTS);
+		expect(result.issue).toBeUndefined();
+		expect(eventOf(result)).toMatchObject({ start: 570 });
+	});
+
+	it('reports a trailing comment in a fallback note', () => {
+		const content = eventNote({ type: 'event', title: 'foo: bar', date: '2026-11-10', start: '09:30 # standup' });
+		expect(issueOf(entryToEvent(eventEntryFromContent(P('a'), content), DEFAULTS))).toMatchObject({ reason: 'trailing-comment', detail: 'start' });
+	});
+
+	it('reports a quoted checked value holding a hash', () => {
+		const content = eventNote({ type: 'event', date: '2026-11-10', start: '"9 #x"' });
+		expect(issueOf(entryToEvent(eventEntryFromContent(P('a'), content), DEFAULTS))).toMatchObject({ reason: 'trailing-comment', detail: 'start' });
 	});
 });
 
@@ -587,6 +636,15 @@ describe('small helpers', () => {
 
 	it('eventColorStyle points at the color tokens', () => {
 		expect(eventColorStyle('cyan')).toBe('background: var(--event-cyan-bg); color: var(--event-cyan-fg)');
+		expect(eventColorStyle('cyan', false)).toBe(eventColorStyle('cyan'));
+	});
+
+	it('eventColorStyle draws an archived chip as muted text on the editor surface, outlined in its own hue, with no opacity', () => {
+		const style = eventColorStyle('cyan', true);
+		expect(style).toBe(
+			'background: var(--editor-bg); color: var(--muted-foreground); outline: 1px solid var(--event-cyan-fg); outline-offset: -1px',
+		);
+		expect(style).not.toContain('opacity');
 	});
 });
 
@@ -603,6 +661,15 @@ describe('mergePending', () => {
 		const state = { ...eventState(a), start: 600, end: 660, title: 'Moved' };
 		const merged = mergePending([a, b], [{ kind: 'update', path: P('a'), state, settled: false }]);
 		expect(merged).toEqual([{ ...a, ...state, pending: true }, { ...b, pending: false }]);
+	});
+
+	it('keeps `titled` under an update that leaves the title, and drops it under one that changes it', () => {
+		const titled = makeEvent(P('t'), { title: 'Team sync', titled: true });
+		const moved = { ...eventState(titled), start: 600, end: 660 };
+		expect(mergePending([titled], [{ kind: 'update', path: titled.path, state: moved, settled: false }])).toEqual([{ ...titled, ...moved, pending: true }]);
+		const [retitled] = mergePending([titled], [{ kind: 'update', path: titled.path, state: { ...moved, title: 'Planning' }, settled: false }]);
+		expect(retitled).toMatchObject({ title: 'Planning', pending: true });
+		expect('titled' in retitled).toBe(false);
 	});
 
 	it('builds an event from an update whose path the snapshot does not have', () => {
@@ -686,6 +753,25 @@ describe('prunePending', () => {
 		const del: PendingWrite = { kind: 'delete', path: P('a'), settled: true, settledAtVersion: 5 };
 		expect(prunePending([del], [], 5)).toEqual([]);
 		expect(prunePending([del], [a], 5)).toEqual([del]);
+	});
+
+	it('prunes a settled delete with `states` when the path shows a state outside them, keeps it on a match until +2', () => {
+		const del: PendingWrite = { kind: 'delete', path: P('a'), settled: true, settledAtVersion: 5, states: [eventState(a), { ...eventState(a), start: 600, end: 660 }] };
+		expect(prunePending([del], [{ ...a, start: 840, end: 900 }], 5)).toEqual([]);
+		expect(prunePending([del], [a], 6)).toEqual([del]);
+		expect(prunePending([del], [{ ...a, start: 600, end: 660 }], 6)).toEqual([del]);
+		expect(prunePending([del], [a], 7)).toEqual([]);
+		expect(prunePending([del], [], 5)).toEqual([]);
+	});
+
+	it('prunes a settled delete with empty `states` as soon as any event is at its path', () => {
+		const del: PendingWrite = { kind: 'delete', path: P('a'), settled: true, settledAtVersion: 5, states: [] };
+		expect(prunePending([del], [a], 5)).toEqual([]);
+	});
+
+	it('never prunes an unsettled delete with `states` on a state mismatch', () => {
+		const del: PendingWrite = { kind: 'delete', path: P('a'), settled: false, states: [] };
+		expect(prunePending([del], [a], 100)).toEqual([del]);
 	});
 
 	it('a settled update plus a newer snapshot with old values does not prune at +1, prunes at +2', () => {

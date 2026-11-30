@@ -3,22 +3,30 @@ import type { EditorState } from '@codemirror/state';
 import { Decoration, type DecorationSet } from '@codemirror/view';
 import { findAllTables } from '../parsers/table';
 import { TableWidget } from '../widgets';
-import { hiddenLineDeco } from '../styles';
+import { hideLines } from '../core/hide-lines';
 import { blockDecorator } from '../core/block-decorator';
-import { shouldShowSource } from '../core/should-show-source';
+import { revealPredicate } from '../core/reveal';
+import { tableLineDeco } from '../styles';
 import { frontmatterSlice } from '../core/frontmatter-slice';
-import { parseFrontmatterProperties } from '#lib/features/properties/properties.logic.js';
-import type { Property } from '#lib/features/properties/properties.types.js';
+import { parseFrontmatterProperties } from '#lib/core/frontmatter/properties.logic.js';
+import type { Property } from '#lib/core/frontmatter/properties.types.js';
 
 /** Computes table decorations using the Lezer syntax tree */
 export function computeTables(state: EditorState): DecorationSet {
+	const isRevealed = revealPredicate(state);
 	const builder = new RangeSetBuilder<Decoration>();
 	const fmProperties: Property[] = parseFrontmatterProperties(frontmatterSlice(state.doc));
 	const tables = findAllTables(state);
 
 	for (const table of tables) {
-		// When cursor is inside the table, show raw markdown
-		if (shouldShowSource(state, table.from, table.to)) continue;
+		// When cursor is inside the table, show raw markdown at the widget's size
+		if (isRevealed(table.from, table.to)) {
+			for (let n = table.startLine; n <= table.endLine; n++) {
+				const line = state.doc.line(n);
+				builder.add(line.from, line.from, tableLineDeco);
+			}
+			continue;
+		}
 
 		// First line: replace with the TableWidget
 		const firstLine = state.doc.line(table.startLine);
@@ -42,11 +50,7 @@ export function computeTables(state: EditorState): DecorationSet {
 		);
 
 		// Remaining lines: hide text and collapse line element
-		for (let lineNum = table.startLine + 1; lineNum <= table.endLine; lineNum++) {
-			const line = state.doc.line(lineNum);
-			builder.add(line.from, line.from, hiddenLineDeco);
-			builder.add(line.from, line.to, Decoration.replace({}));
-		}
+		hideLines(builder, state.doc, table.startLine + 1, table.endLine);
 	}
 
 	return builder.finish();

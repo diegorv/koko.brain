@@ -1,4 +1,8 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { setupLocalStorage } from '../../../fixtures/localStorage.fixture';
+
+// vaultStore.open() persists the recent-vaults list.
+setupLocalStorage();
 
 vi.mock('#lib/utils/debug.js', () => ({
 	debug: vi.fn(),
@@ -18,9 +22,37 @@ vi.mock('#lib/core/filesystem/fs.service.js', () => ({
 import { readTextFile } from '@tauri-apps/plugin-fs';
 import { createFile } from '#lib/core/filesystem/fs.service.js';
 import { createEmptyKanbanBoard, serializeKanbanBoard } from '#lib/plugins/kanban/kanban.logic.js';
-import { createKanbanFile, resetKanban, loadLinkedFileContent, clearLinkedContentCache } from '#lib/plugins/kanban/kanban.service.js';
+import { createKanbanFile, registerKanbanFolderCreator, resetKanban, loadLinkedFileContent, clearLinkedContentCache } from '#lib/plugins/kanban/kanban.service.js';
 import { kanbanStore } from '#lib/plugins/kanban/kanban.store.svelte.js';
 import { fsStore } from '#lib/core/filesystem/fs.store.svelte.js';
+import { vaultStore } from '#lib/core/vault/vault.store.svelte.js';
+import { railRegistryStore } from '#lib/features/rail-shell/rail-registry.store.svelte.js';
+
+describe('registerKanbanFolderCreator', () => {
+	beforeEach(() => {
+		vi.clearAllMocks();
+		railRegistryStore.reset();
+	});
+
+	it('adds New kanban board to the Files navigator folder menu, which creates an empty board', async () => {
+		vi.mocked(createFile).mockResolvedValue('/vault/Work/Untitled.kanban');
+		const off = registerKanbanFolderCreator();
+
+		expect(railRegistryStore.folderCreators.map((c) => [c.label, c.fileName])).toEqual([['New kanban board', 'Untitled.kanban']]);
+		await expect(railRegistryStore.folderCreators[0].create('/vault/Work')).resolves.toBe('/vault/Work/Untitled.kanban');
+		expect(createFile).toHaveBeenCalledWith('/vault/Work', 'Untitled.kanban', serializeKanbanBoard(createEmptyKanbanBoard()));
+
+		off();
+		expect(railRegistryStore.folderCreators).toEqual([]);
+	});
+
+	it('passes a create failure to the menu, which toasts it', async () => {
+		vi.mocked(createFile).mockRejectedValue(new Error('disk full'));
+		registerKanbanFolderCreator();
+
+		await expect(railRegistryStore.folderCreators[0].create('/vault')).rejects.toThrow('disk full');
+	});
+});
 
 describe('createKanbanFile', () => {
 	beforeEach(() => {
@@ -43,23 +75,10 @@ describe('createKanbanFile', () => {
 		expect(expectedMd).toContain('## Done');
 	});
 
-	it('returns null when createFile returns null', async () => {
-		vi.mocked(createFile).mockResolvedValue(null);
-
-		const result = await createKanbanFile('/vault');
-
-		expect(result).toBeNull();
-	});
-
-	it('returns null and logs error on failure', async () => {
+	it('propagates a createFile failure to the caller', async () => {
 		vi.mocked(createFile).mockRejectedValue(new Error('disk full'));
-		const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
 
-		const result = await createKanbanFile('/vault');
-
-		expect(result).toBeNull();
-		expect(consoleSpy).toHaveBeenCalledWith('Failed to create kanban file:', expect.any(Error));
-		consoleSpy.mockRestore();
+		await expect(createKanbanFile('/vault')).rejects.toThrow('disk full');
 	});
 });
 
@@ -125,6 +144,23 @@ describe('loadLinkedFileContent', () => {
 		const result = await loadLinkedFileContent('See [[Nonexistent]]');
 		expect(result).toBe('');
 		expect(readTextFile).not.toHaveBeenCalled();
+	});
+
+	it('loads a path-style link from its vault-relative file before an earlier suffix match', async () => {
+		vaultStore._reset();
+		vaultStore.open('/vault');
+		fsStore.setFileTree([
+			{ name: 'x', path: '/vault/x', isDirectory: true, children: [
+				{ name: 'b', path: '/vault/x/b', isDirectory: true, children: [{ name: 'foo.md', path: '/vault/x/b/foo.md', isDirectory: false }] },
+			] },
+			{ name: 'b', path: '/vault/b', isDirectory: true, children: [{ name: 'foo.md', path: '/vault/b/foo.md', isDirectory: false }] },
+		]);
+		vi.mocked(readTextFile).mockResolvedValue('near');
+
+		await loadLinkedFileContent('See [[b/foo.md]]');
+
+		expect(readTextFile).toHaveBeenCalledWith('/vault/b/foo.md');
+		vaultStore._reset();
 	});
 
 	it('caches results for same card text', async () => {

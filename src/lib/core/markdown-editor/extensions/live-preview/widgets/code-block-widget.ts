@@ -1,6 +1,7 @@
 import { WidgetType, type EditorView } from '@codemirror/view';
 import { highlightCode } from '../code-highlight.logic';
 import DOMPurify from 'dompurify';
+import { isFormControlInputEvent } from '../core/form-control-events';
 
 /**
  * Common languages offered in the language-switcher dropdown. Order matters
@@ -88,15 +89,22 @@ export class CodeBlockWidget extends WidgetType {
 			const copyBtn = document.createElement('button');
 			copyBtn.className = 'cm-lp-codeblock-copy';
 			copyBtn.textContent = 'Copy';
+			let resetTimer: ReturnType<typeof setTimeout> | undefined;
+			const flash = (label: string) => {
+				copyBtn.textContent = label;
+				clearTimeout(resetTimer);
+				resetTimer = setTimeout(() => {
+					copyBtn.textContent = 'Copy';
+				}, 1500);
+			};
 			copyBtn.addEventListener('mousedown', (e) => {
 				e.preventDefault();
 				e.stopPropagation();
-				navigator.clipboard.writeText(this.code).then(() => {
-					copyBtn.textContent = 'Copied!';
-					setTimeout(() => {
-						copyBtn.textContent = 'Copy';
-					}, 1500);
-				});
+				// The async wrapper turns a missing `navigator.clipboard` (TypeError) into a rejection
+				(async () => navigator.clipboard.writeText(this.code))().then(
+					() => flash('Copied!'),
+					() => flash('Copy failed'),
+				);
 			});
 			header.appendChild(copyBtn);
 
@@ -138,8 +146,8 @@ export class CodeBlockWidget extends WidgetType {
 		);
 	}
 
-	ignoreEvent() {
-		return false;
+	ignoreEvent(event: Event) {
+		return isFormControlInputEvent(event);
 	}
 
 	private buildLanguageSelect(view: EditorView): HTMLSelectElement {

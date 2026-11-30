@@ -42,7 +42,7 @@ import { invalidateVaultEntries } from '#lib/core/vault/vault-entries.service.js
 import { vaultStore } from '#lib/core/vault/vault.store.svelte.js';
 import EventCalendarView from '#lib/features/event-calendar/EventCalendarView.svelte';
 import { openEventInCalendar, resetEventCalendar } from '#lib/features/event-calendar/event-calendar.service.js';
-import { CALENDAR_SHORTCUTS } from '#lib/features/event-calendar/event-calendar-keys.logic.js';
+import { CALENDAR_GESTURES, CALENDAR_SHORTCUTS } from '#lib/features/event-calendar/event-calendar-keys.logic.js';
 import { toKey } from '#lib/features/event-calendar/event-calendar-dates.logic.js';
 import { eventCalendarStore } from '#lib/features/event-calendar/event-calendar.store.svelte.js';
 import { eventCalendarViewStore } from '#lib/features/event-calendar/event-calendar-view.store.svelte.js';
@@ -114,8 +114,19 @@ describe('EventCalendarView: header', () => {
 		mountView();
 		await settle();
 
-		expect(text('[data-calendar-title]')).toBe('November, 2026');
+		expect(text('[data-calendar-title]')).toBe('November 2026');
 		expect(text('[data-calendar-subtitle]')).toContain('Week 46');
+	});
+
+	it('is one pane-toolbar row, with the subtitle inline after the title in the metadata role', async () => {
+		mountView();
+		await settle();
+
+		const title = target.querySelector('[data-calendar-title]')!;
+		const subtitle = target.querySelector('[data-calendar-subtitle]')!;
+		expect(title.closest('header')!.classList).toContain('pane-toolbar');
+		expect(title.nextElementSibling).toBe(subtitle);
+		expect(subtitle.classList).toContain('text-meta');
 	});
 
 	it('renders the D/W/M control as a tablist with the selected view', async () => {
@@ -408,7 +419,7 @@ describe('EventCalendarView: dated tasks', () => {
 		await settle();
 		expect(taskCalls()).toHaveLength(1);
 
-		settingsStore.updateLayout({ leftPaneSize: 30 });
+		settingsStore.updateLayout({ noteListSize: 30 });
 		settingsStore.updateEventCalendar({ showWeekends: false });
 		flushSync();
 		await settle();
@@ -528,8 +539,62 @@ describe('EventCalendarView: needs attention', () => {
 		mountView();
 		await settle();
 
-		expect(text('[data-archived-footer]')).toBe('2 archived events hidden');
+		expect(text('[data-archived-footer]')).toBe('2 archived events hidden Show');
 	});
+
+	it('shows the archived events, muted, from the footer, and hides them again', async () => {
+		vi.mocked(invoke).mockResolvedValue([
+			eventEntry(P('Done'), { date: '2026-11-10', start: '09:00' }, { archived: true }),
+			eventEntry(P('Live'), { date: '2026-11-10', start: '11:00' }),
+		]);
+		mountView();
+		await settle();
+		const block = (name: string) => target.querySelector<HTMLElement>(`[data-event-path="${P(name)}"]`);
+		expect(block('Done')).toBeNull();
+		expect(block('Live')).not.toBeNull();
+
+		target.querySelector<HTMLButtonElement>('[data-archived-toggle]')!.click();
+		await settle();
+		expect(block('Done')?.dataset.archived).toBe('true');
+		expect(block('Live')?.dataset.archived).toBeUndefined();
+		expectArchivedChip(block('Done')!);
+		expect(block('Live')!.getAttribute('style')).toContain('var(--event-');
+		expect(text('[data-archived-footer]')).toBe('1 archived event shown Hide');
+
+		target.querySelector<HTMLButtonElement>('[data-archived-toggle]')!.click();
+		await settle();
+		expect(block('Done')).toBeNull();
+		expect(text('[data-archived-footer]')).toBe('1 archived event hidden Show');
+	});
+
+	it('shows an archived all-day event, muted, in the all-day lane', async () => {
+		vi.mocked(invoke).mockResolvedValue([eventEntry(P('Trip'), { date: '2026-11-10', all_day: true }, { archived: true })]);
+		eventCalendarViewStore.setShowArchived(true);
+		mountView();
+		await settle();
+		const chip = target.querySelector<HTMLElement>(`[data-all-day-cell="2026-11-10"] [data-event-path="${P('Trip')}"]`)!;
+		expect(chip.dataset.archived).toBe('true');
+		expectArchivedChip(chip);
+	});
+
+	it('shows archived events in the month grid too', async () => {
+		vi.mocked(invoke).mockResolvedValue([eventEntry(P('Done'), { date: '2026-11-10', start: '09:00' }, { archived: true })]);
+		eventCalendarViewStore.setShowArchived(true);
+		mountView();
+		await settle();
+		eventCalendarViewStore.setView('month');
+		flushSync();
+		const chip = target.querySelector<HTMLElement>(`[data-month-cell="2026-11-10"] [data-event-path="${P('Done')}"]`)!;
+		expect(chip.dataset.archived).toBe('true');
+		expectArchivedChip(chip);
+	});
+
+	/** An archived chip is muted text at full opacity, not a faded colored chip. */
+	function expectArchivedChip(chip: HTMLElement): void {
+		expect(chip.className).not.toMatch(/(^|\s)opacity-/);
+		expect(chip.getAttribute('style')).toContain('color: var(--muted-foreground)');
+		expect(chip.getAttribute('style')).not.toMatch(/var\(--event-[a-z]+-bg\)/);
+	}
 });
 
 describe('EventCalendarView: popover', () => {
@@ -1003,6 +1068,30 @@ describe('EventCalendarView: shortcuts help', () => {
 			label: tr.querySelectorAll('td')[1]?.textContent?.trim(),
 		}));
 		expect(rows).toEqual(CALENDAR_SHORTCUTS.map((r) => ({ keys: [...r.keys], label: r.label })));
+	});
+
+	it('lists the mouse gestures under a "Mouse" heading after the key rows', async () => {
+		mountView();
+		await settle();
+
+		eventCalendarViewStore.openHelp();
+		await settleDialog();
+
+		const help = HELP()!;
+		const heading = help.querySelector('[data-gesture-heading]');
+		expect(heading?.textContent?.trim()).toBe('Mouse');
+		const names: Record<string, string> = { day: 'Day', week: 'Week', month: 'Month' };
+		const rows = [...help.querySelectorAll('[data-gesture]')].map((tr) => ({
+			gesture: tr.querySelector('[data-gesture-text]')?.textContent?.trim(),
+			label: tr.querySelector('[data-gesture-label]')?.textContent?.trim(),
+			views: tr.querySelector('[data-gesture-views]')?.textContent?.trim(),
+		}));
+		expect(rows).toEqual(CALENDAR_GESTURES.map((r) => ({ gesture: r.gesture, label: r.label, views: r.views.map((v) => names[v]).join(', ') })));
+		expect(rows.length).toBeGreaterThan(0);
+		// The key rows stay as they are, and the gesture group follows them.
+		const keyRows = [...help.querySelectorAll('[data-shortcut]')];
+		expect(keyRows.map((tr) => tr.getAttribute('data-shortcut'))).toEqual(CALENDAR_SHORTCUTS.map((r) => r.action));
+		expect(keyRows.at(-1)!.compareDocumentPosition(heading!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 	});
 
 	it('Escape closes the help and returns focus to the view root', async () => {

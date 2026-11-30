@@ -2,8 +2,9 @@ import {
 	parseFrontmatterProperties,
 	extractBody,
 	rebuildContent,
-} from '#lib/features/properties/properties.logic.js';
-import type { Property } from '#lib/features/properties/properties.types.js';
+} from '#lib/core/frontmatter/properties.logic.js';
+import type { Property } from '#lib/core/frontmatter/properties.types.js';
+import { vaultRelativeKey } from '#lib/utils/path.js';
 import type {
 	DeepLinkActionType,
 	OpenAction,
@@ -317,6 +318,20 @@ function buildSourceFooter(
 export { resolveFilePath } from '#lib/utils/path.js';
 
 /**
+ * Builds the `kokobrain://open` link that opens `notePath` in the vault named
+ * `vaultName` (the inverse of the `open` branch of `parseDeepLinkUri`).
+ * @param vaultName - the vault's name, as the recent-vaults list knows it
+ * @param vaultPath - the vault's absolute root
+ * @param notePath - the note's absolute path
+ * @returns the link, or null when the name is empty or the note is outside the vault
+ */
+export function buildOpenNoteDeepLink(vaultName: string, vaultPath: string, notePath: string): string | null {
+	const file = vaultRelativeKey(vaultPath, notePath);
+	if (!vaultName || !file) return null;
+	return `kokobrain://open?vault=${encodeURIComponent(vaultName)}&file=${encodeURIComponent(file)}`;
+}
+
+/**
  * Parses a string parameter as a boolean.
  * Recognizes "true", "1", and "" (presence without value) as true.
  */
@@ -380,14 +395,14 @@ export function injectTitleIntoContent(content: string, title: string): string {
 		const updatedProperties: Property[] = properties.map((p) =>
 			p.key === 'title' ? { key: 'title', value: trimmed, type: 'text' as const } : p,
 		);
-		return rebuildContent(updatedProperties, body);
+		return rebuildContent(updatedProperties, body, content);
 	}
 
 	const updatedProperties: Property[] = [
 		...properties,
 		{ key: 'title', value: trimmed, type: 'text' as const },
 	];
-	return rebuildContent(updatedProperties, body);
+	return rebuildContent(updatedProperties, body, content);
 }
 
 /**
@@ -420,7 +435,7 @@ export function injectTagsIntoContent(content: string, tags: string[]): string {
 		const updatedProperties = properties.map((p) =>
 			p.key === 'tags' ? { ...p, value: merged } : p,
 		);
-		return rebuildContent(updatedProperties as Property[], body);
+		return rebuildContent(updatedProperties as Property[], body, content);
 	}
 
 	if (existingTagsProp) {
@@ -428,7 +443,7 @@ export function injectTagsIntoContent(content: string, tags: string[]): string {
 		const updatedProperties: Property[] = properties.map((p) =>
 			p.key === 'tags' ? { key: 'tags', value: tags, type: 'list' as const } : p,
 		);
-		return rebuildContent(updatedProperties, body);
+		return rebuildContent(updatedProperties, body, content);
 	}
 
 	// No tags property — add one
@@ -436,5 +451,5 @@ export function injectTagsIntoContent(content: string, tags: string[]): string {
 		...properties,
 		{ key: 'tags', value: tags, type: 'list' as const },
 	];
-	return rebuildContent(updatedProperties, body);
+	return rebuildContent(updatedProperties, body, content);
 }

@@ -6,6 +6,10 @@ status: active
 date: 2026-08-18
 ---
 
+## Amendment (2026-11-01): Tauri-free watcher core
+
+Component 1's line references are out of date. `src-tauri/src/vault/watcher.rs` no longer imports Tauri: it takes an `on_change: Fn(Vec<String>)` callback, and the lifecycle lives in `replace_watcher` / `stop_watcher` over `VaultWatcherState`. The `start_vault_watcher` / `stop_vault_watcher` commands moved to `src-tauri/src/commands/watcher.rs`, which only wraps that callback around `app.emit("vault-files-changed")`. Start still shuts the old watcher down inside the lock, and now also joins its bridge thread before building the new one, so when either call returns no old-vault emit can follow. `src-tauri/tests/core_tauri_free_test.rs` keeps `vault/`, `db/`, `search/`, `semantic/` and `utils/` free of Tauri references.
+
 ## Context
 
 [0017](0017-file-watcher-incremental-hidden-filter.md) recorded a JS-side watcher built on `@tauri-apps/plugin-fs`'s `watch()`: a hidden-dir pre-filter, a 1 000 ms native delay plus a 500 ms JS debounce, per-parent subtree rescans, and a `watchVersion` counter — all running on the JS main thread.
@@ -49,3 +53,4 @@ Components:
 - The two edits are independent, and neither is load-bearing for the other: `tauri-plugin-fs` ships its permission files unconditionally, so `fs:allow-watch` / `fs:allow-unwatch` stay resolvable in the generated ACL manifest even with the `watch` feature off (verified in `src-tauri/gen/schemas/acl-manifests.json` after the feature was dropped). The grants were removed because they authorize commands that are no longer in the binary, not because they would have failed the build. Capability edits are still only provable by a real `pnpm tauri build` — `cargo test` never runs the codegen.
 - The watcher counters (`fs.watcher.ts:30-46`) are debug instrumentation. Unlike 0017, this ADR does not name them and does not protect them.
 - **Re-evaluation triggers**: the 500 ms debounce becomes user-visible latency for a workflow that needs instant external-change reflection; `notify` changes its event batching contract; vault sizes grow to where per-parent subtree rescans are themselves too expensive (a path-keyed subtree cache, or moving the patch into Rust, would be the next step).
+- **Amendment (2026-11-02):** the watcher has a second filter, so item 2's "can never disagree" no longer holds. `is_write_atomic_temp` (`src-tauri/src/vault/watcher.rs:85-95`, applied at `watcher.rs:211` next to the hidden-dir check) drops any file named `<name>.tmp-<digits>-<digits>`, the temp file `utils::fs::write_atomic` writes before its rename. `walk_dir` does not skip that pattern, so `scan_vault` still lists such a file (a user file with that name, or a temp left by a crash between write and rename) while the watcher reports neither its creation nor its deletion; the file tree catches up on the next full load. This divergence is accepted: without the filter every save emitted a temp path and rescanned its parent folder.

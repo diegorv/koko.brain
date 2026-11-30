@@ -18,6 +18,8 @@ function mountGrid(props: Record<string, unknown> = {}) {
 }
 
 const day = (key: string) => target.querySelector<HTMLButtonElement>(`[data-date="${key}"]`);
+const headers = () => [...target.querySelectorAll<HTMLElement>('[data-day-header]')];
+const isAccent = (el: Element) => el.classList.contains('text-file-explorer-primary');
 
 beforeEach(() => {
 	target = document.createElement('div');
@@ -46,21 +48,47 @@ describe('CalendarGrid', () => {
 		expect(weekButtons.every((b) => !b.hasAttribute('data-date'))).toBe(true);
 	});
 
-	it('calls onDayClick on click and onDayDblClick on double-click with the day key', () => {
-		const onDayClick = vi.fn();
-		const onDayDblClick = vi.fn();
-		mountGrid({ onDayClick, onDayDblClick });
-		day('2026-11-24')!.click();
-		expect(onDayClick).toHaveBeenCalledWith('2026-11-24');
-		day('2026-11-24')!.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
-		expect(onDayDblClick).toHaveBeenCalledOnce();
-		expect(onDayDblClick).toHaveBeenCalledWith('2026-11-24');
-	});
-
-	it('ignores a double-click when no onDayDblClick is given', () => {
+	it('calls onDayClick on click with the day key', () => {
 		const onDayClick = vi.fn();
 		mountGrid({ onDayClick });
-		expect(() => day('2026-11-24')!.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))).not.toThrow();
-		expect(onDayClick).not.toHaveBeenCalled();
+		day('2026-11-24')!.click();
+		expect(onDayClick).toHaveBeenCalledWith('2026-11-24');
+	});
+
+	it('renders Monday-first headers with the weekend in the last two columns', () => {
+		mountGrid();
+		expect(headers().map((h) => h.textContent?.trim())).toEqual(['MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT', 'SUN']);
+		expect(headers().map(isAccent)).toEqual([false, false, false, false, false, true, true]);
+	});
+
+	it('renders a Sunday-first grid with Sunday headers, weekend colours and Monday week keys', () => {
+		const onWeekClick = vi.fn();
+		const sunday = buildMonthGrid(2026, 10, 0); // Nov 1 2026 is a Sunday
+		mountGrid({ grid: sunday, onWeekClick });
+		expect(headers().map((h) => h.textContent?.trim())).toEqual(['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT']);
+		expect(headers().map(isAccent)).toEqual([true, false, false, false, false, false, true]);
+		expect(target.querySelector<HTMLButtonElement>('button[data-date]')!.dataset.date).toBe('2026-11-01');
+		expect(isAccent(day('2026-11-01')!)).toBe(true);
+		expect(isAccent(day('2026-11-02')!)).toBe(false);
+		const firstWeek = target.querySelector<HTMLButtonElement>('button[title^="Open weekly note"]')!;
+		expect(firstWeek.textContent?.trim()).toBe('45');
+		firstWeek.click();
+		expect(onWeekClick).toHaveBeenCalledWith('2026-11-02');
+	});
+
+	it('draws an adjacent-month day in the full muted token', () => {
+		mountGrid();
+		const outside = day('2026-10-26')!;
+		expect(outside.classList).toContain('text-file-explorer-muted-fg');
+		expect(outside.className).not.toMatch(/text-file-explorer-muted-fg\/\d+/);
+		expect(day('2026-11-10')!.classList).toContain('text-file-explorer-fg');
+	});
+
+	it('draws the note dots of the selected day in the selected label color, so they show on its fill', () => {
+		mountGrid({ dayFileCounts: new Map([['2026-11-10', 2], ['2026-11-11', 2]]), selectedDateKey: '2026-11-10' });
+		const dots = (key: string) => [...day(key)!.querySelectorAll('span.rounded-full')];
+		expect(dots('2026-11-10').length).toBeGreaterThan(0);
+		for (const dot of dots('2026-11-10')) expect(dot.classList).toContain('bg-primary-foreground');
+		for (const dot of dots('2026-11-11')) expect(dot.classList).toContain('bg-file-explorer-primary');
 	});
 });

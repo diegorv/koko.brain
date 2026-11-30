@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import Plus from '@lucide/svelte/icons/plus';
 	import Archive from '@lucide/svelte/icons/archive';
 	import ChevronDown from '@lucide/svelte/icons/chevron-down';
@@ -10,6 +11,10 @@
 	import LayoutGrid from '@lucide/svelte/icons/layout-grid';
 	import List from '@lucide/svelte/icons/list';
 	import Table from '@lucide/svelte/icons/table';
+	import X from '@lucide/svelte/icons/x';
+	import { toast } from 'svelte-sonner';
+	import * as Select from '#lib/components/ui/select/index.js';
+	import { editorStore } from '#lib/core/editor/editor.store.svelte.js';
 	import {
 		parseKanbanBoard,
 		serializeKanbanBoard,
@@ -18,6 +23,7 @@
 		updateItem,
 		toggleItem,
 		moveItem,
+		dropSlotToIndex,
 		addLane,
 		removeLane,
 		renameLane,
@@ -41,10 +47,11 @@
 		filterItems,
 		setViewMode,
 		canReorderItems,
+		uniqueLaneTitle,
+		stripCardMetadata,
 	} from './kanban.logic';
 	import type { KanbanBoard, KanbanSortMode, KanbanViewMode } from './kanban.types';
 	import { kanbanStore } from './kanban.store.svelte';
-	import { openWikilinkTarget } from '#lib/core/markdown-editor/extensions/live-preview/wikilink-navigation.js';
 	import KanbanLane from './KanbanLane.svelte';
 	import KanbanListView from './KanbanListView.svelte';
 	import KanbanTableView from './KanbanTableView.svelte';
@@ -54,9 +61,11 @@
 		markdownContent: string;
 		/** Callback to persist changes back to the editor tab */
 		onContentChange: (markdown: string) => void;
+		/** Opens a card's wikilink target the way an editor click does */
+		onOpenWikilink: (target: string) => void;
 	}
 
-	let { markdownContent, onContentChange }: Props = $props();
+	let { markdownContent, onContentChange, onOpenWikilink }: Props = $props();
 
 	/** The current board state, parsed from markdown */
 	let board = $state<KanbanBoard>({ lanes: [], archive: [], settings: {} });
@@ -79,10 +88,10 @@
 		if (newBoard === board) return; // no-op guard
 		const newMarkdown = serializeKanbanBoard(newBoard);
 		board = newBoard;
-		// Same pre-guard as CollectionView's commitStructural: a mutation that
-		// serializes back to the current content must not arm the latch. The
-		// parent prop would never change, so the parse effect above never runs
-		// and selfUpdate would stay true, swallowing the NEXT external reload.
+		// A mutation that serializes back to the current content must not arm
+		// the latch. The parent prop would never change, so the parse effect
+		// above never runs and selfUpdate would stay true, swallowing the NEXT
+		// external reload.
 		if (newMarkdown === markdownContent) return;
 		selfUpdate = true;
 		onContentChange(newMarkdown);
@@ -110,6 +119,18 @@
 		applyChange(archiveItem(board, laneId, itemId));
 	}
 
+	/**
+	 * The card menu's "Move to": appends the card to the target lane. The index
+	 * is the target's length in the stored board, not in `displayBoard`, so with
+	 * a filter on the card lands after the cards it hides. Unlike a drop it needs
+	 * no index among the shown cards, so it works in every sort and filter state.
+	 */
+	function handleMoveItem(fromLaneId: string, itemId: string, toLaneId: string) {
+		const target = board.lanes.find((l) => l.id === toLaneId);
+		if (!target) return;
+		applyChange(moveItem(board, fromLaneId, itemId, toLaneId, target.items.length, isLaneAutoComplete(board, target.title)));
+	}
+
 	function handleArchiveCompleted(laneId: string) {
 		applyChange(archiveCompletedItems(board, laneId));
 	}
@@ -125,7 +146,7 @@
 	}
 
 	function handleAddLane() {
-		applyChange(addLane(board, 'New Lane'));
+		applyChange(addLane(board, uniqueLaneTitle(board, 'New Lane')));
 		// Focus the new lane's title for immediate editing
 		const newLane = board.lanes[board.lanes.length - 1];
 		if (newLane) kanbanStore.setEditingLaneId(newLane.id);
@@ -192,6 +213,12 @@
 		checked: 'Unchecked first',
 	};
 
+	/**
+	 * Trigger text. A stored mode outside SORT_LABELS (a hand-edited file) is
+	 * not called "Manual": it keeps the stored order, but card drag is off.
+	 */
+	let sortLabel = $derived(Object.hasOwn(SORT_LABELS, currentSortMode) ? SORT_LABELS[currentSortMode] : 'Custom sort');
+
 	// ── View mode ──────────────────────────────────────────────
 
 	let currentViewMode = $derived(board.settings.viewMode ?? 'board');
@@ -227,18 +254,67 @@
 	// ── Wikilink navigation ────────────────────────────────────
 
 	function handleWikilinkClick(target: string, _heading?: string) {
-		openWikilinkTarget(target);
+		onOpenWikilink(target);
 	}
 
 	// ── Keyboard navigation ────────────────────────────────────
 
-	function handleBoardKeydown(e: KeyboardEvent) {
-		// Don't handle when editing or when focus is inside an input
-		if (kanbanStore.editingItemId || kanbanStore.editingLaneId) return;
-		const target = e.target as HTMLElement;
-		if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT') return;
+	/**
+	 * Targets whose keys are their own. A card's ContextMenu trigger `div` is
+	 * not one of them, so the arrows keep working after a click on a card.
+	 */
+	const OWN_KEYS_SELECTOR =
+		'input, textarea, select, button, a, [role="button"], [role="gridcell"], [role="menuitem"], [contenteditable]';
 
-		const lanes = board.lanes;
+	// The ring indexes the visible cards, so a new filter, sort or view would
+	// point it at a different card.
+	$effect(() => {
+		void kanbanStore.filterQuery;
+		void currentSortMode;
+		void currentViewMode;
+		untrack(() => kanbanStore.clearFocus());
+	});
+
+	// ── Filter ─────────────────────────────────────────────────
+
+	let filterInputEl = $state<HTMLInputElement | null>(null);
+
+	// The filter and the ring are module state and EditorView mounts this view
+	// unkeyed, so both would follow the user to the next board. The teardown runs
+	// on every path change and on destroy. The derived keeps a pin, reorder or
+	// close of another tab, which keeps the path, from re-running it. Editing ids
+	// stay: clearing them unmounts an open textarea.
+	let activePath = $derived(editorStore.activeTab?.path ?? null);
+	$effect(() => {
+		void activePath;
+		return () => {
+			kanbanStore.setFilterQuery('');
+			kanbanStore.clearFocus();
+		};
+	});
+
+	function handleClearFilter() {
+		kanbanStore.setFilterQuery('');
+		filterInputEl?.focus();
+	}
+
+	function handleFilterKeydown(e: KeyboardEvent) {
+		if (e.key === 'Escape') kanbanStore.setFilterQuery('');
+	}
+
+	function handleTagClick(tag: string) {
+		kanbanStore.setFilterQuery(`#${tag}`);
+	}
+
+	function handleBoardKeydown(e: KeyboardEvent) {
+		// The root wraps every view mode; only the board shows the ring.
+		if (currentViewMode !== 'board') return;
+		// Don't handle when editing or when focus is inside a control
+		if (kanbanStore.editingItemId || kanbanStore.editingLaneId) return;
+		if ((e.target as HTMLElement).closest(OWN_KEYS_SELECTOR)) return;
+
+		// A collapsed lane renders no cards, so it offers none to the ring.
+		const lanes = displayBoard.lanes.map((lane) => (isLaneCollapsed(board, lane.title) ? { ...lane, items: [] } : lane));
 		if (lanes.length === 0) return;
 
 		const li = kanbanStore.focusedLaneIndex;
@@ -332,6 +408,7 @@
 		const firstLane = board.lanes[0];
 		if (!firstLane) return;
 		applyChange(restoreItem(board, itemId, firstLane.id));
+		toast.success(`Restored to ${firstLane.title}`);
 	}
 
 	function handleDeleteArchivedItem(itemId: string) {
@@ -386,16 +463,21 @@
 		// Calculate drop index from mouse position
 		const laneEl = (e.currentTarget as HTMLElement);
 		const cards = laneEl.querySelectorAll('[data-item-id]');
-		let toIndex = cards.length;
+		let slot = cards.length;
 
 		for (let i = 0; i < cards.length; i++) {
 			const rect = cards[i].getBoundingClientRect();
 			const midY = rect.top + rect.height / 2;
 			if (e.clientY < midY) {
-				toIndex = i;
+				slot = i;
 				break;
 			}
 		}
+		// The slot counts the dragged card when it is in this lane; moveItem counts without it.
+		const sourceSlot = dragFromLaneId === toLaneId
+			? [...cards].findIndex((c) => (c as HTMLElement).dataset.itemId === dragItemId)
+			: -1;
+		const toIndex = dropSlotToIndex(slot, sourceSlot);
 
 		// Check if target lane has auto-complete enabled
 		const targetLane = board.lanes.find((l) => l.id === toLaneId);
@@ -435,18 +517,20 @@
 		e.preventDefault();
 
 		const container = e.currentTarget as HTMLElement;
-		const laneEls = container.querySelectorAll('[data-lane-id]');
+		// Lane roots only: cards carry data-lane-id too, but sit deeper inside their lane.
+		const laneEls = container.querySelectorAll(':scope > [data-lane-id]');
 		const fromIndex = board.lanes.findIndex((l) => l.id === dragLaneId);
-		let toIndex = laneEls.length - 1;
+		let slot = laneEls.length;
 
 		for (let i = 0; i < laneEls.length; i++) {
 			const rect = laneEls[i].getBoundingClientRect();
 			const midX = rect.left + rect.width / 2;
 			if (e.clientX < midX) {
-				toIndex = i;
+				slot = i;
 				break;
 			}
 		}
+		const toIndex = dropSlotToIndex(slot, fromIndex);
 
 		if (fromIndex >= 0 && fromIndex !== toIndex) {
 			applyChange(moveLane(board, fromIndex, toIndex));
@@ -456,14 +540,17 @@
 </script>
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
-<div class="flex h-full flex-col" onkeydown={handleBoardKeydown} tabindex="-1">
+<!-- data-kanban-board: KanbanCard focuses this root after an inline edit; outline-none, since that focus from code matches :focus-visible. -->
+<div class="flex h-full flex-col outline-none" onkeydown={handleBoardKeydown} tabindex="-1" data-kanban-board>
 	<!-- Toolbar -->
-	<div class="flex items-center gap-2 border-b border-border px-4 py-1.5">
-		<div class="flex items-center gap-0.5 rounded border border-border">
+	<div class="pane-toolbar">
+		<div class="flex items-center gap-0.5 rounded-xs border border-border">
 			<button
-				class="rounded-l p-1 transition-colors {currentViewMode === 'board' ? 'bg-primary/10 text-primary' : 'text-muted-foreground hover:text-foreground'}"
+				class="rounded-l-xs p-1 transition-colors {currentViewMode === 'board' ? 'bg-primary/10 text-primary' : 'text-muted-foreground hover:text-foreground'}"
 				onclick={() => handleSetViewMode('board')}
 				title="Board view"
+				aria-label="Board view"
+				aria-pressed={currentViewMode === 'board'}
 			>
 				<LayoutGrid class="size-3.5" />
 			</button>
@@ -471,44 +558,78 @@
 				class="p-1 transition-colors {currentViewMode === 'list' ? 'bg-primary/10 text-primary' : 'text-muted-foreground hover:text-foreground'}"
 				onclick={() => handleSetViewMode('list')}
 				title="List view"
+				aria-label="List view"
+				aria-pressed={currentViewMode === 'list'}
 			>
 				<List class="size-3.5" />
 			</button>
 			<button
-				class="rounded-r p-1 transition-colors {currentViewMode === 'table' ? 'bg-primary/10 text-primary' : 'text-muted-foreground hover:text-foreground'}"
+				class="rounded-r-xs p-1 transition-colors {currentViewMode === 'table' ? 'bg-primary/10 text-primary' : 'text-muted-foreground hover:text-foreground'}"
 				onclick={() => handleSetViewMode('table')}
 				title="Table view"
+				aria-label="Table view"
+				aria-pressed={currentViewMode === 'table'}
 			>
 				<Table class="size-3.5" />
 			</button>
 		</div>
 		<div class="flex items-center gap-1.5">
 			<ArrowUpDown class="size-3.5 text-muted-foreground" />
-			<select
-				class="rounded border border-border bg-background px-2 py-0.5 text-xs text-foreground outline-none"
+			<Select.Root
+				type="single"
 				value={currentSortMode}
-				onchange={(e) => handleSetSortMode(e.currentTarget.value as KanbanSortMode)}
+				onValueChange={(v) => handleSetSortMode(v as KanbanSortMode)}
 			>
-				{#each Object.entries(SORT_LABELS) as [mode, label]}
-					<option value={mode}>{label}</option>
-				{/each}
-			</select>
+				<Select.Trigger size="sm" class="h-7 text-xs" aria-label="Sort cards">
+					<span data-slot="select-value">{sortLabel}</span>
+				</Select.Trigger>
+				<Select.Content>
+					{#each Object.entries(SORT_LABELS) as [mode, label] (mode)}
+						<Select.Item value={mode} {label} />
+					{/each}
+				</Select.Content>
+			</Select.Root>
 		</div>
+		{#if !canReorder && currentViewMode === 'board'}
+			<span
+				class="rounded-xs border border-border px-1.5 py-0.5 text-xs text-muted-foreground"
+				title="Drag is off while the board is sorted or filtered. To move a card to another lane, use Move to in the card menu."
+				data-manual-order-paused
+			>
+				Manual order paused
+			</span>
+		{/if}
 		<div class="flex items-center gap-1.5">
 			<Search class="size-3.5 text-muted-foreground" />
-			<input
-				class="rounded border border-border bg-background px-2 py-0.5 text-xs outline-none placeholder:text-muted-foreground/50 focus:border-primary"
-				placeholder="Filter cards..."
-				value={kanbanStore.filterQuery}
-				oninput={(e) => kanbanStore.setFilterQuery(e.currentTarget.value)}
-			/>
+			<div class="relative">
+				<input
+					bind:this={filterInputEl}
+					class="rounded-xs border border-border bg-background py-0.5 pr-6 pl-2 text-xs outline-none placeholder:text-muted-foreground focus:border-primary"
+					placeholder="Filter cards..."
+					value={kanbanStore.filterQuery}
+					oninput={(e) => kanbanStore.setFilterQuery(e.currentTarget.value)}
+					onkeydown={handleFilterKeydown}
+				/>
+				{#if kanbanStore.filterQuery !== ''}
+					<button
+						type="button"
+						class="absolute top-1/2 right-1 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+						aria-label="Clear filter"
+						title="Clear filter"
+						onmousedown={(e) => e.preventDefault()}
+						onclick={handleClearFilter}
+					>
+						<X class="size-3.5" />
+					</button>
+				{/if}
+			</div>
 		</div>
 	</div>
 
 	{#if currentViewMode === 'list'}
 		<KanbanListView board={displayBoard} onToggleItem={handleToggleItem} onWikilinkClick={handleWikilinkClick} />
 	{:else if currentViewMode === 'table'}
-		<KanbanTableView board={displayBoard} onToggleItem={handleToggleItem} />
+		<KanbanTableView board={displayBoard} onToggleItem={handleToggleItem} onWikilinkClick={handleWikilinkClick} />
 	{:else}
 	<!-- Board view -->
 	<div
@@ -518,9 +639,9 @@
 		role="region"
 		aria-label="Kanban board"
 	>
-	{#each board.lanes as lane, laneIndex (lane.id)}
+	{#each displayBoard.lanes as lane, laneIndex (lane.id)}
 		<KanbanLane
-			lane={displayLane(lane)}
+			{lane}
 			editingItemId={kanbanStore.editingItemId}
 			editingLaneId={kanbanStore.editingLaneId}
 			focusedItemId={kanbanStore.focusedLaneIndex === laneIndex && kanbanStore.focusedItemIndex >= 0 ? lane.items[kanbanStore.focusedItemIndex]?.id ?? null : null}
@@ -528,6 +649,7 @@
 			laneWidth={board.settings.laneWidth ?? DEFAULT_LANE_WIDTH}
 			maxItems={getLaneMaxItems(board, lane.title)}
 			atLimit={isLaneAtLimit(board, lane.title)}
+			totalCount={kanbanStore.filterQuery.trim() ? board.lanes[laneIndex].items.length : undefined}
 			autoComplete={isLaneAutoComplete(board, lane.title)}
 			tagColors={board.settings.tagColors ?? {}}
 			disableDrag={!canReorder}
@@ -535,11 +657,14 @@
 			isDragOver={dragOverLaneId === lane.id}
 			{dropIndicatorIndex}
 			onWikilinkClick={handleWikilinkClick}
+			onTagClick={handleTagClick}
 			onAddItem={handleAddItem}
 			onToggleItem={handleToggleItem}
 			onUpdateItem={handleUpdateItem}
 			onDeleteItem={handleDeleteItem}
 			onArchiveItem={handleArchiveItem}
+			moveTargets={board.lanes.filter((l) => l.id !== lane.id)}
+			onMoveItem={handleMoveItem}
 			onArchiveCompleted={handleArchiveCompleted}
 			onRenameLane={handleRenameLane}
 			onDeleteLane={handleDeleteLane}
@@ -593,10 +718,10 @@
 			{#if showArchive}
 				<div class="flex flex-1 flex-col gap-1 overflow-y-auto px-2 pb-2">
 					{#each board.archive as item (item.id)}
-						<div class="flex items-center gap-1.5 rounded border border-border bg-background/50 p-2 text-sm text-muted-foreground">
-							<span class="flex-1 truncate line-through">{item.text}</span>
+						<div class="flex items-center gap-1.5 rounded-xs border border-border bg-background/50 p-2 text-sm text-muted-foreground">
+							<span class="flex-1 truncate line-through">{stripCardMetadata(item.text)}</span>
 							<button
-								class="rounded p-0.5 hover:bg-muted hover:text-foreground transition-colors"
+								class="rounded-xs p-0.5 hover:bg-muted hover:text-foreground transition-colors"
 								onclick={() => handleRestoreItem(item.id)}
 								aria-label="Restore item"
 								title="Restore to first lane"
@@ -604,7 +729,7 @@
 								<RotateCcw class="size-3.5" />
 							</button>
 							<button
-								class="rounded p-0.5 hover:bg-destructive/20 hover:text-destructive transition-colors"
+								class="rounded-xs p-0.5 hover:bg-destructive/20 hover:text-destructive transition-colors"
 								onclick={() => handleDeleteArchivedItem(item.id)}
 								aria-label="Delete archived item"
 								title="Delete permanently"

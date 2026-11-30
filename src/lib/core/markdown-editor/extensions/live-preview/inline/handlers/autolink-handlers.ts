@@ -1,10 +1,7 @@
-import { Decoration } from '@codemirror/view';
 import { syntaxTree } from '@codemirror/language';
-import { linkTextDeco } from '../../styles';
+import { hiddenSyntaxDeco, linkTextDeco } from '../../styles';
 import { findExtendedAutolinkRanges } from '../../parsers/link';
 import type { NodeHandler, LineHandler } from '../inline-formatting-plugin';
-
-const FORMATTING_CLS = 'cm-formatting-inline';
 
 /**
  * Autolink `<url>` / `<email>` — Lezer node `Autolink`. Hides the angle
@@ -12,11 +9,11 @@ const FORMATTING_CLS = 'cm-formatting-inline';
  */
 export const autolinkHandler: NodeHandler = {
 	nodeType: 'Autolink',
-	decorate({ node, isTouched, decorations }) {
-		if (isTouched(node.from, node.to)) return;
-		decorations.push(Decoration.mark({ class: FORMATTING_CLS }).range(node.from, node.from + 1));
+	decorate({ node, isRevealed, decorations }) {
+		if (isRevealed(node.from, node.to)) return;
+		decorations.push(hiddenSyntaxDeco.range(node.from, node.from + 1));
 		decorations.push(linkTextDeco.range(node.from + 1, node.to - 1));
-		decorations.push(Decoration.mark({ class: FORMATTING_CLS }).range(node.to - 1, node.to));
+		decorations.push(hiddenSyntaxDeco.range(node.to - 1, node.to));
 	},
 };
 
@@ -28,7 +25,7 @@ export const autolinkHandler: NodeHandler = {
  */
 export const extendedAutolinkHandler: LineHandler = {
 	name: 'extended-autolink',
-	decorate({ line, state, isTouched, decorations }) {
+	decorate({ line, state, isRevealed, decorations }) {
 		// Collect Link/Autolink/Image ranges that already cover URLs on this line
 		const handledRanges: { from: number; to: number }[] = [];
 		syntaxTree(state).iterate({
@@ -45,7 +42,7 @@ export const extendedAutolinkHandler: LineHandler = {
 		for (const range of ranges) {
 			const isHandled = handledRanges.some((h) => range.from >= h.from && range.to <= h.to);
 			if (isHandled) continue;
-			if (isTouched(range.from, range.to)) continue;
+			if (isRevealed(range.from, range.to)) continue;
 			decorations.push(linkTextDeco.range(range.from, range.to));
 		}
 	},

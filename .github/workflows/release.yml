@@ -13,7 +13,7 @@ concurrency:
 jobs:
   validate:
     name: Validate tag
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
       - uses: actions/checkout@v7.0.1
@@ -24,10 +24,10 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${{ github.ref_name }}"
-          channel_re='^[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc\.[0-9]+))?$'
+          channel_re='^[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc)\.[0-9]+)?$'
           if ! [[ "$TAG" =~ $channel_re ]]; then
             echo "::error::Tag '$TAG' does not match an accepted release channel pattern."
-            echo "::error::Accepted: X.Y.Z (stable), X.Y.Z-alpha, X.Y.Z-beta, X.Y.Z-rc.N"
+            echo "::error::Accepted: X.Y.Z (stable), X.Y.Z-alpha.N, X.Y.Z-beta.N, X.Y.Z-rc.N"
             exit 1
           fi
           echo "Tag '$TAG' matches accepted channel pattern."
@@ -46,6 +46,8 @@ jobs:
     name: CI
     needs: validate
     uses: ./.github/workflows/ci.yml
+    secrets:
+      MODS_REPO_READ_TOKEN: ${{ secrets.MODS_REPO_READ_TOKEN }}
     with:
       force_all: true
 
@@ -53,17 +55,35 @@ jobs:
     name: E2E
     needs: validate
     uses: ./.github/workflows/e2e.yml
+    secrets:
+      MODS_REPO_READ_TOKEN: ${{ secrets.MODS_REPO_READ_TOKEN }}
+
+  secrets:
+    name: Secret Scan
+    needs: validate
+    uses: ./.github/workflows/secrets.yml
 
   security:
     name: Security
     needs: validate
     uses: ./.github/workflows/security.yml
+    secrets:
+      MODS_REPO_READ_TOKEN: ${{ secrets.MODS_REPO_READ_TOKEN }}
 
+  privacy:
+    name: Privacy
+    needs: validate
+    uses: ./.github/workflows/privacy.yml
+
+  # Every check is a gate: nothing is built or published unless all pass.
   build-macos:
     name: Build macOS
-    needs: [ci, e2e]
+    needs: [ci, e2e, secrets, security, privacy]
     runs-on: macos-latest
-    timeout-minutes: 45
+    # Only release.yml writes the macos-release-aarch64 Rust cache (nightly
+    # builds with other profile settings), so a release more than a week after
+    # the previous one compiles every dependency from scratch.
+    timeout-minutes: 90
     permissions:
       contents: write
     steps:
@@ -74,6 +94,7 @@ jobs:
       - name: Setup environment
         uses: ./.github/actions/setup
         with:
+          mods-repo-read-token: ${{ secrets.MODS_REPO_READ_TOKEN }}
           rust-cache-key: macos-release-aarch64
 
       - name: Generate changelog
@@ -81,13 +102,31 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${{ github.ref_name }}"
-          PREV_TAG=$(git tag --list '[0-9]*.[0-9]*.[0-9]*' --sort=-version:refname | grep -v "^${TAG}$" | head -n 1)
+          # A stable release lists everything since the previous stable, its
+          # pre-releases included; a pre-release lists what changed since the tag before it.
+          if [[ "$TAG" == *-* ]]; then
+            candidates_re='^[0-9]+\.[0-9]+\.[0-9]+(-.+)?$'
+          else
+            candidates_re='^[0-9]+\.[0-9]+\.[0-9]+$'
+          fi
+          # versionsort.suffix=- ranks 4.0.0-beta.1 below 4.0.0, as semver does.
+          PREV_TAG=$(git -c versionsort.suffix=- tag --list '[0-9]*.[0-9]*.[0-9]*' --sort=version:refname \
+            | grep -E "$candidates_re" \
+            | awk -v tag="$TAG" '$0 == tag { print prev; exit } { prev = $0 }')
           if [ -z "$PREV_TAG" ]; then
             RANGE="$TAG"
           else
             RANGE="${PREV_TAG}..${TAG}"
           fi
           COMMITS=$(git log --pretty=format:"- %s (%h)" "$RANGE" | grep -v "^- chore: bump version" || true)
+          # GitHub rejects a release body over 125000 characters; the margin covers
+          # the rest of the body and the checksums appended after the build.
+          COMMITS=$(awk -v max=100000 '
+            { size += length($0) + 1 }
+            size <= max { print; next }
+            { omitted++ }
+            END { if (omitted) printf "\n... and %d older commits, see the full diff below.\n", omitted }
+          ' <<< "$COMMITS")
           {
             echo "commits<<CHANGELOG_EOF"
             echo "$COMMITS"
@@ -135,7 +174,15 @@ jobs:
             Compare the output with the matching entry in the checksums block
             appended below (also uploaded as `checksums-sha256.txt`).
           releaseDraft: false
-          prerelease: false
+          # A pre-release is never GitHub's "latest", so releases/latest/download/latest.json
+          # (the Stable updater channel) keeps serving the last stable.
+          prerelease: ${{ contains(github.ref_name, '-') }}
+
+      - name: Point latest.json at browser download URLs
+        uses: ./.github/actions/rewrite-updater-urls
+        with:
+          tag: ${{ github.ref_name }}
+          token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Publish checksums
         uses: ./.github/actions/publish-checksums

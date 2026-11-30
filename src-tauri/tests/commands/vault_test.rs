@@ -1,13 +1,18 @@
 use kokobrain_lib::commands::search_index::IndexStats;
 use kokobrain_lib::commands::vault::{
-	collect_v2_entries, ensure_safe_write_path, project_note_record, scan_vault,
-	scan_vault_v2_cached_inner, scan_vault_v2_inner, toggle_task_status_inner,
-	update_note_in_index_inner, CachedScanResult,
+	collect_v2_entries, ensure_safe_write_path, project_note_record, scan_vault, scan_vault_inner,
+	scan_vault_v2_cached_inner, scan_vault_v2_inner, toggle_task_status_inner, update_note_in_index_inner,
+	CachedScanResult, ScanSource,
 };
-use kokobrain_lib::vault::entry::{NoteEntry, RelationshipBacklink};
+use kokobrain_lib::vault::task::TaskStatus;
+use kokobrain_lib::vault::entry::{NoteEntry, RelationshipBacklink, WikiLink};
 use kokobrain_lib::vault::index::VaultIndex;
-use kokobrain_lib::vault::index_cache::{cache_file_path, read_snapshot, write_snapshot};
-use kokobrain_lib::vault::{VaultIndexState, VAULT_INDEX_UPDATED_EVENT};
+use kokobrain_lib::vault::index_cache::{
+	cache_file_path, read_snapshot, serialize_snapshot, write_snapshot, write_snapshot_atomic,
+	IndexSnapshot, INDEX_SCHEMA_VERSION,
+};
+use kokobrain_lib::events::VAULT_INDEX_UPDATED_EVENT;
+use kokobrain_lib::vault::VaultIndexState;
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::symlink;
@@ -16,7 +21,7 @@ use tempfile::TempDir;
 #[test]
 fn empty_directory_returns_empty_vec() {
     let dir = TempDir::new().unwrap();
-    let result = scan_vault(dir.path().to_string_lossy().to_string(), "name".into());
+    let result = scan_vault_inner(dir.path().to_string_lossy().to_string(), "name".into());
     assert!(result.is_ok());
     assert!(result.unwrap().is_empty());
 }
@@ -26,12 +31,27 @@ fn single_file_returns_one_node() {
     let dir = TempDir::new().unwrap();
     fs::write(dir.path().join("note.md"), "hello").unwrap();
 
-    let nodes = scan_vault(dir.path().to_string_lossy().to_string(), "name".into()).unwrap();
+    let nodes = scan_vault_inner(dir.path().to_string_lossy().to_string(), "name".into()).unwrap();
     assert_eq!(nodes.len(), 1);
     assert_eq!(nodes[0].name, "note.md");
     assert!(!nodes[0].is_directory);
     assert!(nodes[0].children.is_none());
     assert!(nodes[0].modified_at.is_some());
+}
+
+#[tokio::test]
+async fn scan_vault_command_returns_tree_from_blocking_worker() {
+    let dir = TempDir::new().unwrap();
+    fs::create_dir(dir.path().join("sub")).unwrap();
+    fs::write(dir.path().join("sub/nested.md"), "nested").unwrap();
+
+    let nodes = scan_vault(dir.path().to_string_lossy().to_string(), "name".into()).await.unwrap();
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0].name, "sub");
+    assert_eq!(nodes[0].children.as_ref().unwrap()[0].name, "nested.md");
+
+    let err = scan_vault("/non/existent/path".into(), "name".into()).await;
+    assert!(err.is_err());
 }
 
 #[test]
@@ -41,7 +61,7 @@ fn nested_directories_return_correct_tree() {
     fs::write(dir.path().join("subfolder/nested.md"), "nested").unwrap();
     fs::write(dir.path().join("root.md"), "root").unwrap();
 
-    let nodes = scan_vault(dir.path().to_string_lossy().to_string(), "name".into()).unwrap();
+    let nodes = scan_vault_inner(dir.path().to_string_lossy().to_string(), "name".into()).unwrap();
 
     // subfolder should come first (directories before files)
     assert_eq!(nodes.len(), 2);
@@ -63,7 +83,7 @@ fn hidden_files_are_filtered() {
     fs::write(dir.path().join(".DS_Store"), "").unwrap();
     fs::write(dir.path().join("visible.md"), "hello").unwrap();
 
-    let nodes = scan_vault(dir.path().to_string_lossy().to_string(), "name".into()).unwrap();
+    let nodes = scan_vault_inner(dir.path().to_string_lossy().to_string(), "name".into()).unwrap();
     assert_eq!(nodes.len(), 1);
     assert_eq!(nodes[0].name, "visible.md");
 }
@@ -75,7 +95,7 @@ fn kokobrain_folder_is_excluded() {
     fs::write(dir.path().join(".kokobrain/config.json"), "{}").unwrap();
     fs::write(dir.path().join("note.md"), "hello").unwrap();
 
-    let nodes = scan_vault(dir.path().to_string_lossy().to_string(), "name".into()).unwrap();
+    let nodes = scan_vault_inner(dir.path().to_string_lossy().to_string(), "name".into()).unwrap();
     assert_eq!(nodes.len(), 1);
     assert_eq!(nodes[0].name, "note.md");
 }
@@ -86,7 +106,7 @@ fn directories_sort_before_files() {
     fs::write(dir.path().join("a-file.md"), "").unwrap();
     fs::create_dir(dir.path().join("z-folder")).unwrap();
 
-    let nodes = scan_vault(dir.path().to_string_lossy().to_string(), "name".into()).unwrap();
+    let nodes = scan_vault_inner(dir.path().to_string_lossy().to_string(), "name".into()).unwrap();
     assert_eq!(nodes.len(), 2);
     assert!(nodes[0].is_directory);
     assert_eq!(nodes[0].name, "z-folder");
@@ -101,10 +121,57 @@ fn alphabetical_sort_is_case_insensitive() {
     fs::write(dir.path().join("apple.md"), "").unwrap();
     fs::write(dir.path().join("Cherry.md"), "").unwrap();
 
-    let nodes = scan_vault(dir.path().to_string_lossy().to_string(), "name".into()).unwrap();
+    let nodes = scan_vault_inner(dir.path().to_string_lossy().to_string(), "name".into()).unwrap();
     assert_eq!(nodes[0].name, "apple.md");
     assert_eq!(nodes[1].name, "Banana.md");
     assert_eq!(nodes[2].name, "Cherry.md");
+}
+
+#[test]
+fn name_sort_is_natural_and_case_insensitive() {
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("Note 10.md"), "").unwrap();
+    fs::write(dir.path().join("Note 2.md"), "").unwrap();
+    fs::write(dir.path().join("note 1.md"), "").unwrap();
+
+    let nodes = scan_vault_inner(dir.path().to_string_lossy().to_string(), "name".into()).unwrap();
+    let names: Vec<&str> = nodes.iter().map(|n| n.name.as_str()).collect();
+    assert_eq!(names, vec!["note 1.md", "Note 2.md", "Note 10.md"]);
+}
+
+#[test]
+fn natural_sort_keeps_directories_first() {
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("Day 1.md"), "").unwrap();
+    fs::create_dir(dir.path().join("Day 10")).unwrap();
+    fs::create_dir(dir.path().join("Day 9")).unwrap();
+
+    let nodes = scan_vault_inner(dir.path().to_string_lossy().to_string(), "name".into()).unwrap();
+    let names: Vec<&str> = nodes.iter().map(|n| n.name.as_str()).collect();
+    assert_eq!(names, vec!["Day 9", "Day 10", "Day 1.md"]);
+}
+
+#[test]
+fn natural_sort_orders_leading_zeros_and_long_numbers() {
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("v010.md"), "").unwrap();
+    fs::write(dir.path().join("v9.md"), "").unwrap();
+    fs::write(dir.path().join("v09.md"), "").unwrap();
+    fs::write(dir.path().join("v99999999999999999999999.md"), "").unwrap();
+    fs::write(dir.path().join("v100000000000000000000000.md"), "").unwrap();
+
+    let nodes = scan_vault_inner(dir.path().to_string_lossy().to_string(), "name".into()).unwrap();
+    let names: Vec<&str> = nodes.iter().map(|n| n.name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec![
+            "v09.md",
+            "v9.md",
+            "v010.md",
+            "v99999999999999999999999.md",
+            "v100000000000000000000000.md",
+        ]
+    );
 }
 
 #[test]
@@ -115,7 +182,7 @@ fn sort_by_modified_puts_newest_first() {
     std::thread::sleep(std::time::Duration::from_millis(50));
     fs::write(dir.path().join("new.md"), "new").unwrap();
 
-    let nodes = scan_vault(dir.path().to_string_lossy().to_string(), "modified".into()).unwrap();
+    let nodes = scan_vault_inner(dir.path().to_string_lossy().to_string(), "modified".into()).unwrap();
     assert_eq!(nodes.len(), 2);
     assert_eq!(nodes[0].name, "new.md");
     assert_eq!(nodes[1].name, "old.md");
@@ -126,7 +193,7 @@ fn modified_at_is_populated() {
     let dir = TempDir::new().unwrap();
     fs::write(dir.path().join("note.md"), "content").unwrap();
 
-    let nodes = scan_vault(dir.path().to_string_lossy().to_string(), "name".into()).unwrap();
+    let nodes = scan_vault_inner(dir.path().to_string_lossy().to_string(), "name".into()).unwrap();
     assert!(nodes[0].modified_at.is_some());
     assert!(nodes[0].modified_at.unwrap() > 0);
 }
@@ -136,14 +203,14 @@ fn created_at_is_populated() {
     let dir = TempDir::new().unwrap();
     fs::write(dir.path().join("note.md"), "content").unwrap();
 
-    let nodes = scan_vault(dir.path().to_string_lossy().to_string(), "name".into()).unwrap();
+    let nodes = scan_vault_inner(dir.path().to_string_lossy().to_string(), "name".into()).unwrap();
     assert!(nodes[0].created_at.is_some());
     assert!(nodes[0].created_at.unwrap() > 0);
 }
 
 #[test]
 fn non_existent_path_returns_error() {
-    let result = scan_vault("/non/existent/path".into(), "name".into());
+    let result = scan_vault_inner("/non/existent/path".into(), "name".into());
     assert!(result.is_err());
 }
 
@@ -153,7 +220,7 @@ fn deeply_nested_structure() {
     fs::create_dir_all(dir.path().join("a/b/c")).unwrap();
     fs::write(dir.path().join("a/b/c/deep.md"), "deep").unwrap();
 
-    let nodes = scan_vault(dir.path().to_string_lossy().to_string(), "name".into()).unwrap();
+    let nodes = scan_vault_inner(dir.path().to_string_lossy().to_string(), "name".into()).unwrap();
     let a = &nodes[0];
     assert_eq!(a.name, "a");
     let b = &a.children.as_ref().unwrap()[0];
@@ -169,7 +236,7 @@ fn empty_subdirectories_have_empty_children() {
     let dir = TempDir::new().unwrap();
     fs::create_dir(dir.path().join("empty-folder")).unwrap();
 
-    let nodes = scan_vault(dir.path().to_string_lossy().to_string(), "name".into()).unwrap();
+    let nodes = scan_vault_inner(dir.path().to_string_lossy().to_string(), "name".into()).unwrap();
     assert_eq!(nodes.len(), 1);
     assert!(nodes[0].is_directory);
     assert!(nodes[0].children.as_ref().unwrap().is_empty());
@@ -187,7 +254,7 @@ fn depth_limit_stops_deep_recursion() {
     fs::write(path.join("deep.md"), "deep content").unwrap();
 
     // Should not panic (previously would stack overflow on symlink loops)
-    let nodes = scan_vault(dir.path().to_string_lossy().to_string(), "name".into()).unwrap();
+    let nodes = scan_vault_inner(dir.path().to_string_lossy().to_string(), "name".into()).unwrap();
 
     // Verify the tree stops at some point — the deepest file shouldn't be reachable
     fn count_max_depth(nodes: &[kokobrain_lib::commands::vault::FileNode], depth: usize) -> usize {
@@ -205,7 +272,7 @@ fn depth_limit_stops_deep_recursion() {
 
 #[test]
 fn rejects_non_existent_path() {
-    let result = scan_vault("/non/existent/vault/path".into(), "name".into());
+    let result = scan_vault_inner("/non/existent/vault/path".into(), "name".into());
     assert!(result.is_err());
     assert!(result
         .unwrap_err()
@@ -218,7 +285,7 @@ fn rejects_file_path_as_vault() {
     let file_path = dir.path().join("not-a-dir.md");
     fs::write(&file_path, "content").unwrap();
 
-    let result = scan_vault(file_path.to_string_lossy().to_string(), "name".into());
+    let result = scan_vault_inner(file_path.to_string_lossy().to_string(), "name".into());
     assert!(result.is_err());
     assert!(result.unwrap_err().contains("not a directory"));
 }
@@ -234,7 +301,7 @@ fn canonicalizes_symlinked_vault_path() {
     symlink(real_dir.path(), &link_path).unwrap();
 
     // Scanning via symlink should work (canonicalized to real path)
-    let nodes = scan_vault(link_path.to_string_lossy().to_string(), "name".into()).unwrap();
+    let nodes = scan_vault_inner(link_path.to_string_lossy().to_string(), "name".into()).unwrap();
     assert_eq!(nodes.len(), 1);
     assert_eq!(nodes[0].name, "note.md");
 }
@@ -261,7 +328,7 @@ fn scan_vault_skips_unreadable_entry_instead_of_aborting() {
     // r--: read_dir(locked) still lists "inner.md", but stat-ing it fails.
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o400)).unwrap();
 
-    let result = scan_vault(dir.path().to_string_lossy().to_string(), "name".into());
+    let result = scan_vault_inner(dir.path().to_string_lossy().to_string(), "name".into());
 
     // Restore perms BEFORE asserting so TempDir's recursive cleanup succeeds
     // even if an assertion below panics.
@@ -534,6 +601,22 @@ fn update_inner_round_trip_through_save_event_pattern() {
     assert!(idx.backlinks().get("/v/b.md").unwrap().contains("/v/source.md"));
 }
 
+#[test]
+fn update_inner_indexes_the_new_table_body_with_both_view_keys() {
+    // The body the Files navigator's New table writes (`createCollectionFile`):
+    // a `.view` is parsed as bare YAML, so both keys reach the frontmatter the
+    // Views list and the click rule read.
+    let mut idx = VaultIndex::default();
+    let body = "_visible: false\n_open_in_editor: true\nviews:\n  - type: table\n    name: All\n";
+    let result = update_note_in_index_inner(&mut idx, "/v/Untitled.view".to_string(), body, 0);
+    assert!(result.changed);
+    let stored = idx.entries().get("/v/Untitled.view").unwrap();
+    assert_eq!(stored.frontmatter.get("_visible"), Some(&serde_json::json!(false)));
+    assert_eq!(stored.frontmatter.get("_open_in_editor"), Some(&serde_json::json!(true)));
+    assert_eq!(stored.title, "Untitled");
+    assert!(stored.is_a.is_none());
+}
+
 // --- ensure_safe_write_path (path-traversal guard for create_note/folder) ---
 
 #[test]
@@ -626,10 +709,19 @@ fn toggle_task_result_wire_shape_matches_ts_interface() {
     let path_str = path.to_string_lossy().to_string();
 
     let mut idx = VaultIndex::default();
-    let result = toggle_task_status_inner(&mut idx, &path_str, 1).unwrap();
+    let result = toggle_task_status_inner(
+        &mut idx,
+        &path_str,
+        1,
+        "Flip me",
+        TaskStatus::Todo,
+        TaskStatus::Done,
+    )
+    .unwrap();
 
     let value = serde_json::to_value(&result).unwrap();
     assert_eq!(value["updatedContent"], "- [x] Flip me\n");
+    assert_eq!(value["stale"], false);
     let update = &value["updateResult"];
     assert_eq!(update["changed"], true);
     assert!(update["affected"].is_array());
@@ -643,11 +735,13 @@ fn toggle_task_result_wire_shape_matches_ts_interface() {
 #[test]
 fn note_record_wire_shape_matches_collection_service_contract() {
     // get_all_property_records returns Vec<NoteRecord> via project_note_record.
-    let mut entry = NoteEntry::default();
-    entry.path = "/v/sub/rec.md".to_string();
-    entry.modified_at = 10;
-    entry.created_at = 5;
-    entry.size = 42;
+    let entry = NoteEntry {
+        path: "/v/sub/rec.md".to_string(),
+        modified_at: 10,
+        created_at: 5,
+        size: 42,
+        ..Default::default()
+    };
     let rec = project_note_record(&entry);
 
     let value = serde_json::to_value(&rec).unwrap();
@@ -682,7 +776,7 @@ fn relationship_backlink_wire_shape_matches_ts_interface() {
 #[test]
 fn cached_scan_result_wire_shape_matches_ts_interface() {
     let res = CachedScanResult {
-        source: "cache_reconciled".to_string(),
+        source: ScanSource::CacheReconciled,
         entry_count: 12,
         load_ms: 34,
         files_reread: 2,
@@ -747,6 +841,49 @@ fn scan_v2_inner_returns_entries_and_builds_index() {
     assert_eq!(backlinks[0].title, "a");
 }
 
+/// A vault with `b/foo.md` and same-named decoys under `<dir>/b/`, plus a
+/// note linking `[[b/foo.md]]`. Returns the vault path and the linking note.
+fn vault_with_path_style_link() -> (TempDir, String) {
+    let dir = TempDir::new().unwrap();
+    for decoy in ["a", "c", "x", "y", "z"] {
+        fs::create_dir_all(dir.path().join(decoy).join("b")).unwrap();
+        fs::write(dir.path().join(decoy).join("b").join("foo.md"), "Decoy").unwrap();
+    }
+    fs::create_dir_all(dir.path().join("b")).unwrap();
+    fs::write(dir.path().join("b").join("foo.md"), "Foo").unwrap();
+    fs::write(dir.path().join("source.md"), "See [[b/foo.md]]").unwrap();
+    let vault = dir.path().to_string_lossy().to_string();
+    (dir, vault)
+}
+
+/// The resolved target of `source.md`'s only link, relative to the vault.
+fn source_link_target(state: &VaultIndexState) -> String {
+    let idx = state.read().unwrap();
+    let source = idx.entries().keys().find(|p| p.ends_with("/source.md")).unwrap().clone();
+    let resolved = idx.lookup_outgoing_links(&source)[0].resolved_path.clone().unwrap();
+    let root = source.strip_suffix("/source.md").unwrap();
+    resolved.strip_prefix(root).unwrap().to_string()
+}
+
+#[test]
+fn scans_resolve_a_path_style_link_at_its_vault_relative_path() {
+    let (_dir, vault) = vault_with_path_style_link();
+
+    let state = VaultIndexState::default();
+    scan_vault_v2_inner(&vault, &state).unwrap();
+    assert_eq!(source_link_target(&state), "/b/foo.md");
+
+    let state = VaultIndexState::default();
+    let (result, _) = scan_vault_v2_cached_inner(&vault, &state).unwrap();
+    assert_eq!(result.source, ScanSource::FullScan);
+    assert_eq!(source_link_target(&state), "/b/foo.md");
+
+    let state = VaultIndexState::default();
+    let (result, _) = scan_vault_v2_cached_inner(&vault, &state).unwrap();
+    assert_eq!(result.source, ScanSource::Cache);
+    assert_eq!(source_link_target(&state), "/b/foo.md");
+}
+
 #[test]
 fn cached_inner_full_scan_on_missing_cache_writes_cache() {
     let dir = TempDir::new().unwrap();
@@ -757,7 +894,7 @@ fn cached_inner_full_scan_on_missing_cache_writes_cache() {
     let state = VaultIndexState::default();
     let (result, version) = scan_vault_v2_cached_inner(&vault, &state).unwrap();
 
-    assert_eq!(result.source, "full_scan");
+    assert_eq!(result.source, ScanSource::FullScan);
     assert_eq!(result.entry_count, 2);
     assert!(version > 0);
     assert!(
@@ -776,7 +913,7 @@ fn cached_inner_pure_cache_hit_skips_rereads() {
     scan_vault_v2_cached_inner(&vault, &state).unwrap(); // full scan, seeds cache
 
     let (result, version) = scan_vault_v2_cached_inner(&vault, &state).unwrap();
-    assert_eq!(result.source, "cache");
+    assert_eq!(result.source, ScanSource::Cache);
     assert_eq!(result.files_reread, 0);
     assert_eq!(result.entry_count, 1);
     assert_eq!(state.read().unwrap().version(), version);
@@ -804,7 +941,7 @@ fn cached_inner_rereads_entries_with_stale_mtime() {
     write_snapshot(&vault, &stale).unwrap();
 
     let (result, _) = scan_vault_v2_cached_inner(&vault, &state).unwrap();
-    assert_eq!(result.source, "cache_reconciled");
+    assert_eq!(result.source, ScanSource::CacheReconciled);
     assert_eq!(result.files_reread, 1);
     assert_eq!(result.entry_count, 2);
 
@@ -816,6 +953,139 @@ fn cached_inner_rereads_entries_with_stale_mtime() {
         .find(|e| e.path.ends_with("/a.md"))
         .unwrap();
     assert_eq!(a.title, "a");
+}
+
+/// Writes a snapshot of `entries` with `schema_version` to the vault cache.
+fn write_snapshot_with_version(vault: &str, schema_version: u32, entries: Vec<NoteEntry>) {
+    let snapshot = IndexSnapshot {
+        schema_version,
+        vault_path_hash: vault.to_string(),
+        written_at_secs: 0,
+        entries,
+    };
+    write_snapshot_atomic(&cache_file_path(vault), &serialize_snapshot(&snapshot).unwrap())
+        .unwrap();
+}
+
+/// Scans the vault, then replaces a.md's parsed `notes` with the value the
+/// subset parser produced (`"|-"`), keeping the real mtime.
+fn entries_with_subset_parsed_notes(vault: &str) -> Vec<NoteEntry> {
+    let (mut notes, _) = scan_vault_v2_inner(vault, &VaultIndexState::default()).unwrap();
+    for e in &mut notes {
+        e.frontmatter.insert("notes".to_string(), serde_json::json!("|-"));
+    }
+    notes
+}
+
+#[test]
+fn cached_inner_discards_a_schema_3_snapshot_and_reparses() {
+    assert_eq!(INDEX_SCHEMA_VERSION, 7);
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("a.md"), "---\nnotes: |-\n  one\n  two\n---\nBody").unwrap();
+    let vault = dir.path().to_string_lossy().to_string();
+    write_snapshot_with_version(&vault, 3, entries_with_subset_parsed_notes(&vault));
+
+    let state = VaultIndexState::default();
+    let (result, _) = scan_vault_v2_cached_inner(&vault, &state).unwrap();
+    assert_eq!(result.source, ScanSource::FullScan);
+
+    let snap = read_snapshot(&vault).unwrap().unwrap();
+    assert_eq!(snap.schema_version, 7);
+    assert_eq!(
+        snap.entries[0].frontmatter.get("notes"),
+        Some(&serde_json::json!("one\ntwo"))
+    );
+}
+
+#[test]
+fn cached_inner_drops_the_links_a_schema_4_snapshot_kept_for_a_view() {
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("Foo.md"), "# Foo").unwrap();
+    fs::write(dir.path().join("Board.view"), "source: \"[[Foo]]\"\n").unwrap();
+    let vault = dir.path().to_string_lossy().to_string();
+    // A schema-4 parse gave the view its YAML's links; the mtime still matches.
+    let (mut notes, _) = scan_vault_v2_inner(&vault, &VaultIndexState::default()).unwrap();
+    for e in notes.iter_mut().filter(|e| e.path.ends_with("Board.view")) {
+        e.outgoing_links = vec![WikiLink { target: "Foo".to_string(), ..Default::default() }];
+    }
+    write_snapshot_with_version(&vault, 4, notes);
+
+    let state = VaultIndexState::default();
+    let (result, _) = scan_vault_v2_cached_inner(&vault, &state).unwrap();
+    assert_eq!(result.source, ScanSource::FullScan);
+
+    let idx = state.read().unwrap();
+    let view = idx
+        .entries()
+        .values()
+        .find(|e| e.path.ends_with("Board.view"))
+        .expect("view indexed");
+    assert!(view.outgoing_links.is_empty(), "stale links: {:?}", view.outgoing_links);
+}
+
+#[test]
+fn cached_inner_records_task_headings_a_schema_5_snapshot_lacked() {
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("a.md"), "## A\n- [ ] t\n").unwrap();
+    let vault = dir.path().to_string_lossy().to_string();
+    // A schema-5 parse had no headings; the mtime still matches.
+    let (mut notes, _) = scan_vault_v2_inner(&vault, &VaultIndexState::default()).unwrap();
+    for e in &mut notes {
+        e.task_headings.clear();
+        for t in &mut e.tasks {
+            t.heading = None;
+        }
+    }
+    write_snapshot_with_version(&vault, 5, notes);
+
+    let state = VaultIndexState::default();
+    let (result, _) = scan_vault_v2_cached_inner(&vault, &state).unwrap();
+    assert_eq!(result.source, ScanSource::FullScan);
+
+    let idx = state.read().unwrap();
+    let a = idx.entries().values().next().expect("a.md indexed");
+    assert_eq!(a.task_headings.len(), 1);
+    assert_eq!(a.tasks[0].heading, Some(0));
+}
+
+#[test]
+fn cached_inner_reparses_the_ascii_task_tags_a_schema_6_snapshot_kept() {
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("a.md"), "- [ ] rever #revisão\n").unwrap();
+    let vault = dir.path().to_string_lossy().to_string();
+    // A schema-6 parse read ASCII-only task tags; the mtime still matches.
+    let (mut notes, _) = scan_vault_v2_inner(&vault, &VaultIndexState::default()).unwrap();
+    for e in &mut notes {
+        for t in &mut e.tasks {
+            t.metadata.tags = vec!["revis".to_string()];
+            t.metadata.description = "rever ão".to_string();
+        }
+    }
+    write_snapshot_with_version(&vault, 6, notes);
+
+    let state = VaultIndexState::default();
+    let (result, _) = scan_vault_v2_cached_inner(&vault, &state).unwrap();
+    assert_eq!(result.source, ScanSource::FullScan);
+
+    let idx = state.read().unwrap();
+    let a = idx.entries().values().next().expect("a.md indexed");
+    assert_eq!(a.tasks[0].metadata.tags, vec!["revisão".to_string()]);
+    assert_eq!(a.tasks[0].metadata.description, "rever");
+}
+
+#[test]
+fn cached_inner_reuses_a_current_schema_snapshot_without_reparsing() {
+    // Why the version bump matters: at the current version an entry with a
+    // matching mtime is served from the cache as-is, never parsed again.
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("a.md"), "---\nnotes: |-\n  one\n  two\n---\nBody").unwrap();
+    let vault = dir.path().to_string_lossy().to_string();
+    write_snapshot_with_version(&vault, INDEX_SCHEMA_VERSION, entries_with_subset_parsed_notes(&vault));
+
+    let state = VaultIndexState::default();
+    let (result, _) = scan_vault_v2_cached_inner(&vault, &state).unwrap();
+    assert_eq!(result.source, ScanSource::Cache);
+    assert_eq!(result.files_reread, 0);
 }
 
 #[test]
@@ -830,6 +1100,6 @@ fn cached_inner_drops_deleted_files() {
     fs::remove_file(dir.path().join("b.md")).unwrap();
 
     let (result, _) = scan_vault_v2_cached_inner(&vault, &state).unwrap();
-    assert_eq!(result.source, "cache_reconciled");
+    assert_eq!(result.source, ScanSource::CacheReconciled);
     assert_eq!(result.entry_count, 1);
 }

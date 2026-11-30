@@ -1,4 +1,4 @@
-import type { EVENT_CALENDAR_COLORS, EVENT_CALENDAR_VIEW_MODES } from './settings.logic';
+import type { EVENT_CALENDAR_COLORS, EVENT_CALENDAR_VIEW_MODES, TODOIST_SYNC_CONTEXTS } from './settings.logic';
 
 /** Supported periodic note types */
 export type PeriodType = 'daily' | 'weekly' | 'monthly' | 'quarterly' | 'yearly';
@@ -45,15 +45,54 @@ export interface PeriodicNotesUpdate {
 }
 
 /** Configuration for layout visibility preferences */
-/** Left sidebar mode: file explorer (default) or type-grouped view (Portent) */
-export type SidebarMode = 'files' | 'types' | 'calendar';
-
 export interface LayoutSettings {
-	/** Left sidebar mode: file explorer or type-grouped */
-	sidebarMode: SidebarMode;
-	/** Whether the left sidebar is visible */
-	leftSidebarVisible: boolean;
-	/** Whether the right sidebar (Properties, Backlinks, Tags, etc.) is visible */
+	/** Whether the panels between the rail and the editor (navigator, note list) are visible (rail shell) */
+	railPanelsVisible: boolean;
+	/**
+	 * Key of the rail shell's active rail item. Loaded from settings.json unvalidated (it may
+	 * not even be a string), so read it only through `restoreRailItem`, which falls back to Today.
+	 */
+	railItem: string;
+	/**
+	 * The Types navigator's pick (`{ kind: 'view', target: <.view path> }`, `{ kind: 'type', target: <name> }`
+	 * or `{ kind: 'untyped' }`), or null
+	 * before one is made. Loaded unvalidated, so read it only through `parseTypesPick` / `pickedTypesLens`.
+	 */
+	railTypesLens: { kind: string; target?: string } | null;
+	/**
+	 * Absolute path of the folder picked in the Files navigator, or null for the vault root.
+	 * Loaded unvalidated, so read it only through `pickedFolderLens`.
+	 */
+	railFolder: string | null;
+	/**
+	 * Absolute paths of the folders expanded in the Files navigator. Loaded unvalidated, so read it only through
+	 * `parseExpandedFolders`.
+	 */
+	railExpandedFolders: string[];
+	/**
+	 * The day (`YYYY-MM-DD`) picked in the Calendar navigator, or null for today.
+	 * Loaded unvalidated, so read it only through `parseRailDay` / `pickedDayLens`.
+	 */
+	railDay: string | null;
+	/**
+	 * Keys of the rail items hidden in Settings > Layout (Search and Today are never hidden). Loaded unvalidated,
+	 * so read it only through `parseRailHidden`.
+	 */
+	railHidden: string[];
+	/**
+	 * Keys of the rail items in the order Settings > Layout set, applied within each rail group. Loaded
+	 * unvalidated, so read it only through `parseRailOrder`.
+	 */
+	railOrder: string[];
+	/** Whether the rail's Inbox button shows the inbox count. Loaded unvalidated, so read it only through `parseRailInboxBadge`. */
+	railInboxBadge: boolean;
+	/** The labeled rail's width in px. Loaded unvalidated, so read it only through `parseRailWidth`. */
+	railWidth: number;
+	/** The rail's style. Loaded unvalidated, so read it only through `parseRailStyle`. */
+	railStyle: 'labeled' | 'captioned';
+	/** Whether the rail shows its small form; the style and width stay saved. Loaded unvalidated, so read it only through `parseRailCollapsed`. */
+	railCollapsed: boolean;
+	/** Whether the right sidebar (Properties, Backlinks, Outgoing links, Table of Contents) is visible */
 	rightSidebarVisible: boolean;
 	/** Whether the properties panel is shown in the right sidebar */
 	propertiesVisible: boolean;
@@ -63,12 +102,18 @@ export interface LayoutSettings {
 	outgoingLinksVisible: boolean;
 	/** Whether the table of contents panel is shown in the right sidebar */
 	tableOfContentsVisible: boolean;
-	/** Saved width percentage of the left sidebar pane (file explorer / search) */
-	leftPaneSize: number;
-	/** Saved width percentage of the middle panel (type note list, types mode only) */
-	middlePanelSize: number;
 	/** Saved width percentage of the right sidebar pane */
 	rightSidebarSize: number;
+	/** Saved width percentage of the rail shell's note list pane */
+	noteListSize: number;
+	/** Saved width percentage of the rail shell's navigator pane (Types, Calendar, Files) */
+	navigatorSize: number;
+	/**
+	 * Note-list sort and shown properties for the lenses that keep them in settings (folders, and
+	 * types without a definition note), keyed by `listPrefsKey`. Loaded unvalidated, so read it only
+	 * through `parseRailListPrefs`. `core/` cannot import `features/`, so the type stays `unknown`.
+	 */
+	railListPrefs: Record<string, unknown>;
 }
 
 /** Configuration for the folder notes feature */
@@ -112,10 +157,18 @@ export interface EditorSettings {
 	lineHeight: number;
 	/** Maximum content width in pixels (0 = no limit) */
 	contentWidth: number;
+	/** Every note uses the full editor width instead of `contentWidth` (the action bar's width toggle) */
+	wideNotes: boolean;
 	/** Extra vertical spacing added after each paragraph line, in em (0 = none) */
 	paragraphSpacing: number;
 	/** Typography settings for heading levels h1–h6 */
 	headingTypography: HeadingTypography;
+	/**
+	 * True once the saved editor settings are on the current type scale (font
+	 * size is the rendered body size, distinct H4-H6). A saved block without it
+	 * goes through `migrateTypeScale` on load, which sets it.
+	 */
+	typeScaleMigrated: boolean;
 }
 
 /** Configuration for the templates plugin */
@@ -142,6 +195,8 @@ export interface OneOnOneSettings {
 	filenameFormat: string;
 	/** Path to template file relative to vault (e.g. "_templates/One on One.md") */
 	templatePath?: string;
+	/** Days without a 1:1 after which Today's My people flags a person marked `_one_on_one_every: true` */
+	dueAfterDays: number;
 }
 
 /**
@@ -186,17 +241,39 @@ export interface HistorySettings {
 
 /** Configuration for the search feature */
 export interface SearchSettings {
-	/** Whether semantic (AI-powered) search is enabled — downloads ~118MB model */
+	/** Whether semantic (AI-powered) search is enabled — downloads the ~542MB BGE-M3 model */
 	semanticSearchEnabled: boolean;
 }
 
 /** Configuration for the Todoist integration */
 export interface TodoistSettings {
-	/** Todoist personal API token (from Settings → Integrations → Developer) */
+	/**
+	 * Todoist personal API token (from Settings → Integrations → Developer).
+	 * Stored in plain text in the vault's `.kokobrain/settings.json`; see ADR-0019's 2026-11-06 amendment.
+	 */
 	apiToken: string;
-	/** Label name applied to every task created by the app (empty = none) */
+	/** Todoist label the sync never writes as a tag nor removes from a task (empty = none) */
 	defaultLabel: string;
+	/** Whether the two-way sync runs for this vault */
+	syncEnabled: boolean;
+	/** Vault-relative folder holding one note per synced Todoist project */
+	syncFolder: string;
+	/** Minutes between automatic sync cycles (at least 1) */
+	syncIntervalMinutes: number;
+	/**
+	 * Which context this vault is. A brain-born task in a `work` vault is sent
+	 * with no context label, so the owner's webhook adds `Work`; in a
+	 * `personal` vault it is sent with the label `personal`.
+	 */
+	syncContext: TodoistSyncContext;
+	/** Todoist project whose tree (itself and every nested project) this vault syncs; empty = sync off */
+	syncRootProjectId: string;
+	/** Whether the Todoist Inbox is synced in addition to the root's tree */
+	syncIncludeInbox: boolean;
 }
+
+/** One of the vault contexts in `TODOIST_SYNC_CONTEXTS` */
+export type TodoistSyncContext = (typeof TODOIST_SYNC_CONTEXTS)[number];
 
 /** Configuration for the optional Sentry error-monitoring integration. */
 export interface SentrySettings {
@@ -204,6 +281,14 @@ export interface SentrySettings {
 	enabled: boolean;
 	/** Sentry Cloud project DSN, which identifies the destination for error events. */
 	dsn: string;
+}
+
+/** Settings for the auto-organize feature, persisted inside AppSettings */
+export interface AutoOrganizeSettings {
+	/** Whether auto-organize is globally enabled */
+	enabled: boolean;
+	/** Debounce delay in milliseconds after save before evaluating rules */
+	debounceMs: number;
 }
 
 /** Configuration for tag color assignments */
@@ -215,7 +300,7 @@ export interface TagColorSettings {
 /** Policy for QueryJS block execution — controls when `kb.pages()`/`dv.view()` blocks run */
 export type AutoRunQueriesPolicy =
 	| 'first-open' // execute the first time the file is opened in this session, then cache for the session
-	| 'always' // execute on every render (legacy behaviour — slower, fresher results)
+	| 'always' // execute whenever a block has no cached result; a cache hit re-attaches the result
 	| 'manual'; // never auto-execute — user clicks ▶ Run on each block
 
 /** Configuration for the QueryJS scripting plugin */
@@ -229,15 +314,16 @@ export interface QueryjsSettings {
  *
  * - `'stable'` → tag-driven builds from `.github/workflows/release.yml`.
  * - `'nightly'` → push-to-main builds from `.github/workflows/nightly.yml`.
+ * - `'preview'` → builds of the `preview` branch, main plus features under
+ *   test (ADR-0039).
  *
  * The channel chosen here is independent of the channel the build itself
- * belongs to (see `__APP_CHANNEL__`). A nightly build can follow the
- * stable channel and vice versa, but switching from nightly to stable
- * does not automatically downgrade the user — nightly versions are
- * semver-greater than the same-base stable versions, so the auto-updater
- * will never offer a "downgrade". Manual reinstall is required.
+ * belongs to (see `__APP_CHANNEL__`). Versions sort stable < nightly <
+ * preview for the same base, so the auto-updater never moves a build to a
+ * lower-ranked channel by itself; Settings > Update offers an explicit
+ * downgrade for that.
  */
-export type ReleaseChannel = 'stable' | 'nightly';
+export type ReleaseChannel = 'stable' | 'nightly' | 'preview';
 
 /** Configuration for the in-app auto-updater */
 export interface UpdateSettings {
@@ -245,7 +331,7 @@ export interface UpdateSettings {
 	 * Which release channel the auto-updater should check.
 	 *
 	 * Defaults to the channel the current build belongs to on first launch
-	 * (so a freshly installed nightly DMG starts on the nightly channel,
+	 * (so a freshly installed nightly or preview DMG starts on its own channel,
 	 * a freshly installed stable DMG starts on stable). Persists across
 	 * restarts.
 	 */
@@ -263,39 +349,15 @@ export interface UpdateSettings {
 	/**
 	 * Unix milliseconds timestamp of the last update check, manual or
 	 * automatic. `null` means the user has never checked. Drives the
-	 * "Last checked X ago" row in the Update section. Does NOT gate the
+	 * "Last checked: X ago" text in the Update section. Does NOT gate the
 	 * launch-time auto-check — every vault open re-checks when
 	 * `autoCheck` is on.
 	 */
 	lastCheckedAt: number | null;
 }
 
-/**
- * A serializable keyboard shortcut (modifiers + a single key, no handler).
- * Backs user-customizable global shortcuts persisted in settings. The `key`
- * is matched case-insensitively against `KeyboardEvent.key`.
- */
-export interface KeybindingConfig {
-	/** Primary key, matched case-insensitively against `KeyboardEvent.key` (e.g. "e") */
-	key: string;
-	/** Requires the Cmd/Meta key */
-	meta: boolean;
-	/** Requires the Shift key */
-	shift: boolean;
-	/** Requires the Alt/Option key */
-	alt: boolean;
-	/** Requires the Ctrl key */
-	ctrl: boolean;
-}
-
-/** User-customizable global keyboard shortcuts persisted in settings */
-export interface KeybindingsSettings {
-	/** Shortcut that cycles the left sidebar view (Files -> Types -> Calendar) */
-	cycleSidebarView: KeybindingConfig;
-}
-
 /** Sidebar navigation sections in the settings dialog */
-export type SettingsSection = 'appearance' | 'sidebar' | 'editor' | 'keybindings' | 'periodic-notes' | 'quick-capture' | 'one-on-one' | 'templates' | 'search' | 'file-history' | 'auto-move' | 'trash' | 'todoist' | 'sentry' | 'queryjs' | 'types' | 'event-calendar' | 'troubleshooting' | 'update';
+export type SettingsSection = 'appearance' | 'layout' | 'editor' | 'periodic-notes' | 'quick-capture' | 'one-on-one' | 'files' | 'search' | 'file-history' | 'auto-organize' | 'trash' | 'todoist' | 'sentry' | 'queryjs' | 'types' | 'event-calendar' | 'troubleshooting' | 'update' | 'labs';
 
 /** One of the event colors in `EVENT_CALENDAR_COLORS` */
 export type EventCalendarColor = (typeof EVENT_CALENDAR_COLORS)[number];
@@ -333,8 +395,6 @@ export interface AppSettings {
 	layout: LayoutSettings;
 	folderNotes: FolderNotesSettings;
 	editor: EditorSettings;
-	/** User-customizable global keyboard shortcuts */
-	keybindings: KeybindingsSettings;
 	templates: TemplatesSettings;
 	appearance: import('./theme.types').AppearanceSettings;
 	/** File history feature configuration */
@@ -345,8 +405,8 @@ export interface AppSettings {
 	todoist: TodoistSettings;
 	/** Optional Sentry error-monitoring configuration */
 	sentry: SentrySettings;
-	/** Auto-move feature configuration */
-	autoMove: import('#lib/features/auto-move/auto-move.types.js').AutoMoveSettings;
+	/** Auto Organize feature configuration */
+	autoOrganize: AutoOrganizeSettings;
 	/** Event calendar configuration */
 	eventCalendar: EventCalendarSettings;
 	/** Whether debug messages are logged to the browser console */
@@ -355,6 +415,8 @@ export interface AppSettings {
 	debugModeTauri: boolean;
 	/** Whether frontend debug logs are also written to a file in .kokobrain/logs/ */
 	debugLogToFile: boolean;
+	/** Explicit consent to save raw mod run messages locally; also requires frontend file logging. */
+	debugModRunMessages: boolean;
 	/** Whether Tauri backend debug logs are also written to a file in .kokobrain/logs/ */
 	debugTauriLogToFile: boolean;
 	/**
@@ -382,4 +444,19 @@ export interface AppSettings {
 	typesBaseFolder: string;
 	/** Whether the inbox count is shown as a red badge on the macOS dock icon */
 	dockBadgeInboxCount: boolean;
+	/**
+	 * The Tasks view's saved state (global excludes, saved views, active list). Loaded unvalidated
+	 * and passed through verbatim, so read it only through `parseTasksViewState` in `features/tasks`. `core/` cannot import
+	 * `features/`, so the type stays `unknown`. Absent means nothing was saved: it has no default.
+	 */
+	tasksView?: unknown;
 }
+
+/**
+ * How `loadSettings` ended for a vault, which decides whether the session may write settings.json.
+ * - `loaded`: the file was read and parsed; its settings are in the store.
+ * - `defaults`: the defaults are in the store, and the file was missing, blank, or backed up before being reset.
+ * - `file-protected`: the defaults are in the store, but the file could not be read, or did not parse and could
+ *   not be backed up. Its bytes are not safe anywhere else, so nothing may write it for the rest of the session.
+ */
+export type SettingsLoadOutcome = 'loaded' | 'defaults' | 'file-protected';

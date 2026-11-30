@@ -1,12 +1,13 @@
-import { invoke } from '@tauri-apps/api/core';
-import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import type { UnlistenFn } from '@tauri-apps/api/event';
+import { EVENT_NAMES } from '#lib/contracts/events.js';
+import { call, on, setInvokeTracking, takeQueueWait } from '#lib/contracts/ipc.js';
 import { settingsStore } from '#lib/core/settings/settings.store.svelte.js';
 import { captureSentryException } from '#lib/core/settings/sentry.service.js';
 import { appendLog } from './log.service';
 
-/** Returns a compact timestamp for console log entries (HH:mm:ss.SSS) */
-function logTime(): string {
-	return new Date().toISOString().slice(11, 23);
+/** Returns a compact timestamp (HH:mm:ss.SSS, UTC like the log file) for now or for `ms` since the epoch. */
+function logTime(ms: number = Date.now()): string {
+	return new Date(ms).toISOString().slice(11, 23);
 }
 
 /** Logs a debug message to the console when debug mode is enabled in settings.
@@ -94,12 +95,6 @@ export function perfBaseline(label: string, start: number): void {
 
 // --- Tauri debug log forwarding ---
 
-/** Payload received from the Rust backend debug log events */
-interface TauriDebugLogPayload {
-	tag: string;
-	message: string;
-}
-
 /** Active unlisten function for the Tauri debug log listener */
 let tauriDebugUnlisten: UnlistenFn | null = null;
 
@@ -109,7 +104,7 @@ let tauriDebugUnlisten: UnlistenFn | null = null;
  */
 export async function setTauriDebugMode(enabled: boolean): Promise<void> {
 	try {
-		await invoke('set_tauri_debug_mode', { enabled });
+		await call('set_tauri_debug_mode', { enabled });
 	} catch (err) {
 		error('DEBUG', 'Failed to set Tauri debug mode:', err);
 		return;
@@ -122,20 +117,36 @@ export async function setTauriDebugMode(enabled: boolean): Promise<void> {
 	}
 }
 
-/** Starts listening for `tauri-debug-log` events and logs them to the browser console. */
+/**
+ * Starts listening for `tauri-debug-log` events and logs them to the browser
+ * console. The line's own stamp is the receipt time; `rust=` is when Rust
+ * logged it. During a JS block the two drift apart, and lines arrive in a burst.
+ */
 async function startTauriDebugListener(): Promise<void> {
 	if (tauriDebugUnlisten) return;
-	tauriDebugUnlisten = await listen<TauriDebugLogPayload>('tauri-debug-log', (event) => {
-		const { tag, message } = event.payload;
-		console.log(`[${logTime()}] [TAURI:RUST:${tag}] ${message}`);
+	setInvokeTracking(true);
+	tauriDebugUnlisten = await on(EVENT_NAMES.TAURI_DEBUG_LOG, ({ tag, message, tsMs }) => {
+		const line = `rust=${logTime(tsMs)} ${message}`;
+		console.log(`[${logTime()}] [TAURI:RUST:${tag}] ${line}`);
 		if (settingsStore.debugTauriLogToFile) {
-			appendLog(`TAURI:RUST:${tag}`, message);
+			appendLog(`TAURI:RUST:${tag}`, line);
 		}
+		if (tag === 'VAULT-CMD' && message.startsWith('enter ')) logQueueWait(message.slice(6), tsMs);
 	});
+}
+
+/** Logs `[IPC-QUEUE] <cmd> invoke=.. enter=.. queue=Nms` for a traced command's Rust `enter`. */
+function logQueueWait(cmd: string, enterMs: number): void {
+	const wait = takeQueueWait(cmd, enterMs);
+	if (!wait) return;
+	const line = `${cmd} invoke=${logTime(wait.invokeMs)} enter=${logTime(enterMs)} queue=${wait.queueMs}ms`;
+	console.log(`[${logTime()}] [IPC-QUEUE] ${line}`);
+	if (settingsStore.debugTauriLogToFile) appendLog('IPC-QUEUE', line);
 }
 
 /** Stops listening for Tauri debug log events. */
 export function stopTauriDebugListener(): void {
+	setInvokeTracking(false);
 	if (tauriDebugUnlisten) {
 		tauriDebugUnlisten();
 		tauriDebugUnlisten = null;
@@ -147,7 +158,7 @@ export function stopTauriDebugListener(): void {
 /** Queries the Rust backend for the current process RSS and logs it via debug(). */
 export async function logProcessMemory(): Promise<void> {
 	try {
-		const bytes = await invoke<number>('get_process_memory');
+		const bytes = await call('get_process_memory');
 		debug('MEMORY', `Process RSS: ${(bytes / 1048576).toFixed(1)} MB`);
 	} catch (err) {
 		error('MEMORY', 'Failed to get process memory:', err);

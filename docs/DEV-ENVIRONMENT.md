@@ -61,9 +61,32 @@ cargo test --manifest-path src-tauri/Cargo.toml
 
 For a container that is recreated per session, the right place for steps 1-4 is a SessionStart hook (see the `session-start-hook` skill in Claude Code) so every session starts with a working gate instead of rediscovering this file.
 
+## Generated TS bindings
+
+`cargo test` runs the ts-rs `#[ts(export)]` tests, which write the IPC bindings to `src/lib/contracts/generated/`. The env that drives them (`TS_RS_EXPORT_DIR` with `relative = true`, `TS_RS_LARGE_INT`, `TS_RS_IMPORT_EXTENSION`) lives in the root `.cargo/config.toml`, and cargo finds that file from the current directory, not from `--manifest-path`.
+
+- Run cargo from the root of the checkout you are changing. From a worktree root (`.claude/worktrees/<slug>` or a relay-lite sibling `<repo>.worktrees/issue-NN-slug`), that worktree's own `.cargo/config.toml` wins and the bindings land in the worktree, which is correct.
+- From the main root with `--manifest-path <worktree>/src-tauri/Cargo.toml`, main's config wins and the bindings are written into main's `src/`, not the worktree's.
+- The variables are read when the tests run (`ts_rs::Config::from_env`), so an sccache hit cannot serve stale bindings; a shared `CARGO_TARGET_DIR` is fine too.
+
 ## Frontend gate
 
 `pnpm check`, `pnpm vitest run` and `pnpm build` need only Node 22.17 or newer and pnpm; no platform-specific steps were required.
+
+### In a git worktree
+
+Install the dependencies in the worktree itself:
+
+```sh
+pnpm install --frozen-lockfile --offline
+```
+
+The pnpm store is shared, so this takes seconds and reuses the stored files (cloned or hard-linked) instead of downloading them; drop `--offline` when the lockfile names a package the store does not have yet. relay-lite runs `pnpm install --frozen-lockfile` in each worktree through `checks.setup` in `.agent-relay-lite/config.json`.
+
+Do not symlink `node_modules` from the main checkout. SvelteKit 3's `svelte-kit sync` writes the generated tsconfig and the route ID and env types into `node_modules/$app/`, and the root `tsconfig.json` extends `$app/tsconfig`. Its `rootDirs` (`../..`, `../../.svelte-kit/types`) are relative to that folder, so through a symlink they resolve to the main checkout:
+
+- `pnpm check` in the worktree reports errors that are not in the code (`Module '"*.svelte"' has no exported member ...`, `Binding element 'props' implicitly has an 'any' type`), while `vitest` and `build` still pass.
+- The worktree's sync writes its route and env types into the main checkout's `node_modules/$app/types/` whenever they differ. Run `./node_modules/.bin/svelte-kit sync` in the main checkout to restore it.
 
 ## Retrieval eval
 

@@ -3,17 +3,36 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const chartCalls: Array<{ canvas: HTMLElement; config: any }> = [];
+const chartDestroys: HTMLElement[] = [];
 vi.mock('chart.js/auto', () => ({
 	Chart: class MockChart {
+		canvas: HTMLElement;
 		// eslint-disable-next-line @typescript-eslint/no-explicit-any
 		constructor(canvas: HTMLElement, config: any) {
+			this.canvas = canvas;
 			chartCalls.push({ canvas, config });
+		}
+		destroy() {
+			chartDestroys.push(this.canvas);
 		}
 	},
 }));
 
 import { KBUI } from '#lib/plugins/queryjs/kb-ui.js';
+import { destroyChartsIn } from '#lib/plugins/queryjs/queryjs-charts.js';
 import { DataArray } from '#lib/plugins/queryjs/data-array.js';
+import { APP_SANS_FONT_STACK } from '#lib/utils/font-stacks.js';
+import { contrastRatio, flatten, mixColors } from '#lib/utils/color.js';
+import { BUILTIN_THEMES } from '#lib/core/settings/theme.logic.js';
+
+import { BLOCK_TEXT_FLOOR, resolvedFontPx } from '../../../fixtures/font-size.fixture.js';
+
+/** `APP_SANS_FONT_STACK` as jsdom serializes it on an element's style. */
+function appSansAsStyle(): string {
+	const ref = document.createElement('div');
+	ref.style.fontFamily = APP_SANS_FONT_STACK;
+	return ref.style.fontFamily;
+}
 
 describe('KBUI', () => {
 	let container: HTMLElement;
@@ -405,6 +424,20 @@ describe('KBUI', () => {
 			const result = ui.tags(['a']);
 			expect(result).toBe(container.firstElementChild);
 		});
+
+		it('reads its default chip text at 4.5:1 or more on every built-in theme', () => {
+			ui.tags(['a']);
+			const chip = (container.firstElementChild as HTMLElement).children[0] as HTMLElement;
+			const style = chip.getAttribute('style') ?? '';
+			const m = /color: color-mix\(in oklab, (rgb\(\d+,\s*\d+,\s*\d+\)) (\d+)%, var\(--editor-fg\)\)/.exec(style);
+			expect(m).not.toBeNull();
+			// A QueryJS block paints `--lp-collection-bg` (`.cm-lp-qjs-block` in live-preview styles.ts)
+			for (const { colors: { ui: theme, preview } } of BUILTIN_THEMES) {
+				const text = mixColors(m![1], theme.editorFg, 1 - Number(m![2]) / 100)!;
+				const fill = flatten(chip.style.backgroundColor, preview.collectionBg)!;
+				expect(contrastRatio(text, fill)!).toBeGreaterThanOrEqual(4.5);
+			}
+		});
 	});
 
 	describe('statusCards', () => {
@@ -476,6 +509,20 @@ describe('KBUI', () => {
 		it('returns the wrapper element', () => {
 			const result = ui.statusCards(items);
 			expect(result).toBe(container.firstElementChild);
+		});
+
+		it('reads every default status badge at 4.5:1 or more on every built-in theme', () => {
+			ui.statusCards(['active', 'planning', 'done', 'draft', 'unknown'].map((status) => ({ title: status, status })));
+			const cards = [...(container.firstElementChild as HTMLElement).children] as HTMLElement[];
+			for (const card of cards) {
+				const badge = card.lastElementChild as HTMLElement;
+				expect(badge.style.color).toBe('var(--editor-fg)');
+				for (const { colors: { ui: theme, preview } } of BUILTIN_THEMES) {
+					const surface = flatten(card.style.backgroundColor, preview.collectionBg)!;
+					const fill = flatten(badge.style.backgroundColor, surface)!;
+					expect(contrastRatio(theme.editorFg, fill)!, `${badge.textContent} on ${preview.collectionBg}`).toBeGreaterThanOrEqual(4.5);
+				}
+			}
 		});
 	});
 
@@ -599,7 +646,8 @@ describe('KBUI', () => {
 				align: ['left', 'center', 'right'],
 			});
 
-			const table = container.firstElementChild as HTMLElement;
+			const table = container.firstElementChild!.firstElementChild as HTMLElement;
+			expect(table.tagName).toBe('TABLE');
 			const ths = table.querySelectorAll('th');
 			expect(ths[0].style.textAlign).toBe('');
 			expect(ths[1].style.textAlign).toBe('center');
@@ -733,8 +781,28 @@ describe('KBUI', () => {
 
 		it('returns the table element', () => {
 			const result = ui.table(['A'], [['row']]);
-			expect(result).toBe(container.firstElementChild);
+			expect(result.parentElement).toBe(container.firstElementChild);
+			expect(result.parentElement!.classList.contains('cm-lp-table-scroll')).toBe(true);
 			expect(result.tagName).toBe('TABLE');
+		});
+
+		it('holds the table alone in a scroll div', () => {
+			ui.table(['A'], [['row']]);
+			expect(container.children.length).toBe(1);
+			const scroll = container.firstElementChild as HTMLElement;
+			expect(scroll.className).toBe('cm-lp-table-scroll');
+			expect(scroll.children.length).toBe(1);
+			expect(scroll.firstElementChild!.tagName).toBe('TABLE');
+		});
+
+		it('leaves an empty scroll div when a script moves the returned table', () => {
+			const elsewhere = document.createElement('div');
+			const result = ui.table(['A'], [['row']]);
+			expect(() => elsewhere.appendChild(result)).not.toThrow();
+			expect(elsewhere.firstElementChild).toBe(result);
+			const scroll = container.firstElementChild as HTMLElement;
+			expect(scroll.className).toBe('cm-lp-table-scroll');
+			expect(scroll.childNodes.length).toBe(0);
 		});
 
 		describe('pagination', () => {
@@ -795,6 +863,26 @@ describe('KBUI', () => {
 				expect(result.classList.contains('cm-lp-qjs-table-wrapper')).toBe(true);
 				expect(result.querySelector('.cm-lp-qjs-table')).not.toBeNull();
 			});
+
+			it('scrolls the table but keeps the nav outside the scroll div', () => {
+				const result = ui.table(headers, rows, { pageSize: 5 });
+				expect(container.firstElementChild).toBe(result);
+				const [scroll, nav] = [...result.children] as HTMLElement[];
+				expect(result.children.length).toBe(2);
+				expect(scroll.className).toBe('cm-lp-table-scroll');
+				expect(scroll.children.length).toBe(1);
+				expect(scroll.firstElementChild!.className).toBe('cm-lp-qjs-table');
+				expect(nav.className).toBe('cm-lp-qjs-table-nav');
+				expect(scroll.querySelector('.cm-lp-qjs-table-nav')).toBeNull();
+			});
+
+			it('keeps paging the table inside the scroll div', () => {
+				const result = ui.table(headers, rows, { pageSize: 5 });
+				result.querySelector<HTMLButtonElement>('.cm-lp-qjs-table-nav-btn:nth-child(3)')!.click();
+				const scroll = result.firstElementChild as HTMLElement;
+				expect(scroll.querySelectorAll('tbody').length).toBe(1);
+				expect(scroll.querySelector('tbody td')!.textContent).toBe('6');
+			});
 		});
 	});
 
@@ -823,6 +911,16 @@ describe('KBUI', () => {
 			const canvas = inner.firstElementChild as HTMLElement;
 			expect(canvas).not.toBeNull();
 			expect(canvas.tagName).toBe('CANVAS');
+		});
+
+		it('registers the chart so dropping its container destroys it, once', async () => {
+			chartDestroys.length = 0;
+			await ui.chart('radar', radarOpts);
+
+			destroyChartsIn(container);
+			destroyChartsIn(container);
+
+			expect(chartDestroys).toEqual([chartCalls[0].canvas]);
 		});
 
 		it('passes chart type and labels to Chart constructor', async () => {
@@ -968,6 +1066,23 @@ describe('KBUI', () => {
 
 			expect(chartCalls[0].canvas.tagName).toBe('CANVAS');
 		});
+
+		it('reads the load error text at 4.5:1 or more on every built-in theme', async () => {
+			vi.spyOn(KBUI as unknown as { loadChartJS: () => Promise<unknown> }, 'loadChartJS').mockRejectedValueOnce(
+				new Error('offline'),
+			);
+			await ui.chart('bar', radarOpts);
+			const errorEl = (container.firstElementChild as HTMLElement).firstElementChild!.firstElementChild as HTMLElement;
+			expect(errorEl.textContent).toBe('Chart error: offline');
+			const style = errorEl.getAttribute('style') ?? '';
+			const m = /(?:^|;)\s*color: color-mix\(in oklab, (rgb\(\d+,\s*\d+,\s*\d+\)) (\d+)%, var\(--editor-fg\)\)/.exec(style);
+			expect(m).not.toBeNull();
+			for (const { colors: { ui: theme, preview } } of BUILTIN_THEMES) {
+				const text = mixColors(m![1], theme.editorFg, 1 - Number(m![2]) / 100)!;
+				const fill = flatten(errorEl.style.backgroundColor, preview.collectionBg)!;
+				expect(contrastRatio(text, fill)!).toBeGreaterThanOrEqual(4.5);
+			}
+		});
 	});
 
 	describe('heatmapCalendar', () => {
@@ -978,6 +1093,14 @@ describe('KBUI', () => {
 			expect(graph).not.toBeNull();
 			// 4 children: year, months, days, boxes
 			expect(graph.children.length).toBe(4);
+		});
+
+		it('renders in the app sans stack', () => {
+			ui.heatmapCalendar([]);
+
+			const graph = container.querySelector('.heatmap-calendar-graph') as HTMLElement;
+			expect(graph.style.fontFamily).not.toBe('');
+			expect(graph.style.fontFamily).toBe(appSansAsStyle());
 		});
 
 		it('displays the 2-digit year label', () => {
@@ -1175,6 +1298,14 @@ describe('KBUI', () => {
 			expect(outer.children.length).toBe(2); // year + boxes
 		});
 
+		it('renders in the app sans stack', () => {
+			ui.yearlyCalendar([]);
+
+			const outer = container.querySelector('.yearly-calendar') as HTMLElement;
+			expect(outer.style.fontFamily).not.toBe('');
+			expect(outer.style.fontFamily).toBe(appSansAsStyle());
+		});
+
 		it('displays the full year label', () => {
 			ui.yearlyCalendar([], { year: 2025 });
 
@@ -1342,5 +1473,74 @@ describe('KBUI', () => {
 			expect(result.style.justifyContent).toBe('center');
 			expect(result.querySelector('.yearly-calendar')).not.toBeNull();
 		});
+	});
+});
+
+describe('KBUI text scales with the editor font', () => {
+	let container: HTMLElement;
+	let ui: KBUI;
+
+	beforeEach(() => {
+		container = document.createElement('div');
+		ui = new KBUI(container);
+	});
+
+	/** Every element under the container with an inline `font-size`. */
+	function sizedElements(): HTMLElement[] {
+		return [...container.querySelectorAll<HTMLElement>('[style]')].filter((el) => el.style.fontSize);
+	}
+
+	/** The heatmap calendar text that carries the 11px floor. */
+	const FLOORED = '.heatmap-calendar-graph, .heatmap-calendar-graph li';
+
+	it('sizes every default text in em', async () => {
+		ui.cards([{ label: 'Notes', value: 3, icon: '*' }]);
+		ui.heatmap([1, 2], { value: (n) => n, label: (n) => String(n) });
+		ui.tagCloud({ a: 3, b: 1 });
+		ui.tags(['x']);
+		ui.statusCards([{ title: 'A', status: 'active', subtitle: 'sub' }]);
+		ui.timeline([{ date: '2026-02-13', title: 'Note', subtitle: 'journal' }]);
+		ui.heatmapCalendar([{ date: '2025-03-15', intensity: 3, content: 'x' }], { year: 2025 });
+		ui.yearlyCalendar([{ date: '2025-03-15', intensity: 3, content: 'x' }], { year: 2025 });
+		vi.spyOn(KBUI as unknown as { loadChartJS: () => Promise<unknown> }, 'loadChartJS').mockRejectedValueOnce(
+			new Error('offline'),
+		);
+		await ui.chart('bar', { labels: ['a'], datasets: [{ label: 'd', data: [1], color: 'red' }] });
+		expect(container.textContent).toContain('Chart error: offline');
+
+		const sized = sizedElements();
+		expect(sized.length).toBeGreaterThan(15);
+		expect(sized.filter((el) => el.matches(FLOORED)).length).toBeGreaterThan(1);
+		for (const el of sized) {
+			expect(el.style.fontSize).toMatch(el.matches(FLOORED) ? BLOCK_TEXT_FLOOR : /^[\d.]+em$/);
+		}
+	});
+
+	it('keeps an explicit px size from the script', () => {
+		ui.tags(['x'], { fontSize: 14 });
+		ui.tagCloud({ a: 1 }, { minFontSize: 12 });
+		const tag = container.children[0].firstElementChild as HTMLElement;
+		const cloudChip = container.children[1].firstElementChild as HTMLElement;
+		expect(tag.style.fontSize).toBe('14px');
+		expect(cloudChip.style.fontSize).toBe('26px');
+	});
+
+	/** `.cm-lp-qjs-block` is 0.85em of the editor font (pinned in styles.test.ts). */
+	const QJS_BLOCK_EM = 0.85;
+
+	it.each([
+		// 8px editor: 0.7em of the 6.8px block would be 4.8px
+		[8, 11, 11],
+		// 19px default editor: 0.7em of the 16.15px block, already above the floor
+		[19, 0.7 * 19 * QJS_BLOCK_EM, 0.7 * 19 * QJS_BLOCK_EM],
+	])('floors heatmap calendar text at 11px (editor font %spx)', (editorPx, graphPx, cellPx) => {
+		ui.heatmapCalendar([{ date: '2025-03-15', intensity: 3, content: 'x' }], { year: 2025 });
+		const graph = container.querySelector<HTMLElement>('.heatmap-calendar-graph')!;
+		const cell = container.querySelector<HTMLElement>('li[data-date="2025-03-15"]')!;
+		expect(graph.style.fontSize).toBe('max(11px, 0.7em)');
+		expect(cell.style.fontSize).toBe('max(11px, 1em)');
+		const blockPx = editorPx * QJS_BLOCK_EM;
+		expect(resolvedFontPx(graph, container, blockPx)).toBeCloseTo(graphPx);
+		expect(resolvedFontPx(cell, container, blockPx)).toBeCloseTo(cellPx);
 	});
 });

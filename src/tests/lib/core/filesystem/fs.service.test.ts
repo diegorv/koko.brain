@@ -27,14 +27,13 @@ vi.mock('#lib/core/filesystem/link-updater.service.js', () => ({
 	updateTabAfterRenameOrMove: vi.fn(),
 }));
 
-vi.mock('#lib/features/bookmarks/bookmarks.service.js', () => ({
-	updateBookmarkPathsAfterMove: vi.fn(),
-}));
-
 vi.mock('#lib/features/file-icons/file-icons.service.js', () => ({}));
 
 vi.mock('#lib/core/editor/editor.service.js', () => ({
-	closeTabsForDeletedPath: vi.fn(),
+	closeTabsForDeletedPath: vi.fn(() => []),
+	saveFileByPath: vi.fn(async () => true),
+	// registerAppPorts wires the queryjs tab-close port through it.
+	registerTabCloseListener: vi.fn(() => () => {}),
 }));
 
 vi.mock('#lib/utils/debug.js', () => ({
@@ -54,21 +53,22 @@ import { invoke } from '@tauri-apps/api/core';
 import { readTextFile, writeTextFile, mkdir, remove, rename, exists, copyFile, readDir } from '@tauri-apps/plugin-fs';
 import { revealItemsInDir } from '@tauri-apps/plugin-opener';
 import { fsStore } from '#lib/core/filesystem/fs.store.svelte.js';
+import { findNodeByPath, TargetExistsError } from '#lib/core/filesystem/fs.logic.js';
 import { collectionStore } from '#lib/features/collection/collection.store.svelte.js';
 import { registerCollectionNoteChangeConsumer } from '#lib/features/collection/collection.service.js';
-import type { NoteRecord } from '#lib/features/collection/collection.types.js';
+import type { PropertyIndexRecord } from '#lib/features/collection/collection.types.js';
 import { vaultStore } from '#lib/core/vault/vault.store.svelte.js';
 import { updateLinksAfterRename, updateTabAfterRenameOrMove } from '#lib/core/filesystem/link-updater.service.js';
-import { updateBookmarkPathsAfterMove } from '#lib/features/bookmarks/bookmarks.service.js';
 import { closeTabsForDeletedPath } from '#lib/core/editor/editor.service.js';
 import { markIndexed, isAlreadyIndexed, clearAllIndexed } from '#lib/utils/index-dedupe.js';
 import { moveToTrash } from '#lib/core/trash/trash.service.js';
 import { quickSwitcherStore } from '#lib/features/quick-switcher/quick-switcher.store.svelte.js';
-import { error } from '#lib/utils/debug.js';
+import { error, timeAsync, timeSync } from '#lib/utils/debug.js';
 import { registerPathChangeConsumer } from '#lib/core/filesystem/path-change.service.js';
 import {
 	loadDirectoryTree,
 	refreshTree,
+	addToTree,
 	loadFolderOrder,
 	createFile,
 	createFolder,
@@ -81,6 +81,10 @@ import {
 } from '#lib/core/filesystem/fs.service.js';
 import { refreshViewDefinition, getCachedViewDefinition, clearAllViewParseCache } from '#lib/features/type-definitions/view-parse-cache.js';
 import { makeFileNode, makeDirNode } from '../../../fixtures/tauri-api.fixture';
+import { registerAppPorts } from '#lib/app/boot.js';
+
+// The app shell registers the view-cache and quick-switcher path-change consumers.
+registerAppPorts();
 
 /**
  * Default mock for exists() — returns true for .kokobrain/folder-order.json,
@@ -104,7 +108,7 @@ function setupDefaultMocks() {
 
 /** Seeds the collection property index with a bare record for every given path. */
 function seedCollectionRecord(...paths: string[]): void {
-	const index = new Map<string, NoteRecord>();
+	const index = new Map<string, PropertyIndexRecord>();
 	for (const path of paths) {
 		index.set(path, {
 			path, name: path.split('/').pop() ?? '', basename: 'note', folder: '/vault',
@@ -112,6 +116,24 @@ function seedCollectionRecord(...paths: string[]): void {
 		});
 	}
 	collectionStore.setPropertyIndex(index);
+}
+
+/** Position of the first `invoke(cmd, ...)` call, or -1 when it was never issued. */
+function firstCallIndex(cmd: string): number {
+	return vi.mocked(invoke).mock.calls.findIndex(([c]) => c === cmd);
+}
+
+/**
+ * Asserts the search re-key was issued with these vault-relative keys and
+ * before the sweep's first FTS removal, which would otherwise drop the rows
+ * at the old keys first.
+ */
+function expectSearchRekeyBeforeSweep(from: string, to: string): void {
+	expect(invoke).toHaveBeenCalledWith('rename_in_search_index', { from, to });
+	const rekey = firstCallIndex('rename_in_search_index');
+	const removal = firstCallIndex('remove_from_search_index');
+	expect(removal).toBeGreaterThan(-1);
+	expect(rekey).toBeLessThan(removal);
 }
 
 /** Seeds `fsStore.fileTree` with `/vault/dir` holding `a.md` and `b.md`. */
@@ -262,6 +284,66 @@ describe('loadDirectoryTree', () => {
 
 		expect(fsStore.fileTree).toEqual(mockTree);
 		expect(fsStore.isLoading).toBe(false);
+	});
+
+	it('times the IPC, the post-IPC JS and the store write apart', async () => {
+		const mockTree = [makeFileNode({ name: 'note.md', path: '/vault/note.md' })];
+		vi.mocked(invoke).mockResolvedValueOnce(mockTree);
+
+		await loadDirectoryTree('/vault');
+
+		expect(fsStore.fileTree).toEqual(mockTree);
+		expect(vi.mocked(timeAsync).mock.calls.map((c) => c[1])).toEqual(['loadDirectoryTree', 'loadDirectoryTree: ipc']);
+		expect(vi.mocked(timeSync).mock.calls.map((c) => c[1])).toEqual(['loadDirectoryTree: order', 'loadDirectoryTree: set']);
+	});
+
+	it('keeps the newer tree when an older overlapping load resolves last', async () => {
+		const olderTree = [makeFileNode({ name: 'old.md', path: '/vault/old.md' })];
+		const newerTree = [makeFileNode({ name: 'new.md', path: '/vault/new.md' })];
+		let resolveOlder!: (tree: unknown) => void;
+		vi.mocked(invoke)
+			.mockImplementationOnce(() => new Promise((r) => { resolveOlder = r; }))
+			.mockResolvedValueOnce(newerTree);
+
+		const older = loadDirectoryTree('/vault');
+		await loadDirectoryTree('/vault');
+		expect(fsStore.fileTree).toEqual(newerTree);
+
+		resolveOlder(olderTree);
+		await older;
+
+		expect(fsStore.fileTree).toEqual(newerTree);
+		expect(fsStore.isLoading).toBe(false);
+	});
+
+	it('keeps a node added to the tree while a load is in flight', async () => {
+		const staleTree = [makeFileNode({ name: 'old.md', path: '/vault/old.md' })];
+		const diskTree = [
+			makeFileNode({ name: 'new.md', path: '/vault/new.md' }),
+			makeFileNode({ name: 'old.md', path: '/vault/old.md' }),
+		];
+		let resolveStale!: (tree: unknown) => void;
+		vi.mocked(invoke)
+			.mockImplementationOnce(() => new Promise((r) => { resolveStale = r; }))
+			.mockResolvedValueOnce(diskTree);
+
+		const initial = loadDirectoryTree('/vault');
+		addToTree('/vault/new.md');
+		expect(fsStore.fileTree.map((n) => n.path)).toEqual(['/vault/new.md']);
+
+		resolveStale(staleTree);
+		await initial;
+
+		await vi.waitFor(() => expect(fsStore.isLoading).toBe(false));
+		expect(fsStore.fileTree.map((n) => n.path)).toEqual(['/vault/new.md', '/vault/old.md']);
+		expect(vi.mocked(invoke).mock.calls.filter((c) => c[0] === 'scan_vault')).toHaveLength(2);
+	});
+
+	it('adds to the tree with no scan when no load is in flight', () => {
+		addToTree('/vault/new.md');
+
+		expect(fsStore.fileTree.map((n) => n.path)).toEqual(['/vault/new.md']);
+		expect(invoke).not.toHaveBeenCalled();
 	});
 
 	it('invokes scan_vault with the name sort argument', async () => {
@@ -415,7 +497,6 @@ describe('createFile', () => {
 	it('creates file with requested name when no conflicts', async () => {
 		vi.mocked(readDir).mockResolvedValue([] as any);
 		// Default invoke mock returns []; create_note returns undefined.
-		// Other invokes (refreshTree → scan_vault) keep returning [].
 
 		const result = await createFile('/vault', 'new.md');
 
@@ -445,7 +526,24 @@ describe('createFile', () => {
 		expect(result).toBe('/vault/new 1.md');
 	});
 
-	it('returns null on write error', async () => {
+	it('inserts the new file in sorted position without a vault scan', async () => {
+		vi.mocked(readDir).mockResolvedValue([] as any);
+		fsStore.setFileTree([
+			makeDirNode('Daily', [
+				makeFileNode({ name: 'Note 2.md', path: '/vault/Daily/Note 2.md' }),
+				makeFileNode({ name: 'Note 10.md', path: '/vault/Daily/Note 10.md' }),
+			]),
+		]);
+
+		await createFile('/vault/Daily', 'Note 3.md');
+
+		expect(invoke).not.toHaveBeenCalledWith('scan_vault', expect.anything());
+		expect(fsStore.fileTree[0].children!.map((n) => n.name)).toEqual(['Note 2.md', 'Note 3.md', 'Note 10.md']);
+		expect(fsStore.fileTree[0].children![1]).toMatchObject({ path: '/vault/Daily/Note 3.md', isDirectory: false });
+		expect(fsStore.fileTree[0].children![1].modifiedAt).toEqual(expect.any(Number));
+	});
+
+	it('propagates a write error to the caller', async () => {
 		vi.mocked(readDir).mockResolvedValue([] as any);
 		vi.mocked(invoke).mockImplementation(async (cmd) => {
 			if (cmd === 'create_note') throw new Error('write error');
@@ -453,9 +551,8 @@ describe('createFile', () => {
 		});
 		const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
 
-		const result = await createFile('/vault', 'new.md');
+		await expect(createFile('/vault', 'new.md')).rejects.toThrow('write error');
 
-		expect(result).toBeNull();
 		consoleSpy.mockRestore();
 	});
 
@@ -482,13 +579,12 @@ describe('createFolder', () => {
 		setupDefaultMocks();
 	});
 
-	it('creates folder and expands it in the tree', async () => {
+	it('creates the folder and returns its path', async () => {
 		vi.mocked(readDir).mockResolvedValue([] as any);
 
 		const result = await createFolder('/vault', 'new-folder');
 
 		expect(invoke).toHaveBeenCalledWith('create_folder', { path: '/vault/new-folder' });
-		expect(fsStore.expandedDirs.has('/vault/new-folder')).toBe(true);
 		expect(result).toBe('/vault/new-folder');
 	});
 
@@ -500,7 +596,6 @@ describe('createFolder', () => {
 		const result = await createFolder('/vault', 'new-folder');
 
 		expect(invoke).toHaveBeenCalledWith('create_folder', { path: '/vault/new-folder 1' });
-		expect(fsStore.expandedDirs.has('/vault/new-folder 1')).toBe(true);
 		expect(result).toBe('/vault/new-folder 1');
 	});
 
@@ -512,11 +607,21 @@ describe('createFolder', () => {
 		const result = await createFolder('/vault', 'Projects');
 
 		expect(invoke).toHaveBeenCalledWith('create_folder', { path: '/vault/Projects 1' });
-		expect(fsStore.expandedDirs.has('/vault/Projects 1')).toBe(true);
 		expect(result).toBe('/vault/Projects 1');
 	});
 
-	it('returns null on mkdir error', async () => {
+	it('inserts the empty folder before the files without a vault scan', async () => {
+		vi.mocked(readDir).mockResolvedValue([] as any);
+		fsStore.setFileTree([makeFileNode({ name: 'a.md', path: '/vault/a.md' })]);
+
+		await createFolder('/vault', 'zeta');
+
+		expect(invoke).not.toHaveBeenCalledWith('scan_vault', expect.anything());
+		expect(fsStore.fileTree.map((n) => n.path)).toEqual(['/vault/zeta', '/vault/a.md']);
+		expect(fsStore.fileTree[0]).toMatchObject({ isDirectory: true, children: [] });
+	});
+
+	it('propagates a mkdir error to the caller', async () => {
 		vi.mocked(readDir).mockResolvedValue([] as any);
 		vi.mocked(invoke).mockImplementation(async (cmd) => {
 			if (cmd === 'create_folder') throw new Error('mkdir error');
@@ -524,9 +629,8 @@ describe('createFolder', () => {
 		});
 		const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
 
-		const result = await createFolder('/vault', 'new-folder');
+		await expect(createFolder('/vault', 'new-folder')).rejects.toThrow('mkdir error');
 
-		expect(result).toBeNull();
 		consoleSpy.mockRestore();
 	});
 });
@@ -553,11 +657,22 @@ describe('deleteItem', () => {
 		collectionStore.reset();
 	});
 
-	it('moves item to trash and returns true', async () => {
-		const result = await deleteItem('/vault/note.md');
+	it('moves item to trash', async () => {
+		await deleteItem('/vault/note.md');
 
 		expect(moveToTrash).toHaveBeenCalledWith('/vault', '/vault/note.md', false);
-		expect(result).toBe(true);
+	});
+
+	it('drops the deleted file from the explorer tree with no vault scan', async () => {
+		fsStore.setFileTree([
+			{ name: 'keep.md', path: '/vault/keep.md', isDirectory: false },
+			{ name: 'note.md', path: '/vault/note.md', isDirectory: false },
+		]);
+
+		await deleteItem('/vault/note.md');
+
+		expect(fsStore.fileTree.map((n) => n.path)).toEqual(['/vault/keep.md']);
+		expect(invoke).not.toHaveBeenCalledWith('scan_vault', expect.anything());
 	});
 
 	it('passes isDirectory flag to moveToTrash', async () => {
@@ -569,9 +684,8 @@ describe('deleteItem', () => {
 	it('closes tabs and removes from index on delete', async () => {
 		markIndexed('/vault/note.md', 'body');
 
-		const result = await deleteItem('/vault/note.md');
+		await deleteItem('/vault/note.md');
 
-		expect(result).toBe(true);
 		expect(closeTabsForDeletedPath).toHaveBeenCalledWith('/vault/note.md');
 		expect(isAlreadyIndexed('/vault/note.md', 'body')).toBe(false);
 		expect(invoke).toHaveBeenCalledWith('remove_note_from_index', { path: '/vault/note.md' });
@@ -617,19 +731,16 @@ describe('deleteItem', () => {
 		vaultStore.close();
 		vi.mocked(remove).mockResolvedValue(undefined);
 
-		const result = await deleteItem('/vault/note.md');
+		await deleteItem('/vault/note.md');
 
 		expect(moveToTrash).not.toHaveBeenCalled();
 		expect(remove).toHaveBeenCalledWith('/vault/note.md', { recursive: true });
-		expect(result).toBe(true);
 	});
 
-	it('returns false on error', async () => {
+	it('propagates a trash error to the caller', async () => {
 		vi.mocked(moveToTrash).mockRejectedValue(new Error('trash error'));
 
-		const result = await deleteItem('/vault/note.md');
-
-		expect(result).toBe(false);
+		await expect(deleteItem('/vault/note.md')).rejects.toThrow('trash error');
 	});
 
 	it('drops the deleted .view file from the view parse cache', async () => {
@@ -670,8 +781,8 @@ describe('deleteItem', () => {
 		await deleteItem('/vault/dir', true);
 
 		// `forgetNote(dirPath)` alone drops a single exact key; the children
-		// have to be walked out of the tree BEFORE the disk op, because
-		// refreshTree() replaces the tree right after it.
+		// have to be walked out of the tree BEFORE the disk op, because the
+		// tree loses the folder right after it.
 		expect(collectionStore.propertyIndex.has('/vault/dir/a.md')).toBe(false);
 		expect(collectionStore.propertyIndex.has('/vault/dir/b.md')).toBe(false);
 	});
@@ -718,6 +829,68 @@ describe('renameItem', () => {
 		expect(result).toBe('/vault/new.md');
 	});
 
+	it('re-sorts the renamed file in the tree with no vault scan, keeping its times', async () => {
+		vi.mocked(exists).mockResolvedValueOnce(false);
+		vi.mocked(rename).mockResolvedValue(undefined);
+		fsStore.setFileTree([
+			makeDirNode('dir', []),
+			makeFileNode({ name: 'b.md', path: '/vault/b.md' }),
+			makeFileNode({ name: 'old.md', path: '/vault/old.md', modifiedAt: 7, createdAt: 3 }),
+		]);
+
+		await renameItem('/vault/old.md', 'a.md');
+
+		expect(invoke).not.toHaveBeenCalledWith('scan_vault', expect.anything());
+		expect(fsStore.fileTree.map((n) => n.path)).toEqual(['/vault/dir', '/vault/a.md', '/vault/b.md']);
+		expect(fsStore.fileTree[1]).toMatchObject({ name: 'a.md', modifiedAt: 7, createdAt: 3 });
+	});
+
+	it('moves the node in the tree after the link rewrite and before rename_note', async () => {
+		vi.mocked(exists).mockResolvedValueOnce(false);
+		vi.mocked(rename).mockResolvedValue(undefined);
+		fsStore.setFileTree([makeFileNode({ name: 'old.md', path: '/vault/old.md' })]);
+		const seen: Record<string, string[]> = {};
+		const paths = () => fsStore.fileTree.map((n) => n.path);
+		vi.mocked(updateLinksAfterRename).mockImplementationOnce(async () => {
+			seen.links = paths();
+		});
+		vi.mocked(invoke).mockImplementation(async (cmd) => {
+			if (cmd === 'rename_note') seen.renameNote = paths();
+			return [];
+		});
+
+		await renameItem('/vault/old.md', 'new.md');
+
+		expect(seen.links).toEqual(['/vault/old.md']);
+		expect(seen.renameNote).toEqual(['/vault/new.md']);
+	});
+
+	it('keeps a tree patch that landed during the link rewrite', async () => {
+		vi.mocked(exists).mockResolvedValueOnce(false);
+		vi.mocked(rename).mockResolvedValue(undefined);
+		fsStore.setFileTree([makeFileNode({ name: 'old.md', path: '/vault/old.md' })]);
+		vi.mocked(updateLinksAfterRename).mockImplementationOnce(async () => {
+			// A watcher patch lands while the rename awaits the link rewrite.
+			fsStore.setFileTree([...fsStore.fileTree, makeFileNode({ name: 'z.md', path: '/vault/z.md' })]);
+		});
+
+		await renameItem('/vault/old.md', 'new.md');
+
+		expect(fsStore.fileTree.map((n) => n.path)).toEqual(['/vault/new.md', '/vault/z.md']);
+	});
+
+	it('falls back to a vault scan when the renamed item is not in the tree', async () => {
+		vi.mocked(exists).mockResolvedValueOnce(false);
+		vi.mocked(rename).mockResolvedValue(undefined);
+		const scanned = [makeFileNode({ name: 'new.md', path: '/vault/new.md' })];
+		vi.mocked(invoke).mockImplementation(async (cmd) => (cmd === 'scan_vault' ? scanned : []));
+
+		await renameItem('/vault/old.md', 'new.md');
+
+		expect(invoke).toHaveBeenCalledWith('scan_vault', { path: '/vault', sortBy: 'name' });
+		expect(fsStore.fileTree).toEqual(scanned);
+	});
+
 	it('returns same path if name is unchanged', async () => {
 		const result = await renameItem('/vault/note.md', 'note.md');
 
@@ -725,14 +898,15 @@ describe('renameItem', () => {
 		expect(result).toBe('/vault/note.md');
 	});
 
-	it('returns null if target already exists', async () => {
+	it('throws a named error if target already exists', async () => {
 		vi.mocked(exists).mockResolvedValueOnce(true);
 		const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
 
-		const result = await renameItem('/vault/old.md', 'existing.md');
+		await expect(renameItem('/vault/old.md', 'existing.md')).rejects.toThrow(
+			'"existing.md" already exists in this folder',
+		);
 
 		expect(rename).not.toHaveBeenCalled();
-		expect(result).toBeNull();
 		consoleSpy.mockRestore();
 	});
 
@@ -755,9 +929,8 @@ describe('renameItem', () => {
 		vi.mocked(exists).mockResolvedValueOnce(true);
 		vi.spyOn(console, 'error').mockImplementation(() => {});
 
-		const result = await renameItem('/vault/old.md', 'existing.md');
+		await expect(renameItem('/vault/old.md', 'existing.md')).rejects.toThrow();
 
-		expect(result).toBeNull();
 		expect(updateTabAfterRenameOrMove).not.toHaveBeenCalled();
 		expect(updateLinksAfterRename).not.toHaveBeenCalled();
 	});
@@ -773,18 +946,17 @@ describe('renameItem', () => {
 		expect(updateLinksAfterRename).not.toHaveBeenCalled();
 	});
 
-	it('returns null when rename() throws', async () => {
+	it('propagates a rename() error to the caller', async () => {
 		vi.mocked(exists).mockResolvedValueOnce(false);
 		vi.mocked(rename).mockRejectedValueOnce(new Error('rename error'));
 		const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
 
-		const result = await renameItem('/vault/old.md', 'new.md');
+		await expect(renameItem('/vault/old.md', 'new.md')).rejects.toThrow('rename error');
 
-		expect(result).toBeNull();
 		consoleSpy.mockRestore();
 	});
 
-	it('updates bookmark and file-icon paths on successful rename', async () => {
+	it('renames the file on disk and returns the new path', async () => {
 		vi.mocked(exists).mockResolvedValueOnce(false);
 		vi.mocked(rename).mockResolvedValue(undefined);
 
@@ -792,7 +964,6 @@ describe('renameItem', () => {
 
 		expect(result).toBe('/vault/new.md');
 		expect(rename).toHaveBeenCalledWith('/vault/old.md', '/vault/new.md');
-		expect(updateBookmarkPathsAfterMove).toHaveBeenCalledWith('/vault', '/vault/old.md', '/vault/new.md');
 	});
 
 	it('removes old path from tag index on successful rename', async () => {
@@ -843,6 +1014,65 @@ describe('renameItem', () => {
 		expect(result).toBe('/vault/dir2');
 		expect(isAlreadyIndexed('/vault/dir/a.md', 'identical bytes')).toBe(false);
 		expect(isAlreadyIndexed('/vault/dir/b.md', 'identical bytes')).toBe(false);
+	});
+
+	it('re-keys the search rows of a renamed FOLDER before the removal sweep', async () => {
+		vi.mocked(exists).mockResolvedValueOnce(false);
+		vi.mocked(rename).mockResolvedValue(undefined);
+		seedDirWithTwoChildren();
+
+		await renameItem('/vault/dir', 'renamed');
+
+		// One call for the folder: Rust moves `dir` and every row under `dir/`.
+		// The sweep's removals at the old keys then find nothing to drop.
+		expectSearchRekeyBeforeSweep('dir', 'renamed');
+	});
+
+	it('re-keys the search rows of a renamed NOTE before the removal sweep', async () => {
+		vi.mocked(exists).mockResolvedValueOnce(false);
+		vi.mocked(rename).mockResolvedValue(undefined);
+
+		await renameItem('/vault/old.md', 'new.md');
+
+		expectSearchRekeyBeforeSweep('old.md', 'new.md');
+	});
+
+	it('SKIPS the search re-key when no vault is open (no derivable key)', async () => {
+		vaultStore.close();
+		vi.mocked(exists).mockResolvedValueOnce(false);
+		vi.mocked(rename).mockResolvedValue(undefined);
+
+		await renameItem('/vault/old.md', 'new.md');
+
+		expect(firstCallIndex('rename_in_search_index')).toBe(-1);
+	});
+
+	it('SKIPS the search re-key for a path outside the vault', async () => {
+		vi.mocked(exists).mockResolvedValueOnce(false);
+		vi.mocked(rename).mockResolvedValue(undefined);
+
+		await renameItem('/elsewhere/old.md', 'new.md');
+
+		expect(firstCallIndex('rename_in_search_index')).toBe(-1);
+	});
+
+	it('logs a failed search re-key and still finishes the rename', async () => {
+		vi.mocked(exists).mockResolvedValueOnce(false);
+		vi.mocked(rename).mockResolvedValue(undefined);
+		vi.spyOn(console, 'error').mockImplementation(() => {});
+		const failure = new Error('db locked');
+		vi.mocked(invoke).mockImplementation(async (cmd) => {
+			if (cmd === 'rename_in_search_index') throw failure;
+			return [];
+		});
+
+		const result = await renameItem('/vault/old.md', 'new.md');
+
+		expect(result).toBe('/vault/new.md');
+		expect(error).toHaveBeenCalledWith('FS', 'rename_in_search_index failed:', failure);
+		// The sweep after it still runs.
+		expect(invoke).toHaveBeenCalledWith('remove_note_from_index', { path: '/vault/old.md' });
+		expect(invoke).toHaveBeenCalledWith('remove_from_search_index', { filePath: 'old.md' });
 	});
 
 	it('drops every child .view of a renamed FOLDER from the view parse cache', async () => {
@@ -919,15 +1149,29 @@ describe('moveItem', () => {
 		expect(collectionStore.propertyIndex.has('/vault/note.md')).toBe(false);
 	});
 
-	it('moves file to target directory and expands it', async () => {
+	it('moves file to target directory', async () => {
 		vi.mocked(exists).mockResolvedValueOnce(false);
 		vi.mocked(rename).mockResolvedValue(undefined);
 
 		const result = await moveItem('/vault/note.md', '/vault/folder');
 
 		expect(rename).toHaveBeenCalledWith('/vault/note.md', '/vault/folder/note.md');
-		expect(fsStore.expandedDirs.has('/vault/folder')).toBe(true);
 		expect(result).toBe('/vault/folder/note.md');
+	});
+
+	it('moves a folder with its subtree in the tree, with no vault scan', async () => {
+		vi.mocked(exists).mockResolvedValueOnce(false);
+		vi.mocked(rename).mockResolvedValue(undefined);
+		seedDirWithTwoChildren();
+		fsStore.setFileTree([...fsStore.fileTree, makeDirNode('other', [makeFileNode({ name: 'x.md', path: '/vault/other/x.md' })])]);
+
+		await moveItem('/vault/dir', '/vault/other');
+
+		expect(invoke).not.toHaveBeenCalledWith('scan_vault', expect.anything());
+		expect(fsStore.fileTree.map((n) => n.path)).toEqual(['/vault/other']);
+		const other = fsStore.fileTree[0].children!;
+		expect(other.map((n) => n.path)).toEqual(['/vault/other/dir', '/vault/other/x.md']);
+		expect(other[0].children!.map((n) => n.path)).toEqual(['/vault/other/dir/a.md', '/vault/other/dir/b.md']);
 	});
 
 	it('returns null if source and target are the same', async () => {
@@ -937,14 +1181,52 @@ describe('moveItem', () => {
 		expect(result).toBeNull();
 	});
 
-	it('returns null if target already exists', async () => {
+	it('throws a named error if target already exists', async () => {
 		vi.mocked(exists).mockResolvedValueOnce(true);
 		const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
 
-		const result = await moveItem('/vault/note.md', '/vault/folder');
+		await expect(moveItem('/vault/note.md', '/vault/folder')).rejects.toThrow(
+			'"note.md" already exists in this folder',
+		);
 
 		expect(rename).not.toHaveBeenCalled();
-		expect(result).toBeNull();
+		consoleSpy.mockRestore();
+	});
+
+	it('throws a TargetExistsError on a taken name, so a caller can tell a clash from a disk failure', async () => {
+		vi.mocked(exists).mockResolvedValueOnce(true);
+		const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+		await expect(moveItem('/vault/note.md', '/vault/folder')).rejects.toBeInstanceOf(TargetExistsError);
+		// A clash is a user-facing outcome each caller handles, not an app error for Sentry.
+		expect(error).not.toHaveBeenCalled();
+
+		consoleSpy.mockRestore();
+	});
+
+	it('moves under a new name in one step: tab and links follow to the new path', async () => {
+		vi.mocked(exists).mockResolvedValueOnce(false);
+		vi.mocked(rename).mockResolvedValue(undefined);
+
+		const result = await moveItem('/vault/inbox/Untitled Task.md', '/vault/work/tasks', 'Untitled Task 2.md');
+
+		expect(result).toBe('/vault/work/tasks/Untitled Task 2.md');
+		expect(exists).toHaveBeenCalledWith('/vault/work/tasks/Untitled Task 2.md');
+		expect(rename).toHaveBeenCalledTimes(1);
+		expect(rename).toHaveBeenCalledWith('/vault/inbox/Untitled Task.md', '/vault/work/tasks/Untitled Task 2.md');
+		expect(updateTabAfterRenameOrMove).toHaveBeenCalledWith('/vault/inbox/Untitled Task.md', '/vault/work/tasks/Untitled Task 2.md');
+		expect(updateLinksAfterRename).toHaveBeenCalledWith('/vault/inbox/Untitled Task.md', '/vault/work/tasks/Untitled Task 2.md');
+	});
+
+	it('refuses a new name the target folder already holds', async () => {
+		vi.mocked(exists).mockResolvedValueOnce(true);
+		const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+		await expect(moveItem('/vault/inbox/Untitled Task.md', '/vault/work/tasks', 'Untitled Task 2.md')).rejects.toThrow(
+			'"Untitled Task 2.md" already exists in this folder',
+		);
+
+		expect(rename).not.toHaveBeenCalled();
 		consoleSpy.mockRestore();
 	});
 
@@ -955,27 +1237,26 @@ describe('moveItem', () => {
 		const result = await moveItem('/vault/note.md', '/vault/subfolder');
 
 		expect(result).toBe('/vault/subfolder/note.md');
-		expect(fsStore.expandedDirs.has('/vault/subfolder')).toBe(true);
 		expect(updateTabAfterRenameOrMove).toHaveBeenCalledWith('/vault/note.md', '/vault/subfolder/note.md');
 		// `applyPathChange` routes rename and move through the same step. A move
-		// never changes the note name, so the real `updateLinksAfterRename`
+		// without a new name keeps the note name, so the real `updateLinksAfterRename`
 		// early-returns on its own same-name guard (pinned by
 		// link-updater.service.test.ts) and rewrites nothing.
 		expect(updateLinksAfterRename).toHaveBeenCalledWith('/vault/note.md', '/vault/subfolder/note.md');
 	});
 
-	it('returns null when rename() throws', async () => {
+	it('propagates a rename() error to the caller', async () => {
 		vi.mocked(exists).mockResolvedValueOnce(false);
 		vi.mocked(rename).mockRejectedValueOnce(new Error('rename error'));
 		const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
 
-		const result = await moveItem('/vault/note.md', '/vault/folder');
+		await expect(moveItem('/vault/note.md', '/vault/folder')).rejects.toThrow('rename error');
+		expect(error).toHaveBeenCalledWith('FS', 'Failed to move item:', expect.objectContaining({ message: 'rename error' }));
 
-		expect(result).toBeNull();
 		consoleSpy.mockRestore();
 	});
 
-	it('updates bookmark and file-icon paths on successful move', async () => {
+	it('moves the file on disk and returns the new path', async () => {
 		vi.mocked(exists).mockResolvedValueOnce(false);
 		vi.mocked(rename).mockResolvedValue(undefined);
 
@@ -983,7 +1264,6 @@ describe('moveItem', () => {
 
 		expect(result).toBe('/vault/folder/note.md');
 		expect(rename).toHaveBeenCalledWith('/vault/note.md', '/vault/folder/note.md');
-		expect(updateBookmarkPathsAfterMove).toHaveBeenCalledWith('/vault', '/vault/note.md', '/vault/folder/note.md');
 	});
 
 	it('removes old path from tag index on successful move', async () => {
@@ -1004,6 +1284,25 @@ describe('moveItem', () => {
 
 		expect(invoke).toHaveBeenCalledWith('remove_from_search_index', { filePath: 'note.md' });
 		expect(invoke).toHaveBeenCalledWith('remove_semantic_file', { filePath: 'note.md' });
+	});
+
+	it('re-keys the search rows of a moved FOLDER before the removal sweep', async () => {
+		vi.mocked(exists).mockResolvedValueOnce(false);
+		vi.mocked(rename).mockResolvedValue(undefined);
+		seedDirWithTwoChildren();
+
+		await moveItem('/vault/dir', '/vault/other');
+
+		expectSearchRekeyBeforeSweep('dir', 'other/dir');
+	});
+
+	it('re-keys the search rows of a moved NOTE before the removal sweep', async () => {
+		vi.mocked(exists).mockResolvedValueOnce(false);
+		vi.mocked(rename).mockResolvedValue(undefined);
+
+		await moveItem('/vault/note.md', '/vault/folder');
+
+		expectSearchRekeyBeforeSweep('note.md', 'folder/note.md');
 	});
 
 	it('clears the dedupe signature for the abandoned path on move (LB6)', async () => {
@@ -1093,7 +1392,7 @@ describe('path-change consumers', () => {
 	it('reports nothing when the disk operation fails', async () => {
 		vi.mocked(rename).mockRejectedValueOnce(new Error('permission denied'));
 
-		expect(await renameItem('/vault/old.md', 'new.md')).toBeNull();
+		await expect(renameItem('/vault/old.md', 'new.md')).rejects.toThrow('permission denied');
 
 		expect(changes).toEqual([]);
 	});
@@ -1122,6 +1421,106 @@ describe('path-change consumers', () => {
 		expect(changes).toEqual([['/vault/old.md', '/vault/new.md']]);
 		expect(error).toHaveBeenCalledWith('FS', 'thrower path change failed:', expect.any(Error));
 	});
+
+	describe('settled', () => {
+		/** Every `(from, to)` the settled step received, with the IPC commands issued before it. */
+		let settled: { from: string; to: string; commandsBefore: string[] }[];
+		let unregisterSettled: () => void;
+
+		beforeEach(() => {
+			settled = [];
+			unregisterSettled = registerPathChangeConsumer({
+				name: 'settler',
+				pathChanged: () => {},
+				settled: (from, to) => {
+					settled.push({ from, to, commandsBefore: vi.mocked(invoke).mock.calls.map(([c]) => c) });
+				},
+			});
+		});
+
+		afterEach(() => {
+			unregisterSettled();
+		});
+
+		it('receives a rename once, after the Rust and search re-keys', async () => {
+			vi.mocked(rename).mockResolvedValue(undefined);
+
+			await renameItem('/vault/old.md', 'new.md');
+
+			expect(settled.map(({ from, to }) => [from, to])).toEqual([['/vault/old.md', '/vault/new.md']]);
+			expect(settled[0].commandsBefore).toEqual(expect.arrayContaining(['rename_note', 'rename_in_search_index']));
+		});
+
+		it('receives a folder move once, for the folder, after the tree is re-keyed', async () => {
+			seedDirWithTwoChildren();
+			vi.mocked(rename).mockResolvedValue(undefined);
+			let treeHadMovedChild = false;
+			unregisterSettled();
+			unregisterSettled = registerPathChangeConsumer({
+				name: 'settler',
+				pathChanged: () => {},
+				settled: (from, to) => {
+					settled.push({ from, to, commandsBefore: vi.mocked(invoke).mock.calls.map(([c]) => c) });
+					treeHadMovedChild = findNodeByPath(fsStore.fileTree, '/vault/archive/dir/a.md') !== null;
+				},
+			});
+
+			await moveItem('/vault/dir', '/vault/archive');
+
+			expect(settled.map(({ from, to }) => [from, to])).toEqual([['/vault/dir', '/vault/archive/dir']]);
+			expect(settled[0].commandsBefore).toEqual(expect.arrayContaining(['rename_note', 'rename_in_search_index']));
+			expect(treeHadMovedChild).toBe(true);
+		});
+
+		it('is not called for a delete', async () => {
+			await deleteItem('/vault/note.md');
+
+			expect(changes).toEqual([['/vault/note.md', null]]);
+			expect(settled).toEqual([]);
+		});
+
+		it('is not called when the disk operation fails', async () => {
+			vi.mocked(rename).mockRejectedValueOnce(new Error('permission denied'));
+
+			await expect(renameItem('/vault/old.md', 'new.md')).rejects.toThrow('permission denied');
+
+			expect(settled).toEqual([]);
+		});
+
+		it('is not called when the link rewrite rejects', async () => {
+			vi.mocked(rename).mockResolvedValue(undefined);
+			vi.mocked(updateLinksAfterRename).mockRejectedValueOnce(new Error('backlinks failed'));
+
+			await expect(renameItem('/vault/old.md', 'new.md')).rejects.toThrow('backlinks failed');
+
+			expect(changes).toEqual([['/vault/old.md', '/vault/new.md']]);
+			expect(settled).toEqual([]);
+		});
+
+		it('isolates a throwing settled step: it is logged and a later consumer still settles', async () => {
+			vi.mocked(rename).mockResolvedValue(undefined);
+			unregisterSettled();
+			const unregisterThrower = registerPathChangeConsumer({
+				name: 'thrower',
+				pathChanged: () => {},
+				settled: () => { throw new Error('boom'); },
+			});
+			unregisterSettled = registerPathChangeConsumer({
+				name: 'settler',
+				pathChanged: () => {},
+				settled: (from, to) => { settled.push({ from, to, commandsBefore: [] }); },
+			});
+
+			try {
+				expect(await renameItem('/vault/old.md', 'new.md')).toBe('/vault/new.md');
+			} finally {
+				unregisterThrower();
+			}
+
+			expect(settled.map(({ from, to }) => [from, to])).toEqual([['/vault/old.md', '/vault/new.md']]);
+			expect(error).toHaveBeenCalledWith('FS', 'thrower settled failed:', expect.any(Error));
+		});
+	});
 });
 
 describe('resetFileSystem', () => {
@@ -1134,15 +1533,11 @@ describe('resetFileSystem', () => {
 	it('resets all file system state', () => {
 		// Pre-populate store with data
 		fsStore.setFileTree([makeFileNode()]);
-		fsStore.setSelectedFilePath('/vault/note.md');
-		fsStore.expandDir('/vault/folder');
 
 		resetFileSystem();
 
 		expect(fsStore.fileTree).toEqual([]);
-		expect(fsStore.selectedFilePath).toBeNull();
 		expect(fsStore.isLoading).toBe(false);
-		expect(fsStore.expandedDirs.size).toBe(0);
 	});
 });
 
@@ -1198,13 +1593,51 @@ describe('duplicateItem', () => {
 		expect(result).toBe('/vault/docs copy');
 	});
 
-	it('returns null on error', async () => {
+	it('inserts a duplicated file next to the original without a vault scan', async () => {
+		vi.mocked(readDir).mockResolvedValue([
+			{ name: 'note.md', isDirectory: false, isFile: true, isSymlink: false },
+		] as any);
+		vi.mocked(copyFile).mockResolvedValue(undefined);
+		fsStore.setFileTree([
+			makeFileNode({ name: 'note.md', path: '/vault/note.md' }),
+			makeFileNode({ name: 'zz.md', path: '/vault/zz.md' }),
+		]);
+
+		await duplicateItem('/vault/note.md', false);
+
+		expect(invoke).not.toHaveBeenCalledWith('scan_vault', expect.anything());
+		expect(fsStore.fileTree.map((n) => n.name)).toEqual(['note copy.md', 'note.md', 'zz.md']);
+	});
+
+	it('inserts a duplicated folder with its scanned subtree, scanning only the copy', async () => {
+		vi.mocked(readDir)
+			.mockResolvedValueOnce([
+				{ name: 'docs', isDirectory: true, isFile: false, isSymlink: false },
+			] as any)
+			.mockResolvedValueOnce([
+				{ name: 'file.md', isDirectory: false, isFile: true, isSymlink: false },
+			] as any);
+		vi.mocked(copyFile).mockResolvedValue(undefined);
+		const copied = [makeFileNode({ name: 'file.md', path: '/vault/docs copy/file.md' })];
+		vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+			if (cmd === 'scan_vault' && (args as { path: string }).path === '/vault/docs copy') return copied;
+			return [];
+		});
+		fsStore.setFileTree([makeDirNode('docs', [makeFileNode({ name: 'file.md', path: '/vault/docs/file.md' })])]);
+
+		await duplicateItem('/vault/docs', true);
+
+		expect(invoke).not.toHaveBeenCalledWith('scan_vault', { path: '/vault', sortBy: 'name' });
+		expect(fsStore.fileTree.map((n) => n.path)).toEqual(['/vault/docs', '/vault/docs copy']);
+		expect(fsStore.fileTree[1].children).toEqual(copied);
+	});
+
+	it('propagates a read error to the caller', async () => {
 		vi.mocked(readDir).mockRejectedValue(new Error('read error'));
 		const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
 
-		const result = await duplicateItem('/vault/note.md', false);
+		await expect(duplicateItem('/vault/note.md', false)).rejects.toThrow('read error');
 
-		expect(result).toBeNull();
 		consoleSpy.mockRestore();
 	});
 });
@@ -1233,6 +1666,38 @@ describe('revealInSystemExplorer', () => {
 	});
 });
 
+// The prompt index refresh is asked by the user's own entry points (the
+// note-list row menu, Cmd+N, + New here), never by the fs services: auto-organize
+// and vault mods call these directly, and their bursts must stay throttled.
+describe('prompt index refresh', () => {
+	beforeEach(() => {
+		vi.clearAllMocks();
+		clearLocalStorage();
+		fsStore.reset();
+		vaultStore._reset();
+		vaultStore.open('/vault');
+		setupDefaultMocks();
+		vi.mocked(rename).mockResolvedValue(undefined);
+		vi.mocked(copyFile).mockResolvedValue(undefined);
+		vi.mocked(moveToTrash).mockResolvedValue(true);
+		vi.mocked(readDir).mockResolvedValue([
+			{ name: 'note.md', isDirectory: false, isFile: true, isSymlink: false },
+		] as any);
+	});
+
+	it.each([
+		['renameItem', () => renameItem('/vault/note.md', 'new.md'), '/vault/new.md'],
+		['moveItem', () => moveItem('/vault/note.md', '/vault/folder'), '/vault/folder/note.md'],
+		['deleteItem', () => deleteItem('/vault/note.md'), undefined],
+		['duplicateItem', () => duplicateItem('/vault/note.md', false), '/vault/note copy.md'],
+		['createFile', () => createFile('/vault', 'fresh.md', ''), '/vault/fresh.md'],
+	])('%s called directly asks for none', async (_label, op, expected) => {
+		await expect(op()).resolves.toBe(expected);
+
+		expect(vaultStore.takePromptIndexRefresh()).toBe(false);
+	});
+});
+
 describe('state transitions', () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
@@ -1243,15 +1708,13 @@ describe('state transitions', () => {
 		setupDefaultMocks();
 	});
 
-	it('loadDirectoryTree populates tree and preserves selected file', async () => {
-		fsStore.setSelectedFilePath('/vault/note.md');
+	it('loadDirectoryTree populates tree', async () => {
 		const tree = [makeFileNode({ name: 'note.md', path: '/vault/note.md' })];
 		vi.mocked(invoke).mockResolvedValueOnce(tree);
 
 		await loadDirectoryTree('/vault');
 
 		expect(fsStore.fileTree).toHaveLength(1);
-		expect(fsStore.selectedFilePath).toBe('/vault/note.md');
 	});
 
 	it('resetFileSystem clears pre-existing state', async () => {
@@ -1259,15 +1722,12 @@ describe('state transitions', () => {
 		const tree = [makeFileNode({ name: 'note.md', path: '/vault/note.md' })];
 		vi.mocked(invoke).mockResolvedValueOnce(tree);
 		await loadDirectoryTree('/vault');
-		fsStore.expandDir('/vault/folder');
 
 		expect(fsStore.fileTree).toHaveLength(1);
-		expect(fsStore.expandedDirs.size).toBeGreaterThan(0);
 
 		// Reset everything
 		resetFileSystem();
 
 		expect(fsStore.fileTree).toEqual([]);
-		expect(fsStore.expandedDirs.size).toBe(0);
 	});
 });

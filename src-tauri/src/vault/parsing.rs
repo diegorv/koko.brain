@@ -12,13 +12,19 @@
 //! the markers (`[`, `]`, `|`, `#`, backtick, `<`, `>`) are all ASCII and
 //! UTF-8 multi-byte sequences never collide with them.
 
+use crate::utils::logger::debug_log;
 use crate::vault::aliases::canonicalize_key;
 use crate::vault::entry::WikiLink;
-use crate::vault::task::{RecurrenceRule, Task, TaskMetadata, TaskPriority, TaskStatus};
+use crate::vault::task::{
+	RecurrenceRule, Task, TaskHeading, TaskMetadata, TaskPriority, TaskStatus,
+};
 use regex::Regex;
 use serde_json::{Number, Value as JsonValue};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
 use std::sync::LazyLock;
+use yaml_rust2::parser::{Event as YamlEvent, Parser as YamlParser};
+use yaml_rust2::scanner::TScalarStyle;
 
 // --- Strip helpers (shared between extractors) -------------------------------
 
@@ -35,10 +41,9 @@ use std::sync::LazyLock;
 fn frontmatter_range(content: &str) -> Option<(usize, usize)> {
 	let after_open = if let Some(r) = content.strip_prefix("---\n") {
 		content.len() - r.len()
-	} else if let Some(r) = content.strip_prefix("---\r\n") {
-		content.len() - r.len()
 	} else {
-		return None;
+		let r = content.strip_prefix("---\r\n")?;
+		content.len() - r.len()
 	};
 	let body = &content[after_open..];
 	// Search for the first `\n---` (which absorbs an optional preceding `\r`
@@ -67,7 +72,7 @@ fn frontmatter_inner(content: &str) -> Option<&str> {
 
 /// Removes the leading frontmatter block (if any), returning the remaining
 /// body. Mirrors `text.replace(FRONTMATTER_REGEX, '')` from
-/// `tags.logic.ts::extractInlineTags`. Public because Phase 1.5's
+/// `utils/tag-extraction.ts::extractInlineTags`. Public because Phase 1.5's
 /// `NoteEntry::from_content` uses it for word-count and snippet derivation
 /// over the body only.
 pub fn strip_frontmatter(content: &str) -> &str {
@@ -305,7 +310,7 @@ fn parse_yaml_key_value(line: &str) -> Option<&str> {
 
 /// Locates the first top-level YAML key matching `key`, skipping lines
 /// inside multi-line single/double-quoted scalars. Mirrors
-/// `tags.logic.ts::findTopLevelKey`.
+/// `utils/tag-extraction.ts::findTopLevelKey`.
 fn find_top_level_key(lines: &[&str], key: &str) -> Option<usize> {
 	let mut in_multiline_quote = false;
 	let mut quote_char: Option<char> = None;
@@ -347,7 +352,7 @@ fn find_top_level_key(lines: &[&str], key: &str) -> Option<usize> {
 
 /// Extracts tags from a note's YAML frontmatter `tags` key, supporting
 /// inline arrays (`[a, b]`), single-value scalars, and block-style lists
-/// (`- a\n- b`). Mirrors `tags.logic.ts::extractFrontmatterTags`.
+/// (`- a\n- b`). Mirrors `utils/tag-extraction.ts::extractFrontmatterTags`.
 fn extract_frontmatter_tags(content: &str) -> Vec<String> {
 	let Some(yaml) = frontmatter_inner(content) else {
 		return Vec::new();
@@ -426,31 +431,34 @@ fn extract_frontmatter_tags(content: &str) -> Vec<String> {
 	tags
 }
 
-/// Extracts inline `#tag` occurrences from the note body. Mirrors
-/// `tags.logic.ts::extractInlineTags`:
+/// One inline `#tag` found by `scan_inline_tags`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct InlineTag<'a> {
+	/// Byte offset of the `#`.
+	pub start: usize,
+	/// Byte offset just past the last tag char, trailing `/` excluded.
+	pub end: usize,
+	/// The tag name without `#` and without trailing `/`.
+	pub name: &'a str,
+}
+
+/// Every inline `#tag` in `text`, in order, duplicates included. This is the
+/// one tag rule for note bodies and task text (TS mirror:
+/// `utils/tag-extraction.ts::findInlineTags`):
 ///
-/// 1. Strip frontmatter, fenced code blocks, inline code, HTML comments
-///    (in that order — fenced code MUST come before inline code so
-///    backticks inside fences do not pair with body backticks).
-/// 2. For each `#` preceded by start-of-text or whitespace, consume a tag
-///    matching `[\p{L}_][\p{L}\d_/-]*`. Reject digit-first or empty
-///    captures.
-/// 3. Strip trailing slashes from the captured tag.
-/// 4. Deduplicate case-sensitively (the TS implementation uses `Set`,
-///    matching exact bytes; case-insensitive dedup happens later in
-///    `extract_tags_strict` after merging frontmatter tags).
-fn extract_inline_tags(content: &str) -> Vec<String> {
-	let body = strip_frontmatter(content);
-	let body = strip_fenced_code_blocks(body);
-	let body = strip_inline_code(&body);
-	let body = strip_html_comments(&body);
-
-	let mut tags: Vec<String> = Vec::new();
-	let mut seen: Vec<String> = Vec::new();
+/// - `#` at the start of `text` or after whitespace (a mid-word `#`, as in
+///   `page#section` or `[[Book#Chapter]]`, is not a tag).
+/// - The first char is `\p{L}` or `_` (digit-first rejected), then
+///   `[\p{L}\d_/-]*` with ASCII digits.
+/// - Trailing `/` is not part of the tag.
+///
+/// It does not skip code, comments or frontmatter: callers strip those.
+pub(crate) fn scan_inline_tags(text: &str) -> Vec<InlineTag<'_>> {
+	let mut tags = Vec::new();
 	let mut prev_was_ws_or_start = true;
-	let mut iter = body.char_indices().peekable();
+	let mut iter = text.char_indices().peekable();
 
-	while let Some((_, c)) = iter.next() {
+	while let Some((hash_byte, c)) = iter.next() {
 		let preceding_ok = prev_was_ws_or_start;
 		prev_was_ws_or_start = c.is_whitespace();
 
@@ -483,24 +491,43 @@ fn extract_inline_tags(content: &str) -> Vec<String> {
 		// iteration is the last tag char (never whitespace).
 		prev_was_ws_or_start = false;
 
-		// Strip trailing slashes (TS `.replace(/\/+$/, '')`).
-		let raw = &body[tag_start..tag_end];
-		let trimmed = raw.trim_end_matches('/');
-		if trimmed.is_empty() {
-			continue;
-		}
-		if !seen.iter().any(|t| t == trimmed) {
-			seen.push(trimmed.to_string());
-			tags.push(trimmed.to_string());
-		}
+		// Strip trailing slashes (TS `.replace(/\/+$/, '')`). The first char
+		// is a letter or `_`, so the name is never empty.
+		let name = text[tag_start..tag_end].trim_end_matches('/');
+		tags.push(InlineTag { start: hash_byte, end: tag_start + name.len(), name });
 	}
 
 	tags
 }
 
+/// Extracts inline `#tag` occurrences from the note body. Mirrors
+/// `utils/tag-extraction.ts::extractInlineTags`:
+///
+/// 1. Strip frontmatter, fenced code blocks, inline code, HTML comments
+///    (in that order — fenced code MUST come before inline code so
+///    backticks inside fences do not pair with body backticks).
+/// 2. Find the tags with `scan_inline_tags`.
+/// 3. Deduplicate case-sensitively (the TS implementation uses `Set`,
+///    matching exact bytes; case-insensitive dedup happens later in
+///    `extract_tags_strict` after merging frontmatter tags).
+fn extract_inline_tags(content: &str) -> Vec<String> {
+	let body = strip_frontmatter(content);
+	let body = strip_fenced_code_blocks(body);
+	let body = strip_inline_code(&body);
+	let body = strip_html_comments(&body);
+
+	let mut tags: Vec<String> = Vec::new();
+	for tag in scan_inline_tags(&body) {
+		if !tags.iter().any(|t| t == tag.name) {
+			tags.push(tag.name.to_string());
+		}
+	}
+	tags
+}
+
 /// Extracts the canonical tag list for a note: frontmatter tags first, then
 /// inline tags, deduplicated case-insensitively (first occurrence keeps its
-/// casing). Mirrors `tags.logic.ts::extractAllTags` exactly.
+/// casing). Mirrors `utils/tag-extraction.ts::extractAllTags` exactly.
 ///
 /// Coexists with the permissive `search::fts_logic::extract_tags`. The FTS
 /// extractor allows digit-first identifiers and skips HTML-comment / trailing-
@@ -513,7 +540,7 @@ pub fn extract_tags_strict(content: &str) -> Vec<String> {
 
 	let mut seen_lower: Vec<String> = Vec::with_capacity(frontmatter.len() + inline.len());
 	let mut result: Vec<String> = Vec::with_capacity(frontmatter.len() + inline.len());
-	for tag in frontmatter.into_iter().chain(inline.into_iter()) {
+	for tag in frontmatter.into_iter().chain(inline) {
 		let lower = tag.to_lowercase();
 		if !seen_lower.iter().any(|s| s == &lower) {
 			seen_lower.push(lower);
@@ -525,57 +552,315 @@ pub fn extract_tags_strict(content: &str) -> Vec<String> {
 
 // --- Frontmatter parsing ----------------------------------------------------
 //
-// `parse_frontmatter` is intentionally a SUBSET of YAML, not a full parser.
-// The TS side uses the `yaml` library (full spec) for the Properties panel;
-// matching that surface in Rust without a crate dep is impractical, and the
-// migration plan (ADR 0025) explicitly scopes this Rust parser to the common
-// note-frontmatter shapes:
+// Frontmatter is read with `yaml-rust2`'s event parser, so the Rust index
+// accepts the whole canonical form the TS serializer writes (ADR 0029):
+// block scalars (`|-`), quoted list items containing commas, escapes,
+// comments, anchors and aliases. The parser's events are projected onto
+// the shape every Rust consumer expects:
 //
-// - Top-level scalars: `key: value`, `key: "quoted"`, `key:`, `key: null`.
-// - Inline arrays: `key: [a, b, c]`.
-// - Block arrays:    `key:\n  - item1\n  - item2`.
-// - Nested maps: kept as JSON null entries to "preserve sibling parsing"
-//   (the parent key still appears in the map; nested values are not
-//   recursively parsed). This signals presence to downstream consumers
-//   without forcing them to handle arbitrary depth here.
+// - The document must be a mapping; anything else gives an empty map.
+// - Keys are the scalar text, go through `canonicalize_key` (ADR 0027) and
+//   are last-wins on duplicates. Empty keys and non-scalar keys are skipped.
+// - Plain scalars resolve through `parse_scalar` (so `yes`, `0x1F` and
+//   `.inf` stay strings and `Null` / `True` are typed); quoted and block
+//   scalars are always strings. Tags are ignored.
+// - Sequences become arrays. A sequence holding exactly one sequence
+//   holding exactly one scalar `X` is the unquoted wikilink `[[X]]` and
+//   becomes the string `"[[X]]"`.
+// - Maps nested at any depth become JSON null.
 //
-// Anything more complex (block scalars `|` / `>`, anchors `&`, references
-// `*`, complex flow mappings, comments after values) is intentionally out
-// of scope. Phase 8 (Properties migration) is the natural place to revisit
-// this — either by adding a YAML crate or by widening the hand-rolled
-// parser, with explicit user buy-in. Until then: malformed input or
-// out-of-scope shapes degrade to JSON null for the offending entry, never
-// panic, and never poison adjacent keys.
+// `YamlLoader` is not used: it errors on duplicate keys and resolves
+// `Null` / `0x1F` / `+5` differently from `parse_scalar`.
+//
+// When yaml-rust2 rejects the block or yields more than one document
+// (`title: foo: bar`, `tags: [a, b`, tab indentation, a second document
+// after `...` or `---`, nesting deeper than `MAX_YAML_NESTING_DEPTH`, ...)
+// the WHOLE block goes through the line-based subset
+// parser below (`parse_yaml_lines`), which keeps the values such notes had
+// before the YAML parser was introduced. A single bad line therefore sends
+// every key of that note back to the subset rules; the `FRONTMATTER` debug
+// log is the only signal. The divergences from yaml@2.9.1 are pinned in
+// `src/tests/fixtures/frontmatter-parity.fixture.json`.
 
 /// Parses the leading YAML frontmatter into a key->JsonValue map. Returns
 /// an empty map when the content has no frontmatter or the frontmatter is
-/// empty. Never panics. Supported shapes: top-level scalars, inline arrays,
-/// block arrays, and nested maps (recorded as JSON null — see the module
-/// comment for rationale).
+/// empty. Never panics. See the module comment for the projection rules.
 pub fn parse_frontmatter(content: &str) -> BTreeMap<String, JsonValue> {
 	let Some(yaml) = frontmatter_inner(content) else {
 		return BTreeMap::new();
 	};
+	// The inner text excludes the line break before the closing `---`; a
+	// block scalar on the last line needs it to keep its clip-chomped `\n`.
+	parse_yaml_block(&format!("{yaml}\n"))
+}
 
+/// Parses entire content as YAML (no `---` delimiters). Used for `.view` files
+/// where the whole file is YAML metadata + collection definition. Same
+/// parser and projection as `parse_frontmatter`.
+pub fn parse_frontmatter_raw_yaml(content: &str) -> BTreeMap<String, JsonValue> {
+	parse_yaml_block(content)
+}
+
+/// Upper bound on the nodes that alias expansion may copy in one block. A
+/// crafted note nesting aliases (`b: [*a, *a]`, `c: [*b, *b]`, ...) would
+/// otherwise grow exponentially; aliases past the budget resolve to null.
+const MAX_ALIAS_EXPANSION_NODES: usize = 10_000;
+
+/// Upper bound on the collections open at once (the root map included).
+/// Node building, projection and drop recurse once per level, and yaml-rust2
+/// caps only flow nesting, so a compact block sequence (`- - - … x`, two
+/// bytes a level) would otherwise overflow the stack; a deeper block is
+/// rejected. An alias splices its anchored subtree in, so a chain of aliases
+/// can nest deeper than the text does: an alias whose subtree would end
+/// past this depth resolves to null, like one past the alias budget.
+const MAX_YAML_NESTING_DEPTH: usize = 128;
+
+/// Runs yaml-rust2 over `yaml` and projects the result, falling back to the
+/// subset parser when `read_events` rejects the block.
+fn parse_yaml_block(yaml: &str) -> BTreeMap<String, JsonValue> {
+	let rejection = match read_events(yaml) {
+		Ok(events) => return project_document(events),
+		Err(rejection) => rejection,
+	};
+	debug_log("FRONTMATTER", format!("yaml rejected ({rejection}); using the subset parser"));
 	let lines: Vec<&str> = yaml
 		.split('\n')
 		.map(|l| l.strip_suffix('\r').unwrap_or(l))
 		.collect();
-
 	parse_yaml_lines(&lines)
 }
 
-/// Parses entire content as YAML (no `---` delimiters). Used for `.view` files
-/// where the whole file is YAML metadata + collection definition.
-pub fn parse_frontmatter_raw_yaml(content: &str) -> BTreeMap<String, JsonValue> {
-	let lines: Vec<&str> = content
-		.split('\n')
-		.map(|l| l.strip_suffix('\r').unwrap_or(l))
-		.collect();
-
-	parse_yaml_lines(&lines)
+/// Every parser event of `yaml`, or why the block is rejected: a yaml-rust2
+/// error, more than one YAML document (`a: 1\n...\nb: 2`, rejected as
+/// yaml.parse does, so no key after the first document is lost silently),
+/// or nesting deeper than `MAX_YAML_NESTING_DEPTH`. Events are pulled one at
+/// a time because `Parser::load` recurses once per nesting level.
+fn read_events(yaml: &str) -> Result<Vec<YamlEvent>, String> {
+	let mut parser = YamlParser::new_from_str(yaml);
+	let mut events = Vec::new();
+	let (mut documents, mut depth) = (0usize, 0usize);
+	loop {
+		let (ev, _mark) = parser.next_token().map_err(|e| e.to_string())?;
+		match ev {
+			YamlEvent::StreamEnd => return Ok(events),
+			YamlEvent::DocumentStart => {
+				documents += 1;
+				if documents > 1 {
+					return Err(format!("{documents} documents"));
+				}
+			}
+			YamlEvent::SequenceStart(..) | YamlEvent::MappingStart(..) => {
+				depth += 1;
+				if depth > MAX_YAML_NESTING_DEPTH {
+					return Err(format!("nesting deeper than {MAX_YAML_NESTING_DEPTH}"));
+				}
+			}
+			YamlEvent::SequenceEnd | YamlEvent::MappingEnd => depth = depth.saturating_sub(1),
+			_ => {}
+		}
+		events.push(ev);
+	}
 }
 
+/// A YAML node with aliases already resolved, before projection to JSON.
+#[derive(Clone)]
+enum YamlNode {
+	Scalar(String, TScalarStyle),
+	Seq(Vec<YamlNode>),
+	Map(Vec<(YamlNode, YamlNode)>),
+	/// An anchored node with its size and height. Every alias to it shares
+	/// the `Rc`, so neither registering nor resolving copies the subtree.
+	Shared(Rc<YamlNode>, usize, usize),
+}
+
+impl YamlNode {
+	/// The empty plain scalar, which projects to null.
+	fn null() -> Self {
+		YamlNode::Scalar(String::new(), TScalarStyle::Plain)
+	}
+
+	/// Number of nodes in this subtree, used for the alias budget. A shared
+	/// node answers from its stored size, so each node is counted once.
+	fn size(&self) -> usize {
+		match self {
+			YamlNode::Scalar(..) => 1,
+			YamlNode::Seq(items) => 1 + items.iter().map(YamlNode::size).sum::<usize>(),
+			YamlNode::Map(entries) => {
+				1 + entries.iter().map(|(k, v)| k.size() + v.size()).sum::<usize>()
+			}
+			YamlNode::Shared(_, size, _) => *size,
+		}
+	}
+
+	/// Collections nested in this subtree, itself included (a scalar is 0),
+	/// with aliases expanded. A shared node answers from its stored height.
+	fn height(&self) -> usize {
+		match self {
+			YamlNode::Scalar(..) => 0,
+			YamlNode::Seq(items) => 1 + items.iter().map(YamlNode::height).max().unwrap_or(0),
+			YamlNode::Map(entries) => {
+				1 + entries
+					.iter()
+					.map(|(k, v)| k.height().max(v.height()))
+					.max()
+					.unwrap_or(0)
+			}
+			YamlNode::Shared(_, _, height) => *height,
+		}
+	}
+
+	/// The node itself, looking through a `Shared` wrapper.
+	fn get(&self) -> &YamlNode {
+		match self {
+			YamlNode::Shared(node, ..) => node,
+			node => node,
+		}
+	}
+}
+
+/// Anchored nodes of the current document plus the alias budget spent.
+#[derive(Default)]
+struct Anchors {
+	/// Anchor id to the node, its size and its height.
+	nodes: HashMap<usize, (Rc<YamlNode>, usize, usize)>,
+	expanded: usize,
+}
+
+impl Anchors {
+	/// Stores `node` under anchor `id` and returns the shared node that
+	/// takes its place in the tree; `node` unchanged when `id` is 0 (none).
+	fn register(&mut self, id: usize, node: YamlNode) -> YamlNode {
+		if id == 0 {
+			return node;
+		}
+		let (size, height) = (node.size(), node.height());
+		let node = Rc::new(node);
+		self.nodes.insert(id, (Rc::clone(&node), size, height));
+		YamlNode::Shared(node, size, height)
+	}
+
+	/// The node stored under anchor `id`, for an alias inside `depth` open
+	/// collections. Null when the anchor is unknown, the alias budget is
+	/// spent, or the subtree would nest past `MAX_YAML_NESTING_DEPTH`.
+	fn resolve(&mut self, id: usize, depth: usize) -> YamlNode {
+		match self.nodes.get(&id) {
+			Some((node, size, height))
+				if self.expanded + size <= MAX_ALIAS_EXPANSION_NODES
+					&& depth + height <= MAX_YAML_NESTING_DEPTH =>
+			{
+				self.expanded += size;
+				YamlNode::Shared(Rc::clone(node), *size, *height)
+			}
+			_ => YamlNode::null(),
+		}
+	}
+}
+
+/// Builds the node that starts with `first` inside `depth` open collections,
+/// consuming its events from `events`. `None` when the stream ends early or
+/// holds an unexpected event.
+fn build_node(
+	first: YamlEvent,
+	events: &mut impl Iterator<Item = YamlEvent>,
+	anchors: &mut Anchors,
+	depth: usize,
+) -> Option<YamlNode> {
+	let (node, anchor) = match first {
+		YamlEvent::Scalar(text, style, anchor, _tag) => (YamlNode::Scalar(text, style), anchor),
+		YamlEvent::Alias(id) => return Some(anchors.resolve(id, depth)),
+		YamlEvent::SequenceStart(anchor, _tag) => {
+			let mut items = Vec::new();
+			loop {
+				match events.next()? {
+					YamlEvent::SequenceEnd => break,
+					ev => items.push(build_node(ev, events, anchors, depth + 1)?),
+				}
+			}
+			(YamlNode::Seq(items), anchor)
+		}
+		YamlEvent::MappingStart(anchor, _tag) => {
+			let mut entries = Vec::new();
+			loop {
+				match events.next()? {
+					YamlEvent::MappingEnd => break,
+					ev => {
+						let key = build_node(ev, events, anchors, depth + 1)?;
+						let value = build_node(events.next()?, events, anchors, depth + 1)?;
+						entries.push((key, value));
+					}
+				}
+			}
+			(YamlNode::Map(entries), anchor)
+		}
+		_ => return None,
+	};
+	Some(anchors.register(anchor, node))
+}
+
+/// Projects a successful event stream onto the frontmatter map.
+fn project_document(events: Vec<YamlEvent>) -> BTreeMap<String, JsonValue> {
+	let mut result = BTreeMap::new();
+	let mut events = events
+		.into_iter()
+		.skip_while(|ev| !matches!(ev, YamlEvent::DocumentStart))
+		.skip(1);
+	let Some(first) = events.next() else {
+		return result;
+	};
+	let Some(root) = build_node(first, &mut events, &mut Anchors::default(), 0) else {
+		return result;
+	};
+	let YamlNode::Map(entries) = root.get() else {
+		return result;
+	};
+	for (key, value) in entries {
+		let YamlNode::Scalar(key, _) = key.get() else {
+			continue;
+		};
+		if key.trim().is_empty() {
+			continue;
+		}
+		result.insert(canonicalize_key(key).to_string(), project_value(value));
+	}
+	result
+}
+
+/// Projects one value node (see the module comment for the rules).
+fn project_value(node: &YamlNode) -> JsonValue {
+	match node.get() {
+		YamlNode::Scalar(text, TScalarStyle::Plain) if text.is_empty() => JsonValue::Null,
+		YamlNode::Scalar(text, TScalarStyle::Plain) => parse_scalar(text),
+		YamlNode::Scalar(text, _) => JsonValue::String(text.clone()),
+		YamlNode::Seq(items) => match wikilink_target(items) {
+			Some(target) => JsonValue::String(format!("[[{target}]]")),
+			None => JsonValue::Array(items.iter().map(project_value).collect()),
+		},
+		// `get` never returns `Shared`: only aliases make one, and they carry no anchor.
+		YamlNode::Map(_) | YamlNode::Shared(..) => JsonValue::Null,
+	}
+}
+
+/// `X` when `items` is exactly one sequence holding exactly one scalar `X`
+/// (the unquoted wikilink `[[X]]`), looking through anchors and aliases.
+fn wikilink_target(items: &[YamlNode]) -> Option<&str> {
+	let [inner] = items else {
+		return None;
+	};
+	let YamlNode::Seq(inner) = inner.get() else {
+		return None;
+	};
+	let [target] = inner.as_slice() else {
+		return None;
+	};
+	match target.get() {
+		YamlNode::Scalar(target, _) => Some(target),
+		_ => None,
+	}
+}
+
+/// The pre-YAML-crate subset parser, kept as the fallback for blocks
+/// yaml-rust2 rejects. Top-level `key: value` lines, inline and block
+/// arrays, and nested maps recorded as null; anything else is skipped.
 fn parse_yaml_lines(lines: &[&str]) -> BTreeMap<String, JsonValue> {
 	let mut result: BTreeMap<String, JsonValue> = BTreeMap::new();
 	let mut i = 0usize;
@@ -773,7 +1058,7 @@ fn skip_indented_block(lines: &[&str], min_indent: usize) -> usize {
 /// Extracts outgoing wikilinks from raw markdown content.
 ///
 /// Mirrors `parseWikilinks` in
-/// `src/lib/features/backlinks/backlinks.logic.ts:5-35` exactly:
+/// `src/lib/core/filesystem/wikilink-resolution.logic.ts:72-102` exactly:
 ///
 /// - Scans the entire content (frontmatter and fenced code blocks are NOT
 ///   stripped — this matches current TS behavior; wikilinks inside code
@@ -1102,10 +1387,9 @@ fn is_inside_wikilink(content: &str, match_byte_pos: usize) -> bool {
 	// `lineContent.indexOf(']]', bracket_before) >= pos_in_line` — verify
 	// the `]]` after the opener is at or after pos_in_line (i.e. the
 	// match position lies between the opener and its first closer).
-	let close_after_open = find_double_bracket_close(line, bracket_before)
+	find_double_bracket_close(line, bracket_before)
 		.map(|p| p >= pos_in_line)
-		.unwrap_or(false);
-	close_after_open
+		.unwrap_or(false)
 }
 
 /// `String.lastIndexOf('[[', from)` — search [0, from] for the latest
@@ -1141,10 +1425,9 @@ fn find_double_bracket_close(line: &str, from: usize) -> Option<usize> {
 // ============================================================================
 // Phase 7 — Task / Tag parsing
 //
-// Rust is the sole implementation of task extraction, section scoping,
-// signifier parsing and checkbox mapping. The task-specific commands are
-// `get_all_tasks_v2` / `get_tasks_in_section_v2` / `toggle_task_status`
-// (`commands/vault.rs`); parsed tasks additionally ride on every `NoteEntry`
+// Rust is the sole implementation of task extraction, signifier parsing and
+// checkbox mapping. The task-specific commands are `get_all_tasks_v2` /
+// `toggle_task_status` (`commands/vault.rs`); parsed tasks additionally ride on every `NoteEntry`
 // returned by the entry-level commands (`scan_vault_v2`,
 // `get_all_vault_entries_v2`, `get_backlinks_v2`, `get_unlinked_mentions_v2`)
 // through `NoteEntry::tasks` (`vault/entry.rs`). The shape they must produce
@@ -1154,9 +1437,8 @@ fn find_double_bracket_close(line: &str, from: usize) -> Option<usize> {
 // The recurrence stop list (next signifier OR an ASCII `#[A-Za-z0-9_]`) is
 // matched but not consumed, so the stop signifier stays in the text for the
 // later extractors (see `RECURRENCE_RE`).
-// Tag extraction inside task metadata uses `#([A-Za-z0-9_][A-Za-z0-9_-]*)` —
-// distinct from `extract_tags_strict`'s Unicode rules — so a hyphen-bearing
-// tag inside a task description (e.g. `#in-progress`) is captured.
+// Task tags follow the note tag rule: `parse_task_metadata` finds them with
+// `scan_inline_tags`, the scanner `extract_inline_tags` uses for note bodies.
 // ============================================================================
 
 /// Regex for an unordered task line: a `-`/`*`/`+` marker, a one-char status
@@ -1176,8 +1458,9 @@ static ORDERED_TASK_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 /// Regex for a markdown heading line. Group 1 is the `#` run (its length is
 /// the heading level), group 2 the heading text. Used by
-/// `extract_tasks_from_section` to find section boundaries.
-static HEADING_RE: LazyLock<Regex> =
+/// `extract_tasks_and_headings` to record a note's headings, and by
+/// `task_lines` to find the heading an insert goes under.
+pub(crate) static HEADING_RE: LazyLock<Regex> =
 	LazyLock::new(|| Regex::new(r"^(#{1,6})\s+(.*)$").expect("HEADING_RE"));
 
 // --- Date signifiers -----------------------------------------------------
@@ -1194,6 +1477,8 @@ const DATE_EMOJIS: &[(&str, DateField)] = &[
 	("\u{274C}", DateField::CancelledDate),  // ❌
 ];
 
+// Variants mirror the `TaskMetadata` fields they fill (`due_date`, ...).
+#[allow(clippy::enum_variant_names)]
 #[derive(Debug, Clone, Copy)]
 enum DateField {
 	DueDate,
@@ -1284,8 +1569,9 @@ static RECURRENCE_RE: LazyLock<Regex> = LazyLock::new(|| {
 	Regex::new(&pattern).expect("recurrence regex")
 });
 
-/// ID regex: 🆔 + optional space + non-whitespace identifier.
-static ID_RE: LazyLock<Regex> = LazyLock::new(|| {
+/// ID regex: 🆔 + optional space + non-whitespace identifier. `task_lines`
+/// reads every match of it as an anchor occurrence.
+pub(crate) static ID_RE: LazyLock<Regex> = LazyLock::new(|| {
 	Regex::new(&format!(r"{}\s*(\S+)", emoji_pattern(ID_EMOJI))).expect("id regex")
 });
 
@@ -1307,13 +1593,6 @@ static ON_COMPLETION_RE: LazyLock<Regex> = LazyLock::new(|| {
 	Regex::new(&format!(r"{}\s*(\S+)", emoji_pattern(ON_COMPLETION_EMOJI)))
 		.expect("on_completion regex")
 });
-
-/// Tag regex inside task metadata: `#word` with optional internal hyphens.
-/// The ASCII class `[A-Za-z0-9_]` is spelled out on purpose: the Rust regex
-/// crate's `\w` is Unicode-aware, and task tags must stay ASCII-only, so `\w`
-/// cannot be used here.
-static TASK_TAG_RE: LazyLock<Regex> =
-	LazyLock::new(|| Regex::new(r"#([A-Za-z0-9_][A-Za-z0-9_-]*)").expect("task tag regex"));
 
 /// Multi-space collapse regex.
 static MULTI_SPACE_RE: LazyLock<Regex> =
@@ -1337,6 +1616,20 @@ pub fn map_checkbox_char(c: char) -> TaskStatus {
 	}
 }
 
+/// The checkbox character written for `status`; the inverse of
+/// `map_checkbox_char` (done writes the lowercase `x`).
+pub fn status_checkbox_char(status: TaskStatus) -> char {
+	match status {
+		TaskStatus::Todo => ' ',
+		TaskStatus::Done => 'x',
+		TaskStatus::Cancelled => '-',
+		TaskStatus::InProgress => '/',
+		TaskStatus::Question => '?',
+		TaskStatus::Forwarded => '>',
+		TaskStatus::Important => '!',
+	}
+}
+
 /// Calculates the indent level from a leading-whitespace string. Tabs count
 /// as 1 indent level; every 2 spaces count as 1 indent level.
 fn calculate_indent(ws: &str) -> usize {
@@ -1354,7 +1647,7 @@ fn calculate_indent(ws: &str) -> usize {
 
 /// Parses a single line as a task item. Returns `None` for non-task lines
 /// or tasks whose text is empty / whitespace-only.
-fn parse_task_line(line: &str, line_number: usize) -> Option<Task> {
+pub(crate) fn parse_task_line(line: &str, line_number: usize) -> Option<Task> {
 	if let Some(caps) = TASK_RE.captures(line) {
 		let check_str = caps.get(2)?.as_str();
 		let check_char = check_str.chars().next()?;
@@ -1373,6 +1666,7 @@ fn parse_task_line(line: &str, line_number: usize) -> Option<Task> {
 			line_number,
 			status: map_checkbox_char(check_char),
 			metadata: parse_task_metadata(raw_text),
+			heading: None,
 		});
 	}
 	if let Some(caps) = ORDERED_TASK_RE.captures(line) {
@@ -1390,6 +1684,7 @@ fn parse_task_line(line: &str, line_number: usize) -> Option<Task> {
 			line_number,
 			status: map_checkbox_char(check_char),
 			metadata: parse_task_metadata(raw_text),
+			heading: None,
 		});
 	}
 	None
@@ -1398,7 +1693,7 @@ fn parse_task_line(line: &str, line_number: usize) -> Option<Task> {
 /// Detects a fenced-code-block opener / closer at the start of `line`.
 /// Returns the fence string (`"```"` or `"~~~"`) when matched, else `None`.
 /// Only spaces and tabs may precede the fence.
-fn detect_code_fence(line: &str) -> Option<&str> {
+pub(crate) fn detect_code_fence(line: &str) -> Option<&str> {
 	let trimmed = line.trim_start_matches([' ', '\t']);
 	if trimmed.starts_with("```") {
 		Some("```")
@@ -1412,48 +1707,26 @@ fn detect_code_fence(line: &str) -> Option<&str> {
 /// Extracts every task list item from `content` in document order. Skips
 /// lines inside fenced code blocks. Line numbers are 1-based.
 pub fn extract_tasks(content: &str) -> Vec<Task> {
-	let mut out: Vec<Task> = Vec::new();
-	let mut in_code_block = false;
-	let mut fence_char: Option<&str> = None;
-	for (i, line) in content.split('\n').enumerate() {
-		if let Some(fence) = detect_code_fence(line) {
-			if !in_code_block {
-				in_code_block = true;
-				fence_char = Some(fence);
-			} else if Some(fence) == fence_char {
-				in_code_block = false;
-				fence_char = None;
-			}
-			continue;
-		}
-		if in_code_block {
-			continue;
-		}
-		if let Some(task) = parse_task_line(line, i + 1) {
-			out.push(task);
-		}
-	}
-	out
+	extract_tasks_and_headings(content).0
 }
 
-/// Extracts tasks only from sections whose heading text contains
-/// `section_tag`. A "section" spans from a heading line until the next
-/// heading of equal-or-higher level. Empty `section_tag` falls through to
-/// `extract_tasks`.
-pub fn extract_tasks_from_section(content: &str, section_tag: &str) -> Vec<Task> {
-	if section_tag.trim().is_empty() {
-		return extract_tasks(content);
-	}
-	let tag = if section_tag.starts_with('#') {
-		section_tag.to_string()
-	} else {
-		format!("#{}", section_tag)
-	};
-	let mut out: Vec<Task> = Vec::new();
+/// Extracts the tasks as `extract_tasks` does, plus the note's headings in
+/// the same pass, and points each task's `heading` at the nearest heading
+/// above it. Headings inside fenced code or the frontmatter block are not
+/// recorded (a YAML comment `# note` would match `HEADING_RE`). The
+/// frontmatter is skipped by line count, so `TaskHeading.line` is a line of
+/// the whole file like `Task.line_number`. A note without tasks gets no
+/// headings.
+pub fn extract_tasks_and_headings(content: &str) -> (Vec<Task>, Vec<TaskHeading>) {
+	// Index of the first line after the closing `---`. The closing line
+	// itself (whatever follows the `---` on it) is part of the frontmatter.
+	let body_start_line = frontmatter_range(content)
+		.map(|(_, end)| content[..end].matches('\n').count() + 1)
+		.unwrap_or(0);
+	let mut tasks: Vec<Task> = Vec::new();
+	let mut headings: Vec<TaskHeading> = Vec::new();
 	let mut in_code_block = false;
 	let mut fence_char: Option<&str> = None;
-	let mut in_matching_section = false;
-	let mut section_level: usize = 0;
 	for (i, line) in content.split('\n').enumerate() {
 		if let Some(fence) = detect_code_fence(line) {
 			if !in_code_block {
@@ -1468,25 +1741,25 @@ pub fn extract_tasks_from_section(content: &str, section_tag: &str) -> Vec<Task>
 		if in_code_block {
 			continue;
 		}
-		if let Some(caps) = HEADING_RE.captures(line) {
-			let level = caps.get(1).map(|m| m.as_str().len()).unwrap_or(0);
-			let heading_text = caps.get(2).map(|m| m.as_str()).unwrap_or("");
-			if in_matching_section && level <= section_level {
-				in_matching_section = false;
+		if i >= body_start_line {
+			if let Some(caps) = HEADING_RE.captures(line) {
+				headings.push(TaskHeading {
+					level: caps[1].len() as u8,
+					text: caps[2].trim().to_string(),
+					line: (i + 1) as u32,
+				});
+				continue;
 			}
-			if heading_text.contains(&tag) {
-				in_matching_section = true;
-				section_level = level;
-			}
-			continue;
 		}
-		if in_matching_section {
-			if let Some(task) = parse_task_line(line, i + 1) {
-				out.push(task);
-			}
+		if let Some(mut task) = parse_task_line(line, i + 1) {
+			task.heading = headings.len().checked_sub(1).map(|h| h as u32);
+			tasks.push(task);
 		}
 	}
-	out
+	if tasks.is_empty() {
+		headings.clear();
+	}
+	(tasks, headings)
 }
 
 /// Parses a task's raw text for emoji-signifier metadata. This is the sole
@@ -1580,34 +1853,33 @@ pub fn parse_task_metadata(raw_text: &str) -> TaskMetadata {
 		}
 	}
 
-	// Tags — extract from the cleaned text (post-signifier removal). The TS
-	// version does this on `text.trim()` then removes via `text.replace(TAG_RE, '')`.
-	let cleaned_for_tags = text.trim().to_string();
-	let mut tags: Vec<String> = Vec::new();
-	for caps in TASK_TAG_RE.captures_iter(&cleaned_for_tags) {
-		if let Some(m) = caps.get(1) {
-			tags.push(m.as_str().to_string());
-		}
+	// Tags — the note tag rule (`scan_inline_tags`) on the text left after
+	// signifier removal. Each tag's span is cut from the description.
+	let found = scan_inline_tags(&text);
+	metadata.tags = found.iter().map(|t| t.name.to_string()).collect();
+	let mut without_tags = String::with_capacity(text.len());
+	let mut kept_from = 0;
+	for tag in &found {
+		without_tags.push_str(&text[kept_from..tag.start]);
+		kept_from = tag.end;
 	}
-	metadata.tags = tags;
+	without_tags.push_str(&text[kept_from..]);
 
-	// Strip tags from `text`, then collapse multi-spaces and trim.
-	text = TASK_TAG_RE.replace_all(&text, "").to_string();
-	text = MULTI_SPACE_RE.replace_all(&text, " ").to_string();
+	// Collapse multi-spaces and trim.
+	text = MULTI_SPACE_RE.replace_all(&without_tags, " ").to_string();
 	metadata.description = text.trim().to_string();
 
 	metadata
 }
 
-/// Toggles a task's checkbox at `line_number` (1-based) inside `content`.
-/// The box flipped is the one in the task marker (`TASK_RE` /
-/// `ORDERED_TASK_RE` group 2), never a stray `[ ]` elsewhere on the line:
-///   - `[ ]` -> `[x]`
-///   - any other status char (`xX-/?!>`) -> `[ ]`
-///   - line with no task marker: unchanged.
+/// Sets the checkbox of the task at `line_number` (1-based) inside `content`
+/// to `status_checkbox_char(status)`. The box written is the one in the task
+/// marker (`TASK_RE` / `ORDERED_TASK_RE` group 2), never a stray `[ ]`
+/// elsewhere on the line. A line with no task marker is left unchanged.
+///
 /// Out-of-bounds line numbers (0 or past the end) return the original content
 /// untouched.
-pub fn toggle_task_in_content(content: &str, line_number: usize) -> String {
+pub fn set_task_status_in_content(content: &str, line_number: usize, status: TaskStatus) -> String {
 	if line_number == 0 {
 		return content.to_string();
 	}
@@ -1617,7 +1889,7 @@ pub fn toggle_task_in_content(content: &str, line_number: usize) -> String {
 		return content.to_string();
 	}
 	let line = &lines[idx];
-	// Flip the checkbox at the TASK MARKER (TASK_RE / ORDERED_TASK_RE group 2),
+	// Write the checkbox at the TASK MARKER (TASK_RE / ORDERED_TASK_RE group 2),
 	// NOT a `[ ]`/`[x]` anywhere on the line. A free substring match corrupted
 	// a checked task whose description contained a literal `[ ]` (e.g. a note
 	// about markdown checkbox syntax): it rewrote the description bracket and
@@ -1629,16 +1901,38 @@ pub fn toggle_task_in_content(content: &str, line_number: usize) -> String {
 	let Some(box_match) = box_match else {
 		return content.to_string();
 	};
-	// Group 2 is a single char: ' ' -> check, any other state -> uncheck.
-	let toggled = if &line[box_match.start()..box_match.end()] == " " {
-		"x"
-	} else {
-		" "
-	};
 	let mut new_line = String::with_capacity(line.len());
 	new_line.push_str(&line[..box_match.start()]);
-	new_line.push_str(toggled);
+	new_line.push(status_checkbox_char(status));
 	new_line.push_str(&line[box_match.end()..]);
+	lines[idx] = new_line;
+	lines.join("\n")
+}
+
+/// Replaces the text of the task at `line_number` (1-based) inside `content`
+/// with `new_text`: the line up to the start of `TASK_RE` / `ORDERED_TASK_RE`
+/// group 3 (indent, marker, checkbox and the space after it) is kept byte for
+/// byte. A line with no task marker is left unchanged, and so are out-of-bounds
+/// line numbers (0 or past the end). The caller refuses a `new_text` holding a
+/// line break.
+pub fn set_task_text_in_content(content: &str, line_number: usize, new_text: &str) -> String {
+	if line_number == 0 {
+		return content.to_string();
+	}
+	let mut lines: Vec<String> = content.split('\n').map(|s| s.to_string()).collect();
+	let idx = line_number - 1;
+	if idx >= lines.len() {
+		return content.to_string();
+	}
+	let line = &lines[idx];
+	let text_match = TASK_RE
+		.captures(line)
+		.or_else(|| ORDERED_TASK_RE.captures(line))
+		.and_then(|c| c.get(3));
+	let Some(text_match) = text_match else {
+		return content.to_string();
+	};
+	let new_line = format!("{}{}", &line[..text_match.start()], new_text);
 	lines[idx] = new_line;
 	lines.join("\n")
 }
@@ -2134,8 +2428,8 @@ mod tests {
 
 	#[test]
 	fn parse_float() {
-		let m = parse_frontmatter("---\npi: 3.14\n---\n");
-		assert_eq!(m.get("pi"), Some(&json!(3.14)));
+		let m = parse_frontmatter("---\npi: 2.5\n---\n");
+		assert_eq!(m.get("pi"), Some(&json!(2.5)));
 	}
 
 	#[test]
@@ -2237,10 +2531,12 @@ mod tests {
 
 	#[test]
 	fn parse_block_array_terminates_when_indent_decreases() {
+		// The more-indented `- skipped` line continues the plain scalar
+		// `hello`, so YAML folds it into `next`.
 		let content = "---\ntags:\n  - foo\nnext: hello\n  - skipped\n---\n";
 		let m = parse_frontmatter(content);
 		assert_eq!(m.get("tags"), Some(&json!(["foo"])));
-		assert_eq!(m.get("next"), Some(&Value::String("hello".to_string())));
+		assert_eq!(m.get("next"), Some(&Value::String("hello - skipped".to_string())));
 	}
 
 	#[test]
@@ -2328,15 +2624,10 @@ mod tests {
 	}
 
 	#[test]
-	fn parse_comments_after_value_are_kept_as_part_of_string() {
-		let content = "---\nkey: value # not a comment in this parser\n---\n";
+	fn parse_comment_after_value_is_dropped() {
+		let content = "---\nkey: value # a YAML comment\n---\n";
 		let m = parse_frontmatter(content);
-		assert_eq!(
-			m.get("key"),
-			Some(&Value::String(
-				"value # not a comment in this parser".to_string()
-			)),
-		);
+		assert_eq!(m.get("key"), Some(&Value::String("value".to_string())));
 	}
 
 	#[test]
@@ -2562,7 +2853,7 @@ mod tests {
 		let content = "---\ntype: person\ntitle: Bob\n---\n";
 		let fm = parse_frontmatter(content);
 		assert_eq!(fm.get("_type"), Some(&json!("person")));
-		assert!(fm.get("type").is_none());
+		assert!(!fm.contains_key("type"));
 	}
 
 	#[test]
@@ -2571,7 +2862,7 @@ mod tests {
 		// verbatim and do not become the canonical `_type` key.
 		let content = "---\nis_a: person\nis a: place\n---\n";
 		let fm = parse_frontmatter(content);
-		assert!(fm.get("_type").is_none());
+		assert!(!fm.contains_key("_type"));
 		assert_eq!(fm.get("is_a"), Some(&json!("person")));
 		assert_eq!(fm.get("is a"), Some(&json!("place")));
 	}
@@ -2589,8 +2880,8 @@ mod tests {
 		// the bare/space spellings stay verbatim (not normalized).
 		let content = "---\nbelongs to: geography\nrelated_to: maps\n---\n";
 		let fm = parse_frontmatter(content);
-		assert!(fm.get("belongs_to").is_none());
-		assert!(fm.get("_belongs_to").is_none());
+		assert!(!fm.contains_key("belongs_to"));
+		assert!(!fm.contains_key("_belongs_to"));
 		assert_eq!(fm.get("belongs to"), Some(&json!("geography")));
 		assert_eq!(fm.get("related_to"), Some(&json!("maps")));
 	}
@@ -2603,7 +2894,7 @@ mod tests {
 		assert_eq!(fm.get("_favorite"), Some(&json!(true)));
 		assert_eq!(fm.get("_order"), Some(&json!(5)));
 		assert_eq!(fm.get("_color"), Some(&json!("red")));
-		assert!(fm.get("icon").is_none());
+		assert!(!fm.contains_key("icon"));
 	}
 
 	#[test]
@@ -2611,7 +2902,7 @@ mod tests {
 		let content = "---\nsidebar_label: Notes\n---\n";
 		let fm = parse_frontmatter(content);
 		assert_eq!(fm.get("_sidebar_label"), Some(&json!("Notes")));
-		assert!(fm.get("sidebar_label").is_none());
+		assert!(!fm.contains_key("sidebar_label"));
 
 		let content2 = "---\nsidebar label: Docs\n---\n";
 		let fm2 = parse_frontmatter(content2);
@@ -2777,50 +3068,6 @@ mod tests {
 		assert_eq!(tasks[0].line_number, 3);
 	}
 
-	// --- extract_tasks_from_section ------------------------------------------------
-
-	#[test]
-	fn extract_tasks_from_section_falls_through_when_tag_empty() {
-		let content = "- [ ] one\n- [ ] two\n";
-		let tasks = extract_tasks_from_section(content, "");
-		assert_eq!(tasks.len(), 2);
-	}
-
-	#[test]
-	fn extract_tasks_from_section_filters_to_matching_heading_only() {
-		let content = "## Random\n- [ ] outside\n## To-list #to-list\n- [ ] inside\n- [ ] inside2\n## Other\n- [ ] outside2\n";
-		let tasks = extract_tasks_from_section(content, "#to-list");
-		assert_eq!(tasks.len(), 2);
-		assert_eq!(tasks[0].text, "inside");
-		assert_eq!(tasks[1].text, "inside2");
-	}
-
-	#[test]
-	fn extract_tasks_from_section_handles_nested_headings() {
-		let content = "## Section #to-list\n- [ ] level2\n### Sub\n- [ ] level3\n## Other\n- [ ] outside\n";
-		let tasks = extract_tasks_from_section(content, "#to-list");
-		assert_eq!(tasks.len(), 2);
-		assert_eq!(tasks[0].text, "level2");
-		assert_eq!(tasks[1].text, "level3");
-	}
-
-	#[test]
-	fn extract_tasks_from_section_adds_hash_when_missing() {
-		let content = "## Inbox #to-list\n- [ ] x\n";
-		let with_hash = extract_tasks_from_section(content, "#to-list");
-		let without_hash = extract_tasks_from_section(content, "to-list");
-		assert_eq!(with_hash.len(), 1);
-		assert_eq!(without_hash.len(), 1);
-	}
-
-	#[test]
-	fn extract_tasks_from_section_ignores_heading_lines_inside_code_block() {
-		let content = "```\n## Fake heading #to-list\n- [ ] inside fence\n```\n## Real #to-list\n- [ ] real task\n";
-		let tasks = extract_tasks_from_section(content, "#to-list");
-		assert_eq!(tasks.len(), 1);
-		assert_eq!(tasks[0].text, "real task");
-	}
-
 	// --- parse_task_metadata: dates ------------------------------------------------
 
 	#[test]
@@ -2966,6 +3213,49 @@ mod tests {
 		assert_eq!(m.tags, vec!["grocery".to_string(), "urgent".to_string()]);
 	}
 
+	#[test]
+	fn parse_task_metadata_tags_follow_the_note_tag_rule() {
+		let m = parse_task_metadata("rever #revisão #work/client");
+		assert_eq!(m.tags, vec!["revisão".to_string(), "work/client".to_string()]);
+		assert_eq!(m.description, "rever");
+	}
+
+	#[test]
+	fn parse_task_metadata_digit_first_and_mid_word_hash_are_not_tags() {
+		let m = parse_task_metadata("plan #2026 see page#section");
+		assert!(m.tags.is_empty(), "tags: {:?}", m.tags);
+		assert_eq!(m.description, "plan #2026 see page#section");
+	}
+
+	#[test]
+	fn parse_task_metadata_wikilink_heading_is_not_a_tag() {
+		let m = parse_task_metadata("read [[Book#Chapter 2]]");
+		assert!(m.tags.is_empty(), "tags: {:?}", m.tags);
+		assert_eq!(m.description, "read [[Book#Chapter 2]]");
+	}
+
+	#[test]
+	fn parse_task_metadata_tag_drops_trailing_slash_from_name_only() {
+		let m = parse_task_metadata("file #work/ now");
+		assert_eq!(m.tags, vec!["work".to_string()]);
+		assert_eq!(m.description, "file / now");
+	}
+
+	#[test]
+	fn scan_inline_tags_yields_each_tag_with_its_byte_span() {
+		let text = "a #ação b#x #2026 #n/ #_y";
+		let found: Vec<(usize, usize, &str)> =
+			scan_inline_tags(text).iter().map(|t| (t.start, t.end, t.name)).collect();
+		assert_eq!(found, vec![(2, 9, "ação"), (20, 22, "n"), (24, 27, "_y")]);
+		assert_eq!(&text[2..9], "#ação");
+	}
+
+	#[test]
+	fn scan_inline_tags_of_empty_text_is_empty() {
+		assert!(scan_inline_tags("").is_empty());
+		assert!(scan_inline_tags("#").is_empty());
+	}
+
 	// --- parse_task_metadata: description cleanup ----------------------------------
 
 	#[test]
@@ -2986,90 +3276,115 @@ mod tests {
 		assert_eq!(m.tags, vec!["grocery".to_string()]);
 	}
 
-	// --- toggle_task_in_content ----------------------------------------------------
+	// --- set_task_status_in_content / status_checkbox_char --------------------------
 
 	#[test]
-	fn toggle_task_in_content_unchecked_to_checked() {
+	fn status_checkbox_char_round_trips_every_status() {
+		for status in [
+			TaskStatus::Todo,
+			TaskStatus::Done,
+			TaskStatus::Cancelled,
+			TaskStatus::InProgress,
+			TaskStatus::Question,
+			TaskStatus::Forwarded,
+			TaskStatus::Important,
+		] {
+			assert_eq!(map_checkbox_char(status_checkbox_char(status)), status);
+		}
+		assert_eq!(status_checkbox_char(TaskStatus::Done), 'x');
+	}
+
+	#[test]
+	fn set_task_status_in_content_unchecked_to_checked() {
 		let content = "- [ ] task";
-		let result = toggle_task_in_content(content, 1);
+		let result = set_task_status_in_content(content, 1, TaskStatus::Done);
 		assert_eq!(result, "- [x] task");
 	}
 
 	#[test]
-	fn toggle_task_in_content_checked_lowercase_to_unchecked() {
+	fn set_task_status_in_content_checked_lowercase_to_unchecked() {
 		let content = "- [x] task";
-		let result = toggle_task_in_content(content, 1);
+		let result = set_task_status_in_content(content, 1, TaskStatus::Todo);
 		assert_eq!(result, "- [ ] task");
 	}
 
 	#[test]
-	fn toggle_task_in_content_checked_uppercase_to_unchecked() {
+	fn set_task_status_in_content_checked_uppercase_to_unchecked() {
 		let content = "- [X] task";
-		let result = toggle_task_in_content(content, 1);
+		let result = set_task_status_in_content(content, 1, TaskStatus::Todo);
 		assert_eq!(result, "- [ ] task");
 	}
 
 	#[test]
-	fn toggle_task_in_content_in_progress_to_unchecked() {
+	fn set_task_status_in_content_in_progress_to_unchecked() {
 		let content = "- [/] task";
-		let result = toggle_task_in_content(content, 1);
+		let result = set_task_status_in_content(content, 1, TaskStatus::Todo);
 		assert_eq!(result, "- [ ] task");
 	}
 
 	#[test]
-	fn toggle_task_in_content_cancelled_to_unchecked() {
+	fn set_task_status_in_content_cancelled_to_unchecked() {
 		let content = "- [-] task";
-		let result = toggle_task_in_content(content, 1);
+		let result = set_task_status_in_content(content, 1, TaskStatus::Todo);
 		assert_eq!(result, "- [ ] task");
 	}
 
 	#[test]
-	fn toggle_task_in_content_line_zero_returns_unchanged() {
+	fn set_task_status_in_content_important_to_done() {
+		let result = set_task_status_in_content("- [!] call", 1, TaskStatus::Done);
+		assert_eq!(result, "- [x] call");
+	}
+
+	#[test]
+	fn set_task_status_in_content_line_zero_returns_unchanged() {
 		let content = "- [ ] task";
-		assert_eq!(toggle_task_in_content(content, 0), content);
+		assert_eq!(set_task_status_in_content(content, 0, TaskStatus::Done), content);
 	}
 
 	#[test]
-	fn toggle_task_in_content_line_out_of_bounds_returns_unchanged() {
+	fn set_task_status_in_content_line_out_of_bounds_returns_unchanged() {
 		let content = "- [ ] task\n";
-		assert_eq!(toggle_task_in_content(content, 100), content);
+		assert_eq!(set_task_status_in_content(content, 100, TaskStatus::Done), content);
 	}
 
 	#[test]
-	fn toggle_task_in_content_no_checkbox_returns_unchanged() {
+	fn set_task_status_in_content_no_checkbox_returns_unchanged() {
 		let content = "just a paragraph";
-		assert_eq!(toggle_task_in_content(content, 1), content);
+		assert_eq!(set_task_status_in_content(content, 1, TaskStatus::Done), content);
 	}
 
 	#[test]
-	fn toggle_task_in_content_only_first_match_on_line() {
+	fn set_task_status_in_content_only_first_match_on_line() {
 		let content = "- [ ] foo [ ] bar";
-		assert_eq!(toggle_task_in_content(content, 1), "- [x] foo [ ] bar");
+		assert_eq!(
+			set_task_status_in_content(content, 1, TaskStatus::Done),
+			"- [x] foo [ ] bar"
+		);
 	}
 
 	#[test]
-	fn toggle_task_in_content_checked_with_bracket_in_description() {
+	fn set_task_status_in_content_checked_with_bracket_in_description() {
 		// Regression (#9): a CHECKED task whose description contains a literal
-		// `[ ]` must toggle the CHECKBOX, not the description bracket. The old
+		// `[ ]` must change the CHECKBOX, not the description bracket. The old
 		// `line.contains("[ ]")` substring match rewrote the description's
 		// bracket (-> "[x] ... [x]") and left the real checkbox checked.
 		let content = "- [x] document the [ ] empty checkbox syntax";
 		assert_eq!(
-			toggle_task_in_content(content, 1),
+			set_task_status_in_content(content, 1, TaskStatus::Todo),
 			"- [ ] document the [ ] empty checkbox syntax"
 		);
 	}
 
 	#[test]
-	fn toggle_task_in_content_ordered_task() {
-		assert_eq!(toggle_task_in_content("1. [ ] item", 1), "1. [x] item");
-		assert_eq!(toggle_task_in_content("1. [x] item", 1), "1. [ ] item");
+	fn set_task_status_in_content_ordered_task() {
+		assert_eq!(set_task_status_in_content("1. [ ] item", 1, TaskStatus::Done), "1. [x] item");
+		assert_eq!(set_task_status_in_content("1. [x] item", 1, TaskStatus::Todo), "1. [ ] item");
 	}
 
 	#[test]
-	fn toggle_task_in_content_preserves_other_lines() {
+	fn set_task_status_in_content_preserves_other_lines() {
 		let content = "line one\n- [ ] task on line two\nline three";
-		let result = toggle_task_in_content(content, 2);
+		let result = set_task_status_in_content(content, 2, TaskStatus::Done);
 		assert_eq!(result, "line one\n- [x] task on line two\nline three");
 	}
 
@@ -3093,6 +3408,139 @@ mod tests {
 		let content = "views:\n  - type: table\n    name: All\n_icon: star\n";
 		let fm = parse_frontmatter_raw_yaml(content);
 		assert_eq!(fm.get("_icon").and_then(|v| v.as_str()), Some("star"));
+	}
+
+	/// `a:` then `  - - … - x`: the root map plus `levels` compact block
+	/// sequences. (`a: - x` on one line is not YAML: yaml-rust2 rejects it.)
+	fn compact_sequence_block(levels: usize) -> String {
+		format!("a:\n  {}x\nb: kept\n", "- ".repeat(levels))
+	}
+
+	/// The value yaml-rust2 gives `a:` in `compact_sequence_block(levels)`:
+	/// nested arrays whose innermost two levels fold to `"[[x]]"`.
+	fn nested_wikilink_value(levels: usize) -> Value {
+		let mut value = json!("[[x]]");
+		for _ in 2..levels {
+			value = json!([value]);
+		}
+		value
+	}
+
+	#[test]
+	fn block_nested_far_past_the_depth_limit_falls_back_without_overflowing() {
+		let yaml = compact_sequence_block(50_000);
+		let expected_yaml = yaml.clone();
+		// A small stack, so the test cannot pass on a large test-thread stack.
+		let result = std::thread::Builder::new()
+			.stack_size(256 * 1024)
+			.spawn(move || parse_frontmatter(&format!("---\n{yaml}---\n")))
+			.expect("spawn parser thread")
+			.join()
+			// An overflow aborts the whole test binary rather than reaching here.
+			.expect("parser thread panicked");
+		let lines: Vec<&str> = expected_yaml.split('\n').collect();
+		assert_eq!(result, parse_yaml_lines(&lines));
+		assert_eq!(result.get("b"), Some(&json!("kept")));
+	}
+
+	#[test]
+	fn block_one_level_past_the_depth_limit_falls_back() {
+		let yaml = compact_sequence_block(MAX_YAML_NESTING_DEPTH);
+		let lines: Vec<&str> = yaml.split('\n').collect();
+		assert_eq!(parse_frontmatter_raw_yaml(&yaml), parse_yaml_lines(&lines));
+	}
+
+	#[test]
+	fn block_nested_exactly_at_the_depth_limit_parses_through_yaml() {
+		// Root map plus 127 sequences is 128 open collections.
+		let levels = MAX_YAML_NESTING_DEPTH - 1;
+		let fm = parse_frontmatter_raw_yaml(&compact_sequence_block(levels));
+		assert_eq!(fm.get("a"), Some(&nested_wikilink_value(levels)));
+		assert_eq!(fm.get("b"), Some(&json!("kept")));
+	}
+
+	#[test]
+	fn nested_anchors_at_the_depth_limit_share_their_subtrees() {
+		// `a: &a1 [&a2 [ … [&aN x] … ]]`, then one alias to the outermost.
+		let levels = MAX_YAML_NESTING_DEPTH - 1;
+		let mut flow = String::from("x");
+		for i in (1..=levels).rev() {
+			flow = format!("&a{i} [{flow}]");
+		}
+		let yaml = format!("a: {flow}\nb: *a1\n");
+		let mut events = read_events(&yaml)
+			.unwrap()
+			.into_iter()
+			.skip_while(|ev| !matches!(ev, YamlEvent::DocumentStart))
+			.skip(1);
+		let first = events.next().unwrap();
+		let mut anchors = Anchors::default();
+		let Some(YamlNode::Map(entries)) = build_node(first, &mut events, &mut anchors, 0) else {
+			panic!("root is a map");
+		};
+		// Every anchor is stored once and is the very node inside its parent:
+		// registering copies nothing.
+		assert_eq!(anchors.nodes.len(), levels);
+		let mut node = &entries[0].1;
+		for i in 1..=levels {
+			let YamlNode::Shared(shared, size, _) = &node else {
+				panic!("&a{i} is shared");
+			};
+			let (stored, stored_size, _) = &anchors.nodes[&i];
+			assert!(Rc::ptr_eq(shared, stored), "&a{i} is not copied");
+			assert_eq!((*size, *stored_size), (levels - i + 2, levels - i + 2));
+			let YamlNode::Seq(items) = shared.as_ref() else {
+				panic!("&a{i} is a sequence");
+			};
+			node = &items[0];
+		}
+		// The alias still charges the whole subtree to the budget.
+		assert_eq!(anchors.expanded, levels + 1);
+
+		let fm = parse_frontmatter_raw_yaml(&yaml);
+		assert_eq!(fm.get("a"), Some(&nested_wikilink_value(levels)));
+		assert_eq!(fm.get("b"), fm.get("a"));
+	}
+
+	/// Nesting depth of a projected value; a scalar is 0.
+	fn json_depth(value: &Value) -> usize {
+		match value {
+			Value::Array(items) => 1 + items.iter().map(json_depth).max().unwrap_or(0),
+			_ => 0,
+		}
+	}
+
+	#[test]
+	fn alias_chain_cannot_nest_past_the_depth_limit() {
+		// `a0: &a0 x`, then `aI: &aI [[ … *aI-1 … ]]` with 126 brackets: every
+		// line stays within the event depth and the alias budget, but splicing
+		// each alias into the next would project to over 1,600 levels.
+		let brackets = MAX_YAML_NESTING_DEPTH - 2;
+		let mut yaml = String::from("a0: &a0 x\n");
+		for i in 1..=13 {
+			yaml.push_str(&format!(
+				"a{i}: &a{i} {}*a{}{}\n",
+				"[".repeat(brackets),
+				i - 1,
+				"]".repeat(brackets)
+			));
+		}
+		// Half of the 2 MiB tokio gives the `spawn_blocking` threads that scan
+		// the vault, which the unbounded chain overflowed. A 128-level tree
+		// needs more than 256 KiB in the debug profile. An overflow aborts the
+		// whole test binary, which `join` cannot catch, so the run fails.
+		let fm = std::thread::Builder::new()
+			.stack_size(1024 * 1024)
+			.spawn(move || parse_frontmatter_raw_yaml(&yaml))
+			.expect("spawn parser thread")
+			.join()
+			.expect("parser thread panicked");
+		// Root map plus `brackets` sequences around `x`: fits, so it resolves.
+		assert_eq!(fm.get("a1"), Some(&nested_wikilink_value(brackets)));
+		for (key, value) in &fm {
+			// The root map is one level of the limit.
+			assert!(json_depth(value) < MAX_YAML_NESTING_DEPTH, "{key} nests too deep");
+		}
 	}
 }
 

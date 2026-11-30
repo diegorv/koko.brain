@@ -2,7 +2,7 @@
 // Applies the common task filter + groups-by-file rendering; the caller
 // decides which additional predicate (e.g. recency) to combine.
 //
-// Called via: kb.view('_system/queryjs/_shared-open-tasks', { ... })
+// Called via: kb.view('__system/queryjs/_shared-open-tasks', { ... })
 //
 // Expected `input`:
 //   extraFilter:  (page) => boolean — optional, applied in addition to
@@ -15,7 +15,9 @@ const { extraFilter, emptyMessage } = input;
 const hasOpenTasks = p =>
   p.file.tasks.some(t => !t.completed && t.text.trim() !== "");
 
-let query = kb.pages("#to-list").where(hasOpenTasks);
+let query = kb.pages(`"${kb.current().file.folder}"`)
+  .whereTag("to-list")
+  .where(hasOpenTasks);
 if (typeof extraFilter === 'function') {
   query = query.where(extraFilter);
 }

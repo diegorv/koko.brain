@@ -7,7 +7,7 @@ import { sveltekit } from "@sveltejs/kit/vite";
 import adapter from "@sveltejs/adapter-static";
 import { vitePreprocess } from "@sveltejs/vite-plugin-svelte";
 import tailwindcss from "@tailwindcss/vite";
-import { buildLabel, formatBuildInfo, parseReleaseChannel, resolveVersion } from "./src/lib/utils/build-info.js";
+import { buildLabel, changelogBaseCommand, formatBuildInfo, parseChangelog, parseReleaseChannel, resolveVersion } from "./src/lib/utils/build-info.js";
 
 // ─── Build info ──────────────────────────────────────────────────────────────
 
@@ -16,7 +16,7 @@ const pkg = JSON.parse(readFileSync("./package.json", "utf-8"));
 let gitHash = "unknown";
 try { gitHash = execSync("git rev-parse --short HEAD").toString().trim(); } catch {}
 
-// Commits since the stable tag named by package.json; only nightly builds read it.
+// Commits since the stable tag named by package.json; only nightly and preview builds read it.
 let commitCount = "0";
 try { commitCount = execSync(`git rev-list --count ${pkg.version}..HEAD`).toString().trim(); } catch {}
 
@@ -27,6 +27,15 @@ const versionOverride = process.env.KOKO_BUILD_VERSION;
 const versionInputs = { pkgVersion: pkg.version, gitHash, commitCount, channel, versionOverride };
 const buildInfo = formatBuildInfo({ ...versionInputs, buildTime });
 const buildBadge = buildLabel(channel, resolveVersion(versionInputs));
+
+// Commits since the previous release tag, shown in Settings > Update. Needs the
+// tags in the checkout (CI uses fetch-depth: 0); without them the section hides.
+let changelog = null;
+try {
+  const since = execSync(changelogBaseCommand(pkg.version), { stdio: ["ignore", "pipe", "ignore"] }).toString().trim();
+  const log = execSync(`git log --no-merges --format=%h%x09%s ${since}..HEAD`).toString();
+  changelog = { since, commits: parseChangelog(log) };
+} catch {}
 
 // ─── Environment ─────────────────────────────────────────────────────────────
 
@@ -87,6 +96,20 @@ export default defineConfig(async () => ({
     __BUILD_INFO__: JSON.stringify(buildInfo),
     __APP_CHANNEL__: JSON.stringify(channel),
     __BUILD_BADGE__: JSON.stringify(buildBadge),
+    __CHANGELOG__: JSON.stringify(changelog),
+  },
+
+  // Pin the tsconfig instead of letting Vite and rolldown search for one. A
+  // worktree under .claude/worktrees/ otherwise walks past its own tsconfig into
+  // the main checkout's, whose `extends: "$app/tsconfig"` only resolves after that
+  // checkout ran svelte-kit sync; `vite dev` then dies with "Tsconfig not found".
+  // The top-level option covers transforms and files outside `include` (e2e/mocks).
+  // Dep optimizers do not read it; only the SSR one hits the failing lookup, hence
+  // its own entry.
+  // https://github.com/rolldown/rolldown/issues/11086 (fixed in rolldown 1.2.16)
+  tsconfig: "tsconfig.json",
+  ssr: {
+    optimizeDeps: { rolldownOptions: { tsconfig: path.resolve(import.meta.dirname, "tsconfig.json") } },
   },
 
   optimizeDeps: {
@@ -120,7 +143,8 @@ export default defineConfig(async () => ({
   // Tauri-specific options
   clearScreen: false, // prevent Vite from obscuring Rust errors
   server: {
-    port: isPlaywright ? 1421 : 1420,
+    // scripts/e2e.sh picks E2E_PORT per checkout so parallel worktree runs do not collide.
+    port: isPlaywright ? Number(process.env.E2E_PORT ?? 1421) : 1420,
     strictPort: true,
     host: host || false,
     fs: {

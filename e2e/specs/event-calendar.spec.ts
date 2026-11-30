@@ -1,5 +1,5 @@
 import { test, expect, TEST_VAULT_PATH } from '../fixtures/test-vault';
-import { openCommandPalette, pressShortcut } from '../fixtures/helpers';
+import { expectTabActive, openCommandPalette, pressShortcut } from '../fixtures/helpers';
 import type { Page } from '@playwright/test';
 
 const BROKEN = '/test-vault/Events/Broken start.md';
@@ -15,7 +15,7 @@ const EVENT_FILES: Record<string, string> = {
 	[HOLIDAY]: '---\n_type: Event\ndate: 2026-11-12\nall_day: true\n---\n',
 };
 
-/** Sakura's editor colors (`theme.logic.ts`, `SAKURA_THEME`). */
+/** Sakura's editor colors (catalog theme `sakura` in diegorv/koko.brain-themes). */
 const SAKURA = { bg: '#FDF5F5', fg: '#3A2030' };
 
 /** Reads an element's computed background and text colors as sRGB bytes, through a canvas. */
@@ -76,17 +76,16 @@ function contrast(a: number[], b: number[]): number {
 
 test.use({ clockTime: '2026-11-10T10:00:00+01:00', timezoneId: 'Europe/Berlin' });
 
-/** Seeds the event notes and announces them the way Rust does. */
-async function seedEvents(page: Page): Promise<void> {
+/**
+ * Seeds the event notes and announces them as a full rescan, the way Rust does after `scan_vault_v2*`.
+ * @param files - the notes to seed, `EVENT_FILES` by default
+ */
+async function seedEvents(page: Page, files: Record<string, string> = EVENT_FILES): Promise<void> {
 	await page.evaluate(({ files }) => {
-		const e2e = (window as any).__e2e;
+		const e2e = window.__e2e;
 		e2e.fs.populate(files);
-		e2e.events.emit('vault-index-updated', {
-			changed: true,
-			affected: Object.keys(files).filter((p) => !p.endsWith('/')),
-			version: e2e.vaultIndex.version,
-		});
-	}, { files: EVENT_FILES });
+		e2e.events.emit('vault-index-updated', e2e.vaultIndex.rescanResult());
+	}, { files });
 }
 
 /**
@@ -95,7 +94,7 @@ async function seedEvents(page: Page): Promise<void> {
  * keystrokes) from the calendar.
  * @param dailyNote - tab name of the daily note the test clock auto-opens
  */
-async function openCalendar(page: Page, dailyNote = '2026-11-10.md'): Promise<void> {
+async function openCalendar(page: Page, dailyNote = '2026-11-10'): Promise<void> {
 	await expect(page.locator('[role="tab"]', { hasText: dailyNote })).toBeVisible({ timeout: 10_000 });
 	await openCommandPalette(page);
 	await page.locator('input[placeholder*="command"]:visible').first().fill('Toggle Calendar View');
@@ -110,8 +109,8 @@ test.describe('Event calendar', () => {
 	test('the palette opens the Calendar tab with the range header', async ({ vaultPage: page }) => {
 		await openCalendar(page);
 
-		await expect(page.locator('[role="tab"][aria-selected="true"]', { hasText: 'Calendar' })).toBeVisible();
-		await expect(page.locator('[data-calendar-title]')).toHaveText('November, 2026');
+		await expectTabActive(page, 'Calendar');
+		await expect(page.locator('[data-calendar-title]')).toHaveText('November 2026');
 		await expect(page.locator('[data-calendar-subtitle]')).toContainText('Week 46');
 		await expect(page.getByRole('tablist', { name: 'Calendar view' })).toBeVisible();
 		await expect(page.getByRole('tab', { name: 'Week' })).toHaveAttribute('aria-selected', 'true');
@@ -119,13 +118,13 @@ test.describe('Event calendar', () => {
 
 	test('the right sidebar hides while the Calendar tab is active and comes back on a note', async ({ vaultPage: page }) => {
 		const sidebar = page.locator('[data-right-sidebar]');
-		await expect(page.locator('[role="tab"]', { hasText: '2026-11-10.md' })).toBeVisible({ timeout: 10_000 });
+		await expect(page.locator('[role="tab"]', { hasText: '2026-11-10' })).toBeVisible({ timeout: 10_000 });
 		await expect(sidebar).toBeVisible();
 
 		await openCalendar(page);
 		await expect(sidebar).toHaveCount(0);
 
-		await page.locator('[role="tab"]', { hasText: '2026-11-10.md' }).click();
+		await page.locator('[role="tab"]', { hasText: '2026-11-10' }).click();
 		await expect(sidebar).toBeVisible();
 	});
 
@@ -227,18 +226,14 @@ test.describe('Event calendar time grid', () => {
 	test('overlapping events in a narrow pane show the title-only variant', async ({ vaultPage: page }) => {
 		await page.setViewportSize({ width: 900, height: 800 });
 		await page.evaluate(() => {
-			const e2e = (window as any).__e2e;
+			const e2e = window.__e2e;
 			const files: Record<string, string> = {
 				'/test-vault/Events/': '',
 				'/test-vault/Events/Overlap A.md': '---\n_type: Event\ndate: 2026-11-10\nstart: 13:00\nend: 14:00\n---\n',
 				'/test-vault/Events/Overlap B.md': '---\n_type: Event\ndate: 2026-11-10\nstart: 13:00\nend: 14:00\n---\n',
 			};
 			e2e.fs.populate(files);
-			e2e.events.emit('vault-index-updated', {
-				changed: true,
-				affected: Object.keys(files).filter((p) => !p.endsWith('/')),
-				version: e2e.vaultIndex.version,
-			});
+			e2e.events.emit('vault-index-updated', e2e.vaultIndex.rescanResult());
 		});
 		await openCalendar(page);
 
@@ -267,6 +262,24 @@ test.describe('Event calendar month view', () => {
 		await expect(page.locator(`[data-month-cell="2026-11-12"] [data-event-path="${HOLIDAY}"]`)).toHaveText('Holiday');
 		await expect(page.locator('[data-month-cell="2026-11-10"] [data-month-day]')).toHaveAttribute('data-today', 'true');
 	});
+
+	test('a busy day keeps its "+N more" inside the cell', async ({ vaultPage: page }) => {
+		const busy: Record<string, string> = { '/test-vault/Events/': '' };
+		for (let hour = 8; hour < 13; hour++) {
+			const hh = String(hour).padStart(2, '0');
+			busy[`/test-vault/Events/Busy ${hh}.md`] = `---\n_type: Event\ndate: 2026-11-18\nstart: ${hh}:00\nend: ${hh}:30\n---\n`;
+		}
+		await seedEvents(page, busy);
+		await openCalendar(page);
+		await page.getByRole('tab', { name: 'Month' }).click();
+
+		const cell = page.locator('[data-month-cell="2026-11-18"]');
+		const more = cell.locator('[data-month-more]');
+		await expect(more).toBeVisible({ timeout: 10_000 });
+		const cellBox = (await cell.boundingBox())!;
+		const moreBox = (await more.boundingBox())!;
+		expect(moreBox.y + moreBox.height).toBeLessThanOrEqual(cellBox.y + cellBox.height);
+	});
 });
 
 test.describe('Event calendar spans', () => {
@@ -280,13 +293,9 @@ test.describe('Event calendar spans', () => {
 
 	async function seedSpans(page: Page): Promise<void> {
 		await page.evaluate(({ files }) => {
-			const e2e = (window as any).__e2e;
+			const e2e = window.__e2e;
 			e2e.fs.populate(files);
-			e2e.events.emit('vault-index-updated', {
-				changed: true,
-				affected: Object.keys(files).filter((p) => !p.endsWith('/')),
-				version: e2e.vaultIndex.version,
-			});
+			e2e.events.emit('vault-index-updated', e2e.vaultIndex.rescanResult());
 		}, { files: SPAN_FILES });
 	}
 
@@ -295,8 +304,8 @@ test.describe('Event calendar spans', () => {
 		await openCalendar(page);
 
 		const laneChip = (day: string) => page.locator(`[data-all-day-cell="${day}"] [data-event-path="${RETREAT}"]`);
-		await expect(laneChip('2026-11-11')).toHaveText('Retreat', { timeout: 10_000 });
-		await expect(laneChip('2026-11-12')).toHaveText('Retreat');
+		await expect(laneChip('2026-11-11')).toHaveText('Retreat, read-only', { timeout: 10_000 });
+		await expect(laneChip('2026-11-12')).toHaveText('Retreat, read-only');
 		await expect(laneChip('2026-11-10')).toHaveCount(0);
 		await expect(laneChip('2026-11-13')).toHaveCount(0);
 
@@ -313,11 +322,11 @@ test.describe('Event calendar spans', () => {
 
 		await page.getByRole('tab', { name: 'Month' }).click();
 		const monthChip = (day: string, path: string) => page.locator(`[data-month-cell="${day}"] [data-event-path="${path}"]`);
-		await expect(monthChip('2026-11-11', RETREAT)).toHaveText('Retreat');
-		await expect(monthChip('2026-11-12', RETREAT)).toHaveText('Retreat');
+		await expect(monthChip('2026-11-11', RETREAT)).toHaveText('Retreat, read-only');
+		await expect(monthChip('2026-11-12', RETREAT)).toHaveText('Retreat, read-only');
 		await expect(monthChip('2026-11-13', RETREAT)).toHaveCount(0);
-		await expect(monthChip('2026-11-10', LATE)).toHaveText('23:00 Late show');
-		await expect(monthChip('2026-11-11', LATE)).toHaveText('Late show');
+		await expect(monthChip('2026-11-10', LATE)).toHaveText('23:00 Late show, read-only');
+		await expect(monthChip('2026-11-11', LATE)).toHaveText('Late show, read-only');
 	});
 
 	test('a span does not drag: the block stays and the note is unchanged', async ({ vaultPage: page }) => {
@@ -344,13 +353,13 @@ test.describe('Event calendar popover', () => {
 		// A calendar narrower than the viewport, with viewport to its right (the Calendar tab
 		// hides the right sidebar, so cap the calendar instead): against the viewport the card
 		// "fits" on the right, past the calendar's edge.
-		await page.setViewportSize({ width: 1600, height: 800 });
+		await page.setViewportSize({ width: 1700, height: 800 });
 		await page.addStyleTag({ content: '[data-event-calendar] { max-width: 1000px; }' });
 		const saturday = '/test-vault/Events/Saturday.md';
 		await page.evaluate(({ path }) => {
-			const e2e = (window as any).__e2e;
+			const e2e = window.__e2e;
 			e2e.fs.populate({ '/test-vault/Events/': '', [path]: '---\n_type: Event\ndate: 2026-11-14\nstart: 12:00\nend: 13:00\n---\n' });
-			e2e.events.emit('vault-index-updated', { changed: true, affected: [path], version: e2e.vaultIndex.version });
+			e2e.events.emit('vault-index-updated', e2e.vaultIndex.rescanResult());
 		}, { path: saturday });
 		await openCalendar(page);
 
@@ -406,17 +415,17 @@ test.describe('Event calendar popover', () => {
 		await expect(popover).toBeVisible();
 		await expect(popover.locator('[data-popover-title]')).toHaveText('Standup');
 		await expect(popover.locator('[data-popover-time]')).toHaveText('09:00 – 10:00 · 1h');
-		await expect(block).toHaveClass(/ring-primary\/70/);
+		await expect(block).toHaveClass(/(^|\s)ring-primary(\s|$)/);
 
 		// A second event's click retargets the open popover, then back to the block.
 		const holiday = page.locator(`[data-all-day-cell] [data-event-path="${HOLIDAY}"]`);
 		await holiday.click();
 		await expect(popover.locator('[data-popover-title]')).toHaveText('Holiday');
-		await expect(holiday).toHaveClass(/ring-primary\/70/);
-		await expect(block).not.toHaveClass(/ring-primary\/70/);
+		await expect(holiday).toHaveClass(/(^|\s)ring-primary(\s|$)/);
+		await expect(block).not.toHaveClass(/(^|\s)ring-primary(\s|$)/);
 		await block.click();
 		await expect(popover.locator('[data-popover-title]')).toHaveText('Standup');
-		await expect(block).toHaveClass(/ring-primary\/70/);
+		await expect(block).toHaveClass(/(^|\s)ring-primary(\s|$)/);
 
 		await popover.getByRole('button', { name: 'Open note' }).click();
 		await expect(page.locator('[role="tab"][aria-selected="true"]')).toContainText('Standup');
@@ -426,7 +435,7 @@ test.describe('Event calendar popover', () => {
 		await expect(page.locator('[data-event-calendar]')).toBeVisible();
 		await expect(block).toBeVisible();
 		await expect(page.locator('[data-event-popover]')).toHaveCount(0);
-		await expect(block).not.toHaveClass(/ring-primary\/70/);
+		await expect(block).not.toHaveClass(/(^|\s)ring-primary(\s|$)/);
 	});
 });
 
@@ -880,7 +889,7 @@ test.describe('Event calendar selected day in a narrow pane', () => {
 
 	test('a selected day at the end of the week scrolls into view', async ({ vaultPage: page }) => {
 		await page.setViewportSize({ width: 900, height: 800 });
-		await openCalendar(page, '2026-11-15.md');
+		await openCalendar(page, '2026-11-15');
 		const grid = page.locator('[data-time-grid]');
 		await expect(grid).toBeVisible();
 
@@ -895,7 +904,7 @@ test.describe('Event calendar now-line on a DST day', () => {
 	test.use({ clockTime: '2026-10-25T10:00:00+01:00', timezoneId: 'Europe/Berlin' });
 
 	test('the fall-back day places 10:00 at 640px, not 704px', async ({ vaultPage: page }) => {
-		await openCalendar(page, '2026-10-25.md');
+		await openCalendar(page, '2026-10-25');
 
 		const line = page.locator('[data-day-column="2026-10-25"] [data-now-line]');
 		await expect(line).toHaveCount(1);

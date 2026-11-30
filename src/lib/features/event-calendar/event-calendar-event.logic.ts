@@ -11,9 +11,9 @@
 
 import type { EventCalendarSettings } from '#lib/core/settings/settings.types.js';
 import type { NoteEntryV2 } from '#lib/types/vault-v2.types.js';
-import type { Property } from '#lib/features/properties/properties.types.js';
+import type { Property } from '#lib/core/frontmatter/properties.types.js';
 import { EVENT_CALENDAR_COLORS } from '#lib/core/settings/settings.logic.js';
-import { extractBody, parseFrontmatterProperties, rebuildContent } from '#lib/features/properties/properties.logic.js';
+import { extractBody, parseFrontmatterProperties, rebuildContent } from '#lib/core/frontmatter/properties.logic.js';
 import { excludeSystemFolder } from '#lib/features/type-definitions/type-sidebar.logic.js';
 import { addDays, formatTime, isValidDayKey, parseTimeStrict } from './event-calendar-dates.logic';
 import type {
@@ -30,7 +30,29 @@ import type {
 
 const MINUTES_PER_DAY = 1440;
 
-/** Keys whose values must not carry a trailing YAML comment (Rust keeps it in the value). */
+/**
+ * Why a read-only event (`EventNote.readOnly`) cannot be moved from the calendar:
+ * the edit form's locked-timing notice and the popover's caption.
+ */
+export const READ_ONLY_TIMING_NOTE = 'This event has an end date or crosses midnight. Change its date and time in the note.';
+
+/**
+ * Keys whose string value must not contain whitespace before `#`.
+ *
+ * yaml-rust2 drops a plain `start: 09:30 # standup` comment, so the rule
+ * only fires for:
+ * - notes whose whole block falls back to the subset parser because
+ *   yaml-rust2 rejected it (`title: foo: bar`, `tags: [a, b`, tabs; see the
+ *   `FRONTMATTER` debug log), which keeps the comment in the value;
+ * - quoted or block scalar values that really contain ` #`
+ *   (`start: "9 #x"`, or a `>-` / `|` value), which Rust keeps verbatim.
+ *
+ * It stays: without it a fallback `date: 2026-11-10 # x` would be a
+ * non-actionable `unscheduled` note and a fallback `event_color: blue # x`
+ * would silently render in the default color. A quoted checked value with
+ * ` #` is never a valid day, time, boolean or color, so flagging it hides
+ * nothing that would render.
+ */
 const COMMENT_CHECKED_KEYS = ['date', 'end_date', 'start', 'end', 'all_day', 'event_color'] as const;
 
 /** Characters a file name cannot contain (mirrors `isValidFileName` in `fs.logic.ts`). */
@@ -52,6 +74,8 @@ export interface EventProjectionOptions {
 	vaultPath: string | null | undefined;
 	/** Vault-relative system/templates folder; blank disables the exclusion. */
 	systemFolder: string;
+	/** Projects archived event notes too, marked `archived`; off, they are only counted. */
+	includeArchived?: boolean;
 }
 
 /** Result of reading one time field. */
@@ -108,8 +132,13 @@ export function parseEventTime(value: unknown): EventTime {
  * @returns `event_title` when it is a non-empty string, else the filename base
  */
 function eventTitle(entry: NoteEntryV2): string {
+	return hasWrittenTitle(entry) ? (entry.frontmatter.event_title as string) : entry.title;
+}
+
+/** Whether the note's title comes from a non-empty string `event_title`. */
+function hasWrittenTitle(entry: NoteEntryV2): boolean {
 	const title = entry.frontmatter.event_title;
-	return typeof title === 'string' && title !== '' ? title : entry.title;
+	return typeof title === 'string' && title !== '';
 }
 
 /**
@@ -187,6 +216,7 @@ export function entryToEvent(entry: NoteEntryV2, defaults: EventDefaults): Entry
 	const event: EventNote = {
 		path: entry.path,
 		title,
+		...(hasWrittenTitle(entry) ? { titled: true } : {}),
 		date,
 		...(span ? { endDate } : {}),
 		start: startMinutes,
@@ -213,8 +243,9 @@ export function isActionableIssue(reason: EventIssueReason): boolean {
  * Projects the vault index onto the calendar (D26 read scope).
  * @param entries - the Rust `VaultIndex` snapshot
  * @param options - defaults, type name, vault path and system folder
- * @returns rendered events, issues and the number of archived events left
- *   out; notes under the system folder are skipped entirely
+ * @returns rendered events, issues and the number of archived event notes
+ *   (left out unless `includeArchived`); notes under the system folder are
+ *   skipped entirely
  */
 export function eventsFromEntries(entries: NoteEntryV2[], options: EventProjectionOptions): EventProjection {
 	const projection: EventProjection = { events: [], issues: [], archivedCount: 0 };
@@ -222,6 +253,10 @@ export function eventsFromEntries(entries: NoteEntryV2[], options: EventProjecti
 		if (!isEventEntry(entry, options.typeName)) continue;
 		if (entry.archived) {
 			projection.archivedCount++;
+			if (!options.includeArchived) continue;
+			// An archived note is shown for reference: its problems do not count toward Needs attention.
+			const { event } = entryToEvent(entry, options.defaults);
+			if (event) projection.events.push({ ...event, archived: true });
 			continue;
 		}
 		const result = entryToEvent(entry, options.defaults);
@@ -330,7 +365,7 @@ export function applyEventDraft(baseContent: string, draft: EventDraft, fileBase
 	const notes = draft.notes.replace(/\n+$/, '');
 	const trimmedBody = templateBody.replace(/^\n+/, '');
 	const body = notes === '' ? templateBody : trimmedBody === '' ? draft.notes : `${notes}\n\n${trimmedBody}`;
-	return rebuildContent(properties, body);
+	return rebuildContent(properties, body, baseContent);
 }
 
 /**
@@ -394,9 +429,17 @@ export function resolveEventTypeName(typeNames: readonly string[], configured: s
 /**
  * Inline style for an event chip.
  * @param color - event color
- * @returns `background` and `color` pointing at the `--event-<c>-*` tokens
+ * @param archived - the event is archived: muted text on the editor surface,
+ *   since muted-foreground holds 4.5:1 there but not on a colored fill, with a
+ *   1px outline in the event's hue. An outline takes no layout space (an
+ *   `@container` block keeps its width) and leaves the box-shadow rings alone.
+ * @returns `background` and `color` pointing at the `--event-<c>-*` tokens,
+ *   or the archived style
  */
-export function eventColorStyle(color: EventColor): string {
+export function eventColorStyle(color: EventColor, archived = false): string {
+	if (archived) {
+		return `background: var(--editor-bg); color: var(--muted-foreground); outline: 1px solid var(--event-${color}-fg); outline-offset: -1px`;
+	}
 	return `background: var(--event-${color}-bg); color: var(--event-${color}-fg)`;
 }
 
@@ -409,8 +452,8 @@ export function eventColorStyle(color: EventColor): string {
  *   place of any snapshot copy. An `update` whose path is not in the
  *   snapshot (the new path of a rename) is appended as an event built from
  *   its state, with an empty snippet, read-only when the state is a span
- *   (`endDate`). Overlaid and
- *   created events carry `pending: true`
+ *   (`endDate`). An `update` that changes the title drops the event's
+ *   `titled`. Overlaid and created events carry `pending: true`
  */
 export function mergePending(snapshot: EventNote[], pending: PendingWrite[]): PendingEventNote[] {
 	const hidden = new Set<string>();
@@ -430,7 +473,14 @@ export function mergePending(snapshot: EventNote[], pending: PendingWrite[]): Pe
 		seen.add(event.path);
 		if (hidden.has(event.path)) continue;
 		const state = updates.get(event.path);
-		merged.push(state ? { ...event, ...state, pending: true } : { ...event, pending: false });
+		if (!state) {
+			merged.push({ ...event, pending: false });
+			continue;
+		}
+		// A calendar title write may add or remove `event_title`; which one is
+		// unknown here, so the merged event carries no `titled`.
+		const { titled: _titled, ...untitled } = event;
+		merged.push({ ...(state.title === event.title ? event : untitled), ...state, pending: true });
 	}
 	for (const [path, state] of updates) {
 		if (seen.has(path) || hidden.has(path)) continue;
@@ -453,9 +503,10 @@ export function mergePending(snapshot: EventNote[], pending: PendingWrite[]): Pe
  *   settled `create` with a version clock likewise (a renamed note is
  *   indexed before its field write), a settled `create` without one (the
  *   one `remapPath` leaves) when its path is present, a settled `delete`
- *   when its path is absent. Any other settled write goes only once
- *   `version >= settledAtVersion + 2`, because the first refresh after a
- *   settle can predate Rust's fire-and-forget index update.
+ *   when its path is absent or, when it has `states`, shows a state outside
+ *   them (a note created on a renamed note's old path). Any other settled
+ *   write goes only once `version >= settledAtVersion + 2`, because the
+ *   first refresh after a settle can predate Rust's fire-and-forget index update.
  */
 export function prunePending(pending: PendingWrite[], snapshot: EventNote[], version: number): PendingWrite[] {
 	const byPath = new Map(snapshot.map((e) => [e.path, e]));
@@ -464,7 +515,7 @@ export function prunePending(pending: PendingWrite[], snapshot: EventNote[], ver
 		const current = byPath.get(write.path);
 		if (write.kind === 'update' && current && sameEventState(eventState(current), write.state)) return false;
 		if (write.kind === 'create' && current && (write.settledAtVersion === undefined || sameEventState(eventState(current), eventState(write.event)))) return false;
-		if (write.kind === 'delete' && !current) return false;
+		if (write.kind === 'delete' && (!current || (write.states && !write.states.some((state) => sameEventState(eventState(current), state))))) return false;
 		return write.settledAtVersion === undefined || version < write.settledAtVersion + 2;
 	});
 }

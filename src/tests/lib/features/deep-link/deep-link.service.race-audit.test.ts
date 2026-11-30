@@ -40,6 +40,9 @@ vi.mock('#lib/utils/debug.js', () => ({
 vi.mock('#lib/core/editor/editor.service.js', () => ({
 	openFileInEditor: vi.fn(() => Promise.resolve()),
 	syncExternalContentToEditor: vi.fn(),
+	// The dirty-tab pre-save path is covered by deep-link-dirty-buffer.test.ts.
+	saveFileByPath: vi.fn(() => Promise.resolve(true)),
+	saveAllDirtyTabs: vi.fn(() => Promise.resolve([])),
 }));
 
 vi.mock('#lib/core/note-creator/note-creator.service.js', () => ({
@@ -55,11 +58,12 @@ vi.mock('#lib/plugins/periodic-notes/periodic-notes.service.js', () => ({
 // buildPeriodicNotePath, so no mock is needed.
 
 vi.mock('#lib/core/filesystem/fs.service.js', () => ({
-	refreshTree: vi.fn(() => Promise.resolve()),
+	addToTree: vi.fn(),
 }));
 
 vi.mock('#lib/core/editor/editor.hooks.js', () => ({
 	markRecentSave: vi.fn(),
+	notifyNoteCreated: vi.fn(),
 	notifyAfterSave: vi.fn(),
 }));
 

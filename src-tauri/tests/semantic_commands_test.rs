@@ -1,14 +1,22 @@
+// `TEST_LOCK` serializes tests over the process-global database and is held
+// across `.await` on purpose; each `#[tokio::test]` owns its runtime, so the
+// guard cannot block another task on the same executor.
+#![allow(clippy::await_holding_lock)]
+
 use kokobrain_lib::commands::semantic::{
+	build_semantic_index_inner, download_reranker_model_inner, download_semantic_model_inner,
 	check_and_update_model_hash, cleanup_orphaned_chunks, clear_changed_files_without_chunks,
-	compute_model_hash, deserialize_embedding, get_semantic_file_status, init_semantic_search, get_semantic_stats,
+	compute_model_hash, embedder_unload_generation, get_semantic_file_status, init_semantic_search, get_semantic_stats,
 	is_reranker_model_available, is_semantic_model_available, search_cache_label, search_hybrid,
 	remove_semantic_file, search_semantic, shutdown_semantic, update_semantic_file,
 };
 use kokobrain_lib::db;
 use kokobrain_lib::db::semantic_repo;
 use kokobrain_lib::semantic::chunker::{chunk_markdown, ChunkOptions};
+use kokobrain_lib::semantic::embedder::deserialize_embedding;
+use kokobrain_lib::semantic::types::{SemanticPhase, SemanticProgress};
 use std::collections::HashSet;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -124,10 +132,10 @@ fn cleanup_orphaned_chunks_removes_missing_paths() {
 
 	// Only "exists.md" is still in the vault
 	let existing = vec!["exists.md".to_string()];
-	cleanup_orphaned_chunks(&existing).unwrap();
+	assert_eq!(cleanup_orphaned_chunks(&existing).unwrap(), 1, "one source path removed");
 
 	// Verify: "deleted.md" chunks removed, "exists.md" chunks kept
-	let remaining = db::with_db(|conn| semantic_repo::get_distinct_sources(conn)).unwrap();
+	let remaining = db::with_db(semantic_repo::get_distinct_sources).unwrap();
 	assert_eq!(remaining, vec!["exists.md".to_string()], "only existing file should remain");
 
 	db::close_database().unwrap();
@@ -146,9 +154,9 @@ fn cleanup_orphaned_chunks_no_orphans() {
 	.unwrap();
 
 	let existing = vec!["a.md".to_string(), "b.md".to_string()];
-	cleanup_orphaned_chunks(&existing).unwrap();
+	assert_eq!(cleanup_orphaned_chunks(&existing).unwrap(), 0, "nothing removed");
 
-	let count = db::with_db(|conn| semantic_repo::count_chunks(conn)).unwrap();
+	let count = db::with_db(semantic_repo::count_chunks).unwrap();
 	assert_eq!(count, 2, "no chunks should be removed when all paths exist");
 
 	db::close_database().unwrap();
@@ -162,7 +170,7 @@ fn cleanup_orphaned_chunks_empty_index() {
 	let existing = vec!["a.md".to_string()];
 	cleanup_orphaned_chunks(&existing).unwrap();
 
-	let count = db::with_db(|conn| semantic_repo::count_chunks(conn)).unwrap();
+	let count = db::with_db(semantic_repo::count_chunks).unwrap();
 	assert_eq!(count, 0, "should handle empty index gracefully");
 
 	db::close_database().unwrap();
@@ -218,10 +226,10 @@ fn delete_chunk_by_key_removes_single_chunk() {
 
 	db::with_db(|conn| semantic_repo::delete_chunk_by_key(conn, "k1")).unwrap();
 
-	let count = db::with_db(|conn| semantic_repo::count_chunks(conn)).unwrap();
+	let count = db::with_db(semantic_repo::count_chunks).unwrap();
 	assert_eq!(count, 1, "only one chunk should remain after deleting by key");
 
-	let remaining = db::with_db(|conn| semantic_repo::load_all_embeddings(conn)).unwrap();
+	let remaining = db::with_db(semantic_repo::load_all_embeddings).unwrap();
 	assert_eq!(remaining[0].key, "k2", "the remaining chunk should be k2");
 
 	db::close_database().unwrap();
@@ -254,14 +262,14 @@ fn atomic_delete_insert_preserves_unprocessed_files() {
 	// Simulate batch 2 "failing" (never runs) — files B and C should keep old chunks
 
 	// Verify: file A has new chunk, files B and C still have old chunks
-	let sources = db::with_db(|conn| semantic_repo::get_distinct_sources(conn)).unwrap();
+	let sources = db::with_db(semantic_repo::get_distinct_sources).unwrap();
 	assert_eq!(sources.len(), 3, "all three files should still have chunks");
 
-	let count = db::with_db(|conn| semantic_repo::count_chunks(conn)).unwrap();
+	let count = db::with_db(semantic_repo::count_chunks).unwrap();
 	assert_eq!(count, 3, "should have 3 chunks total (1 new for A, 1 old each for B and C)");
 
 	// Verify file A's chunk was replaced (not duplicated)
-	let all = db::with_db(|conn| semantic_repo::load_all_embeddings(conn)).unwrap();
+	let all = db::with_db(semantic_repo::load_all_embeddings).unwrap();
 	let a_chunks: Vec<_> = all.iter().filter(|c| c.source_path == "a.md").collect();
 	assert_eq!(a_chunks.len(), 1, "file A should have exactly 1 chunk after replace");
 	assert_eq!(a_chunks[0].content, "new text a", "file A should have the new content");
@@ -290,10 +298,10 @@ fn atomic_delete_insert_rolls_back_on_failure() {
 	assert!(result.is_err(), "transaction should fail");
 
 	// Old chunk should still exist (rollback)
-	let count = db::with_db(|conn| semantic_repo::count_chunks(conn)).unwrap();
+	let count = db::with_db(semantic_repo::count_chunks).unwrap();
 	assert_eq!(count, 1, "old chunk should be preserved after rollback");
 
-	let all = db::with_db(|conn| semantic_repo::load_all_embeddings(conn)).unwrap();
+	let all = db::with_db(semantic_repo::load_all_embeddings).unwrap();
 	assert_eq!(all[0].content, "old text", "original content should be intact");
 
 	db::close_database().unwrap();
@@ -376,7 +384,7 @@ fn cleanup_orphaned_chunks_all_entries_orphaned() {
 
 	cleanup_orphaned_chunks(&[]).unwrap();
 
-	let count = db::with_db(|conn| semantic_repo::count_chunks(conn)).unwrap();
+	let count = db::with_db(semantic_repo::count_chunks).unwrap();
 	assert_eq!(count, 0, "all chunks should be removed when no paths exist");
 
 	db::close_database().unwrap();
@@ -409,12 +417,12 @@ fn clear_changed_files_without_chunks_drops_stale_and_persists_mtime() {
 
 	// Stale chunks for the emptied file are gone; the file that produced
 	// chunks is untouched. (Pre-fix the emptied file's chunks lingered.)
-	let sources = db::with_db(|conn| semantic_repo::get_distinct_sources(conn)).unwrap();
+	let sources = db::with_db(semantic_repo::get_distinct_sources).unwrap();
 	assert_eq!(sources, vec!["kept.md".to_string()]);
 
 	// The emptied file's mtime advanced to the new value, so it will NOT be
 	// re-read on every future build. (Pre-fix it stayed at 100 forever.)
-	let mtimes = db::with_db(|conn| semantic_repo::get_stored_mtimes(conn)).unwrap();
+	let mtimes = db::with_db(semantic_repo::get_stored_mtimes).unwrap();
 	assert_eq!(mtimes.get("emptied.md"), Some(&999));
 
 	db::close_database().unwrap();
@@ -438,7 +446,7 @@ fn clear_changed_files_without_chunks_noop_when_all_produced_chunks() {
 	let cleared = clear_changed_files_without_chunks(&changed, &chunked).unwrap();
 	assert!(cleared.is_empty(), "nothing to clear when every changed file produced chunks");
 
-	let count = db::with_db(|conn| semantic_repo::count_chunks(conn)).unwrap();
+	let count = db::with_db(semantic_repo::count_chunks).unwrap();
 	assert_eq!(count, 1, "existing chunks must be left untouched");
 
 	db::close_database().unwrap();
@@ -499,12 +507,12 @@ fn model_availability_commands_report_false_for_vault_without_models() {
 
 // --- get_semantic_file_status ---
 
-#[test]
-fn get_semantic_file_status_unindexed_file_reports_zero_chunks() {
+#[tokio::test]
+async fn get_semantic_file_status_unindexed_file_reports_zero_chunks() {
 	let _guard = TEST_LOCK.lock().unwrap();
 	let _tmp = setup();
 
-	let status = get_semantic_file_status("never-indexed.md".to_string()).unwrap();
+	let status = get_semantic_file_status("never-indexed.md".to_string()).await.unwrap();
 	assert_eq!(status.chunk_count, 0);
 	assert!(status.last_embedded_at.is_none());
 	assert!(!status.model_loaded, "no model was ever initialized in tests");
@@ -512,8 +520,8 @@ fn get_semantic_file_status_unindexed_file_reports_zero_chunks() {
 	db::close_database().unwrap();
 }
 
-#[test]
-fn get_semantic_file_status_indexed_file_reports_count_and_timestamp() {
+#[tokio::test]
+async fn get_semantic_file_status_indexed_file_reports_count_and_timestamp() {
 	let _guard = TEST_LOCK.lock().unwrap();
 	let _tmp = setup();
 
@@ -525,7 +533,7 @@ fn get_semantic_file_status_indexed_file_reports_count_and_timestamp() {
 	})
 	.unwrap();
 
-	let status = get_semantic_file_status("note.md".to_string()).unwrap();
+	let status = get_semantic_file_status("note.md".to_string()).await.unwrap();
 	assert_eq!(status.chunk_count, 2, "only the requested path's chunks count");
 	assert_eq!(
 		status.last_embedded_at,
@@ -536,12 +544,12 @@ fn get_semantic_file_status_indexed_file_reports_count_and_timestamp() {
 	db::close_database().unwrap();
 }
 
-#[test]
-fn get_semantic_file_status_errors_when_database_closed() {
+#[tokio::test]
+async fn get_semantic_file_status_errors_when_database_closed() {
 	let _guard = TEST_LOCK.lock().unwrap();
 	let _ = db::close_database();
 
-	let result = get_semantic_file_status("any.md".to_string());
+	let result = get_semantic_file_status("any.md".to_string()).await;
 	assert!(result.is_err(), "must propagate the closed-database error");
 }
 
@@ -569,11 +577,11 @@ async fn update_semantic_file_empty_content_deletes_stale_chunks_and_persists_mt
 		.unwrap();
 
 	// Stale chunks gone; unrelated file untouched.
-	let sources = db::with_db(|conn| semantic_repo::get_distinct_sources(conn)).unwrap();
+	let sources = db::with_db(semantic_repo::get_distinct_sources).unwrap();
 	assert_eq!(sources, vec!["other.md".to_string()]);
 
 	// mtime persisted so build_semantic_index won't re-read this file.
-	let mtimes = db::with_db(|conn| semantic_repo::get_stored_mtimes(conn)).unwrap();
+	let mtimes = db::with_db(semantic_repo::get_stored_mtimes).unwrap();
 	assert!(
 		mtimes.get("note.md").copied().unwrap_or(-1) > 0,
 		"mtime must be recorded for the emptied file"
@@ -623,7 +631,7 @@ async fn update_semantic_file_unchanged_hashes_skip_embedding_entirely() {
 		.unwrap();
 
 	// Chunks are untouched (same count, same keys, same embeddings).
-	let all = db::with_db(|conn| semantic_repo::load_all_embeddings(conn)).unwrap();
+	let all = db::with_db(semantic_repo::load_all_embeddings).unwrap();
 	assert_eq!(all.len(), chunks.len(), "no chunk may be added or deleted");
 	for row in &all {
 		assert_eq!(
@@ -633,8 +641,73 @@ async fn update_semantic_file_unchanged_hashes_skip_embedding_entirely() {
 	}
 
 	// mtime persisted even on the skip path.
-	let mtimes = db::with_db(|conn| semantic_repo::get_stored_mtimes(conn)).unwrap();
+	let mtimes = db::with_db(semantic_repo::get_stored_mtimes).unwrap();
 	assert!(mtimes.contains_key("note.md"));
+
+	db::close_database().unwrap();
+}
+
+#[tokio::test]
+async fn update_semantic_file_reuses_vectors_of_re_keyed_chunks_without_embedding() {
+	let _guard = TEST_LOCK.lock().unwrap();
+	let tmp = setup();
+	let vault = tmp.path().to_string_lossy().to_string();
+
+	let old_content = "# Heading\n\nA body paragraph that is comfortably longer than the fifty character minimum chunk size.\n\n## Second\n\nAnother paragraph long enough to clear the minimum chunk size threshold easily.\n";
+	// A blank line on top shifts every line_start, so every key changes
+	// while every chunk's text (and content_hash) stays the same.
+	let new_content = format!("\n{old_content}");
+	std::fs::write(tmp.path().join("note.md"), &new_content).unwrap();
+
+	let old_chunks = chunk_markdown("note.md", old_content, &ChunkOptions::default());
+	let new_chunks = chunk_markdown("note.md", &new_content, &ChunkOptions::default());
+	assert_eq!(old_chunks.len(), 2, "fixture must produce two chunks");
+	let old_keys: HashSet<&str> = old_chunks.iter().map(|c| c.key.as_str()).collect();
+	assert!(new_chunks.iter().all(|c| !old_keys.contains(c.key.as_str())), "every key must change");
+	let old_hashes: Vec<&str> = old_chunks.iter().map(|c| c.content_hash.as_str()).collect();
+	let new_hashes: Vec<&str> = new_chunks.iter().map(|c| c.content_hash.as_str()).collect();
+	assert_eq!(old_hashes, new_hashes, "no chunk's text changed");
+
+	db::with_db(|conn| {
+		for (i, c) in old_chunks.iter().enumerate() {
+			semantic_repo::insert_chunk(
+				conn,
+				&c.key,
+				&c.source_path,
+				&c.content,
+				c.heading.as_deref(),
+				&c.parent_headings,
+				c.line_start as i64,
+				c.line_end as i64,
+				&c.content_hash,
+				format!("prior-embedding-{i}").as_bytes(),
+				1000 + i as i64,
+			)?;
+		}
+		Ok(())
+	})
+	.unwrap();
+
+	// No model is loaded or loadable: an embed attempt would Err.
+	update_semantic_file("note.md".to_string(), new_content.clone(), vault)
+		.await
+		.unwrap();
+
+	let mut all = db::with_db(semantic_repo::load_all_embeddings).unwrap();
+	all.sort_by_key(|r| r.line_start);
+	let rows: Vec<(&str, &[u8], i64)> =
+		all.iter().map(|r| (r.key.as_str(), r.embedding_bytes.as_slice(), r.line_start)).collect();
+	let expected: Vec<(&str, &[u8], i64)> = new_chunks
+		.iter()
+		.zip([b"prior-embedding-0".as_slice(), b"prior-embedding-1".as_slice()])
+		.map(|(c, bytes)| (c.key.as_str(), bytes, c.line_start as i64))
+		.collect();
+	assert_eq!(rows, expected, "rows move to the new keys and lines with their stored vectors");
+
+	// Re-keyed rows keep the source row's embedded_at (no inference ran).
+	let status = get_semantic_file_status("note.md".to_string()).await.unwrap();
+	assert_eq!(status.chunk_count, 2);
+	assert_eq!(status.last_embedded_at, Some(1001));
 
 	db::close_database().unwrap();
 }
@@ -690,7 +763,7 @@ async fn update_semantic_file_deletes_removed_chunks_without_needing_embedder() 
 		.await
 		.unwrap();
 
-	let all = db::with_db(|conn| semantic_repo::load_all_embeddings(conn)).unwrap();
+	let all = db::with_db(semantic_repo::load_all_embeddings).unwrap();
 	assert_eq!(all.len(), chunks.len(), "exactly the stale chunk must be deleted");
 	assert!(
 		all.iter().all(|r| r.key != "note.md#deleted-section-99"),
@@ -772,16 +845,16 @@ async fn remove_semantic_file_drops_chunks_and_mtime_leaving_siblings_intact() {
 
 	remove_semantic_file("gone.md".to_string()).await.unwrap();
 
-	let sources = db::with_db(|conn| semantic_repo::get_distinct_sources(conn)).unwrap();
+	let sources = db::with_db(semantic_repo::get_distinct_sources).unwrap();
 	assert_eq!(sources, vec!["keep.md".to_string()], "only the removed path loses its chunks");
 
-	let total = db::with_db(|conn| semantic_repo::count_chunks(conn)).unwrap();
+	let total = db::with_db(semantic_repo::count_chunks).unwrap();
 	assert_eq!(total, 2, "both of the sibling's rows survive, not just one");
 	let keep_hashes =
 		db::with_db(|conn| semantic_repo::get_chunk_hashes_for_path(conn, "keep.md")).unwrap();
 	assert_eq!(keep_hashes.len(), 2, "the sibling keeps every chunk row it had");
 
-	let mtimes = db::with_db(|conn| semantic_repo::get_stored_mtimes(conn)).unwrap();
+	let mtimes = db::with_db(semantic_repo::get_stored_mtimes).unwrap();
 	assert!(!mtimes.contains_key("gone.md"), "mtime key must be dropped with the chunks");
 	assert_eq!(mtimes["keep.md"], 222, "sibling mtime survives");
 
@@ -801,9 +874,9 @@ async fn remove_semantic_file_for_an_unindexed_path_succeeds_without_touching_th
 
 	remove_semantic_file("never-indexed.md".to_string()).await.unwrap();
 
-	let sources = db::with_db(|conn| semantic_repo::get_distinct_sources(conn)).unwrap();
+	let sources = db::with_db(semantic_repo::get_distinct_sources).unwrap();
 	assert_eq!(sources, vec!["keep.md".to_string()]);
-	let mtimes = db::with_db(|conn| semantic_repo::get_stored_mtimes(conn)).unwrap();
+	let mtimes = db::with_db(semantic_repo::get_stored_mtimes).unwrap();
 	assert_eq!(mtimes["keep.md"], 222);
 
 	db::close_database().unwrap();
@@ -881,4 +954,213 @@ fn search_cache_label_is_int8_unless_the_eval_baseline_is_requested() {
 		Some(value) => std::env::set_var("KOKO_SEARCH_CACHE", value),
 		None => std::env::remove_var("KOKO_SEARCH_CACHE"),
 	}
+}
+
+// --- progress-callback seam (build and downloads without an AppHandle) ---
+
+/// Returns a callback that records every progress update, and the shared log it writes to.
+fn recorder() -> (impl Fn(SemanticProgress) + Send + Sync, Arc<Mutex<Vec<SemanticProgress>>>) {
+	let log = Arc::new(Mutex::new(Vec::new()));
+	let sink = Arc::clone(&log);
+	(move |p: SemanticProgress| sink.lock().unwrap().push(p), log)
+}
+
+#[tokio::test]
+async fn build_semantic_index_inner_on_empty_vault_returns_stats_and_reports_nothing() {
+	let _guard = TEST_LOCK.lock().unwrap();
+	let tmp = setup();
+	let vault = tmp.path().to_string_lossy().to_string();
+	let (on_progress, log) = recorder();
+
+	let stats = build_semantic_index_inner(vault, on_progress).await.unwrap();
+
+	let expected = get_semantic_stats().unwrap();
+	assert_eq!(stats.total_chunks, expected.total_chunks);
+	assert_eq!(stats.total_sources, expected.total_sources);
+	assert_eq!(stats.model_loaded, expected.model_loaded);
+	assert_eq!(stats.total_chunks, 0);
+	assert_eq!(stats.total_sources, 0);
+	assert!(!stats.model_loaded, "no model in the temp vault");
+	assert!(log.lock().unwrap().is_empty(), "nothing changed, so no phase is reported");
+
+	db::close_database().unwrap();
+}
+
+#[tokio::test]
+async fn build_semantic_index_inner_without_model_reports_chunking_then_fails_to_embed() {
+	let _guard = TEST_LOCK.lock().unwrap();
+	let tmp = setup();
+	std::fs::write(
+		tmp.path().join("note.md"),
+		"# Stoicism\n\nA long enough paragraph about daily journaling to pass the minimum chunk size.\n",
+	)
+	.unwrap();
+	let vault = tmp.path().to_string_lossy().to_string();
+	let (on_progress, log) = recorder();
+
+	let result = build_semantic_index_inner(vault, on_progress).await;
+
+	assert_eq!(result.err().as_deref(), Some("Embedder not initialized"));
+	let events = log.lock().unwrap();
+	let phases: Vec<SemanticPhase> = events.iter().map(|p| p.phase).collect();
+	assert_eq!(phases, vec![SemanticPhase::Chunking], "chunking arrives; embedding never starts");
+	assert_eq!((events[0].current, events[0].total), (1, 1));
+	assert_eq!(events[0].message, "Chunked 1 files");
+	assert_eq!(get_semantic_stats().unwrap().total_chunks, 0, "a failed embed stores nothing");
+
+	db::close_database().unwrap();
+}
+
+#[tokio::test]
+async fn build_semantic_index_inner_with_no_changes_arms_the_idle_unload() {
+	let _guard = TEST_LOCK.lock().unwrap();
+	let tmp = setup();
+	let note = tmp.path().join("note.md");
+	std::fs::write(
+		&note,
+		"# Stoicism\n\nA long enough paragraph about daily journaling to pass the minimum chunk size.\n",
+	)
+	.unwrap();
+	// Store the note's real mtime (seconds, as the build reads it), so the
+	// build sees every file unchanged and takes the no-change branch.
+	let mtime = std::fs::metadata(&note)
+		.unwrap()
+		.modified()
+		.unwrap()
+		.duration_since(std::time::UNIX_EPOCH)
+		.unwrap()
+		.as_secs() as i64;
+	db::with_db(|conn| semantic_repo::upsert_mtimes(conn, &[("note.md".to_string(), mtime)])).unwrap();
+	let vault = tmp.path().to_string_lossy().to_string();
+	let (on_progress, log) = recorder();
+
+	let before = embedder_unload_generation();
+	build_semantic_index_inner(vault, on_progress).await.unwrap();
+
+	assert!(log.lock().unwrap().is_empty(), "no-change build reports no phase");
+	assert!(
+		embedder_unload_generation() > before,
+		"a no-change build must schedule the embedder's idle unload"
+	);
+
+	db::close_database().unwrap();
+}
+
+/// A `.view` fixture long enough to clear `min_chunk_chars` (50), so a build
+/// that walked it would chunk it and need the embedder.
+const VIEW_YAML: &str = "name: Reading list\nfilters:\n  - property: status\n    operator: equals\n    value: reading\nsort:\n  - property: updated\n    direction: desc\n";
+
+/// Seconds-since-epoch mtime of `path`, as the semantic build reads it.
+fn mtime_secs(path: &std::path::Path) -> i64 {
+	std::fs::metadata(path)
+		.unwrap()
+		.modified()
+		.unwrap()
+		.duration_since(std::time::UNIX_EPOCH)
+		.unwrap()
+		.as_secs() as i64
+}
+
+#[tokio::test]
+async fn build_semantic_index_inner_no_change_branch_drops_view_rows_and_keeps_notes() {
+	let _guard = TEST_LOCK.lock().unwrap();
+	let tmp = setup();
+	let note = tmp.path().join("note.md");
+	std::fs::write(
+		&note,
+		"# Stoicism\n\nA long enough paragraph about daily journaling to pass the minimum chunk size.\n",
+	)
+	.unwrap();
+	let view = tmp.path().join("reading.view");
+	std::fs::write(&view, VIEW_YAML).unwrap();
+	// Rows an earlier build left for both, at their real mtimes, so the walk
+	// alone decides whether the view survives.
+	let (note_mtime, view_mtime) = (mtime_secs(&note), mtime_secs(&view));
+	db::with_db(|conn| {
+		semantic_repo::insert_chunk(conn, "note.md#stoicism-0", "note.md", "text", None, &[], 0, 3, "h1", b"emb", 1)?;
+		semantic_repo::insert_chunk(conn, "reading.view#0", "reading.view", "yaml", None, &[], 0, 8, "h2", b"emb", 1)?;
+		semantic_repo::upsert_mtimes(
+			conn,
+			&[("note.md".to_string(), note_mtime), ("reading.view".to_string(), view_mtime)],
+		)
+	})
+	.unwrap();
+	let vault = tmp.path().to_string_lossy().to_string();
+	let (on_progress, log) = recorder();
+
+	let stats = build_semantic_index_inner(vault, on_progress).await.unwrap();
+
+	assert!(log.lock().unwrap().is_empty(), "the no-change branch reports no phase");
+	assert_eq!(db::with_db(semantic_repo::get_distinct_sources).unwrap(), vec!["note.md".to_string()]);
+	let mut mtime_keys: Vec<String> =
+		db::with_db(semantic_repo::get_stored_mtimes).unwrap().into_keys().collect();
+	mtime_keys.sort();
+	assert_eq!(mtime_keys, vec!["note.md".to_string()]);
+	assert_eq!((stats.total_chunks, stats.total_sources), (1, 1));
+
+	db::close_database().unwrap();
+}
+
+#[tokio::test]
+async fn build_semantic_index_inner_with_only_a_view_on_disk_embeds_nothing() {
+	let _guard = TEST_LOCK.lock().unwrap();
+	let tmp = setup();
+	std::fs::write(tmp.path().join("reading.view"), VIEW_YAML).unwrap();
+	let vault = tmp.path().to_string_lossy().to_string();
+	let (on_progress, log) = recorder();
+
+	let stats = build_semantic_index_inner(vault, on_progress).await.unwrap();
+
+	assert_eq!((stats.total_chunks, stats.total_sources), (0, 0));
+	assert!(log.lock().unwrap().is_empty(), "nothing to chunk, so no phase is reported");
+
+	db::close_database().unwrap();
+}
+
+/// Writes the files `ModelManager::is_model_available` checks for under `.kokobrain/models/<name>/`.
+fn fake_model(vault: &std::path::Path, name: &str) {
+	let dir = vault.join(".kokobrain").join("models").join(name);
+	std::fs::create_dir_all(&dir).unwrap();
+	std::fs::write(dir.join("model.onnx"), b"fake").unwrap();
+	std::fs::write(dir.join("tokenizer.json"), b"{}").unwrap();
+}
+
+#[tokio::test]
+async fn download_semantic_model_inner_skips_download_when_model_present() {
+	let tmp = TempDir::new().unwrap();
+	fake_model(tmp.path(), "bge-m3");
+	let (on_progress, log) = recorder();
+
+	let result = download_semantic_model_inner(tmp.path().to_string_lossy().to_string(), on_progress).await;
+
+	assert_eq!(result, Ok(true));
+	assert!(log.lock().unwrap().is_empty(), "no download, so no progress");
+}
+
+#[tokio::test]
+async fn download_reranker_model_inner_skips_download_when_model_present() {
+	let tmp = TempDir::new().unwrap();
+	fake_model(tmp.path(), "jina-reranker-v2-base-multilingual");
+	let (on_progress, log) = recorder();
+
+	let result = download_reranker_model_inner(tmp.path().to_string_lossy().to_string(), on_progress).await;
+
+	assert_eq!(result, Ok(true));
+	assert!(log.lock().unwrap().is_empty(), "no download, so no progress");
+}
+
+#[test]
+fn semantic_progress_payload_keeps_its_json_keys() {
+	let payload = serde_json::to_value(SemanticProgress {
+		phase: SemanticPhase::Chunking,
+		current: 1,
+		total: 2,
+		message: "Chunked 1 files".to_string(),
+	})
+	.unwrap();
+
+	let mut keys: Vec<&str> = payload.as_object().unwrap().keys().map(String::as_str).collect();
+	keys.sort_unstable();
+	assert_eq!(keys, vec!["current", "message", "phase", "total"]);
+	assert_eq!(payload["phase"], "chunking");
 }

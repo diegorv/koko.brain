@@ -1,29 +1,35 @@
 import { open } from '@tauri-apps/plugin-dialog';
 import { exists } from '@tauri-apps/plugin-fs';
 import { toast } from 'svelte-sonner';
-import { drainEventCalendarWrites } from '#lib/features/event-calendar/event-calendar.service.js';
+import { saveAllDirtyTabs } from '#lib/core/editor/editor.service.js';
 import { error } from '#lib/utils/debug.js';
+import { confirmDiscardFailedSaves } from './exit.service';
 import { vaultStore } from './vault.store.svelte';
+import { drainPendingWrites } from './write-barrier.service';
 
 /**
- * Opens `path` as the vault once every in-flight calendar write has settled.
- * A write to a closed note checks that the vault is unchanged after its file
- * write and skips the index update otherwise, so changing the path first
- * would leave its bytes on disk with no index update in the vault it wrote to.
+ * Opens `path` as the vault once every dirty tab is saved and every write
+ * behind a registered write barrier has settled. Both must finish while
+ * `vaultStore.path` is still the old vault: the file-history and search
+ * after-save observers key the save by `vaultStore.path` (and
+ * `initializeVault` unregisters them before its own save), and a calendar
+ * write to a closed note skips its index update once the vault has changed.
+ * When a save fails, asks before going on: opening the new vault tears down
+ * the editor and drops the unsaved tabs.
  * @param path - absolute path of the vault to open
+ * @returns true when the vault was opened, false when the user cancelled at the discard prompt
  */
-export async function switchVault(path: string): Promise<void> {
-	await drainEventCalendarWrites();
+export async function switchVault(path: string): Promise<boolean> {
+	if (!(await confirmDiscardFailedSaves(await saveAllDirtyTabs(), 'Switch'))) return false;
+	await drainPendingWrites();
 	vaultStore.open(path);
+	return true;
 }
 
 /** Opens a native directory picker and, if the user selects a folder, opens it as a vault */
 export async function openVaultDialog(): Promise<boolean> {
 	const selected = await open({ directory: true, multiple: false });
-	if (selected) {
-		await switchVault(selected);
-		return true;
-	}
+	if (selected) return switchVault(selected);
 	return false;
 }
 
@@ -43,6 +49,5 @@ export async function openRecentVault(path: string): Promise<boolean> {
 	} catch (err) {
 		error('VAULT', 'Failed to check vault path:', err);
 	}
-	await switchVault(path);
-	return true;
+	return switchVault(path);
 }

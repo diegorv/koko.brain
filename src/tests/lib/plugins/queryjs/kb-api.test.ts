@@ -1,17 +1,36 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { KBAPI } from '#lib/plugins/queryjs/kb-api.js';
+import { KBAPI, runQueryjsBlock } from '#lib/plugins/queryjs/kb-api.js';
 import { DataArray } from '#lib/plugins/queryjs/data-array.js';
 import { KBDateTime } from '#lib/plugins/queryjs/kb-datetime.js';
-import type { NoteRecord } from '#lib/features/collection/collection.types.js';
+import type { PropertyIndexRecord } from '#lib/features/collection/collection.types.js';
 import type { NoteEntryV2 } from '#lib/types/vault-v2.types.js';
+import type { KBPage } from '#lib/plugins/queryjs/queryjs.types.js';
+import { openFileInEditor } from '#lib/core/editor/editor.service.js';
+import { appendLog } from '#lib/utils/log.service.js';
 import { entryV2 } from '../../../fixtures/vault-entries.fixture';
 
 vi.mock('#lib/core/editor/editor.service.js', () => ({
 	openFileInEditor: vi.fn(),
 }));
 
-function makeRecord(path: string, basename: string, props?: Record<string, unknown>): NoteRecord {
+vi.mock('#lib/utils/log.service.js', () => ({
+	appendLog: vi.fn(),
+}));
+
+const platform = vi.hoisted(() => ({ mac: false }));
+
+vi.mock('#lib/utils/platform.js', async (importOriginal) => {
+	const actual = await importOriginal<typeof import('#lib/utils/platform.js')>();
+	return {
+		...actual,
+		get IS_MAC() {
+			return platform.mac;
+		},
+	};
+});
+
+function makeRecord(path: string, basename: string, props?: Record<string, unknown>): PropertyIndexRecord {
 	const properties = new Map<string, unknown>(Object.entries(props ?? {}));
 	return {
 		path,
@@ -27,9 +46,11 @@ function makeRecord(path: string, basename: string, props?: Record<string, unkno
 }
 
 function createAPI(opts?: {
-	records?: NoteRecord[];
+	records?: PropertyIndexRecord[];
 	entries?: NoteEntryV2[];
 	currentFilePath?: string;
+	propertyIndexVersion?: number;
+	systemFolder?: string;
 }) {
 	const records = opts?.records ?? [
 		makeRecord('/vault/alpha.md', 'alpha', { status: 'active' }),
@@ -37,7 +58,7 @@ function createAPI(opts?: {
 		makeRecord('/vault/sub/gamma.md', 'gamma'),
 	];
 
-	const propertyIndex = new Map<string, NoteRecord>();
+	const propertyIndex = new Map<string, PropertyIndexRecord>();
 	for (const r of records) propertyIndex.set(r.path, r);
 
 	const entries = opts?.entries ?? [
@@ -53,9 +74,23 @@ function createAPI(opts?: {
 		propertyIndex,
 		entries,
 		currentFilePath: opts?.currentFilePath ?? '/vault/alpha.md',
+		propertyIndexVersion: opts?.propertyIndexVersion ?? 0,
 		vaultPath: '/vault',
+		systemFolder: opts?.systemFolder ?? '_system',
 		loadScript: vi.fn().mockResolvedValue('kb.paragraph("loaded")'),
 	});
+}
+
+function defaultEntries(): NoteEntryV2[] {
+	return [
+		entryV2('/vault/alpha.md', { tags: ['journal', 'type/meeting'] }),
+		entryV2('/vault/beta.md', { tags: ['journal'] }),
+		entryV2('/vault/sub/gamma.md', { tags: ['inline-tag'] }),
+	];
+}
+
+function pageBuilds(): number {
+	return vi.mocked(appendLog).mock.calls.filter(([tag, msg]) => tag === 'QJS-PROFILE' && String(msg).startsWith('ensureCache')).length;
 }
 
 describe('KBAPI', () => {
@@ -64,6 +99,106 @@ describe('KBAPI', () => {
 	});
 
 	describe('pages', () => {
+		it('logs the page-cache build once, with the page count and time', () => {
+			const api = createAPI();
+
+			expect(api.pages().length).toBe(3);
+			expect(api.pages().length).toBe(3);
+
+			const lines = vi.mocked(appendLog).mock.calls.filter(([tag]) => tag === 'QJS-PROFILE');
+			expect(lines).toHaveLength(1);
+			expect(lines[0][1]).toMatch(/^ensureCache N=3 \d+\.\dms$/);
+		});
+
+		it('two blocks at the same entries snapshot and index version build the pages once', () => {
+			const entries = defaultEntries();
+			const a = createAPI({ entries, propertyIndexVersion: 7 });
+			const b = createAPI({ entries, propertyIndexVersion: 7, currentFilePath: '/vault/beta.md' });
+
+			expect(a.pages().length).toBe(3);
+			expect(b.pages().length).toBe(3);
+			expect(b.current()?.file.path).toBe('/vault/beta.md');
+			expect(b.page('/vault/alpha.md')).toBe(a.page('/vault/alpha.md'));
+			expect(pageBuilds()).toBe(1);
+		});
+
+		it('rebuilds the pages for a new entries snapshot at the same index version', () => {
+			const a = createAPI({ entries: defaultEntries(), propertyIndexVersion: 7 });
+			a.pages();
+			const b = createAPI({
+				entries: [entryV2('/vault/alpha.md', { tags: ['renamed'] }), ...defaultEntries().slice(1)],
+				propertyIndexVersion: 7,
+			});
+
+			expect(b.page('/vault/alpha.md')?.file.tags).toEqual(['renamed']);
+			expect(pageBuilds()).toBe(2);
+		});
+
+		it('rebuilds the pages after a property index version bump with the same entries', () => {
+			const entries = defaultEntries();
+			const a = createAPI({ entries, propertyIndexVersion: 7 });
+			a.pages();
+			const b = createAPI({
+				entries,
+				propertyIndexVersion: 8,
+				records: [
+					makeRecord('/vault/alpha.md', 'alpha', { status: 'done' }),
+					makeRecord('/vault/beta.md', 'beta', { status: 'draft' }),
+					makeRecord('/vault/sub/gamma.md', 'gamma'),
+				],
+			});
+
+			expect(b.page('/vault/alpha.md')?.status).toBe('done');
+			expect(pageBuilds()).toBe(2);
+		});
+
+		it("one block's sort or mutate on its pages() list leaves another block's list order and length alone", () => {
+			const entries = defaultEntries();
+			const a = createAPI({ entries, propertyIndexVersion: 7 });
+			const b = createAPI({ entries, propertyIndexVersion: 7 });
+			const listA = a.pages();
+			const orderA = listA.map((p) => p.file.path).array();
+
+			const listB = b.pages();
+			listB.sort((p) => p.file.basename, 'desc');
+			listB.mutate((p) => {
+				(p as KBPage & { computed?: number }).computed = 1;
+			});
+			(listB._values as unknown[]).reverse();
+			(listB._values as unknown[]).push({ file: { path: '/vault/extra.md' } });
+
+			expect(listA.map((p) => p.file.path).array()).toEqual(orderA);
+			expect(listA.length).toBe(3);
+			expect(a.pages().map((p) => p.file.path).array()).toEqual(orderA);
+			expect(b.pages().length).toBe(3);
+			expect((a.page('/vault/alpha.md') as KBPage & { computed?: number }).computed).toBe(1);
+			expect(pageBuilds()).toBe(1);
+		});
+
+		it('a block keeps the page set it first got when a block at a newer index state runs in between', () => {
+			const a = createAPI({ entries: defaultEntries(), propertyIndexVersion: 7 });
+			const alphaBefore = a.page('/vault/alpha.md') as KBPage & { computed?: number };
+			alphaBefore.computed = 42;
+
+			const b = createAPI({ entries: defaultEntries(), propertyIndexVersion: 8 });
+			b.pages();
+
+			expect(a.page('/vault/alpha.md')).toBe(alphaBefore);
+			expect(a.pages().array().find((p) => p.file.path === '/vault/alpha.md')).toBe(alphaBefore);
+			expect(alphaBefore.computed).toBe(42);
+			expect(b.page('/vault/alpha.md')).not.toBe(alphaBefore);
+			expect(pageBuilds()).toBe(2);
+		});
+
+		it('resolves a path-style outlink under the vault path before an earlier suffix match', () => {
+			const kb = createAPI({
+				records: [makeRecord('/vault/alpha.md', 'alpha'), makeRecord('/vault/x/b/foo.md', 'foo'), makeRecord('/vault/b/foo.md', 'foo')],
+				entries: [entryV2('/vault/alpha.md', { outgoingLinks: [{ target: 'b/foo.md', alias: null, heading: null, position: 0 }] })],
+			});
+
+			expect(kb.page('/vault/alpha.md')?.file.outlinks.map((l) => l.path)).toEqual(['/vault/b/foo.md']);
+		});
+
 		it('returns all pages as DataArray', () => {
 			const kb = createAPI();
 			const pages = kb.pages();
@@ -88,6 +223,16 @@ describe('KBAPI', () => {
 			const pages = kb.pages('"sub"');
 			expect(pages.length).toBe(1);
 			expect(pages.first()!.file.basename).toBe('gamma');
+		});
+
+		it('scopes a folder source to the vault, not to any folder whose path contains it', () => {
+			const paths = ['/vault/sub/gamma.md', '/vault/old/sub/delta.md', '/vault/subway/eps.md'];
+			const kb = createAPI({
+				records: paths.map((p) => makeRecord(p, p.slice(p.lastIndexOf('/') + 1, -3))),
+				entries: paths.map((p) => entryV2(p)),
+			});
+			expect(kb.pagePaths('"sub"').array()).toEqual(['/vault/sub/gamma.md']);
+			expect(kb.pagePaths('"vault"').array()).toEqual([]);
 		});
 
 		it('returns all when source is empty', () => {
@@ -151,6 +296,87 @@ describe('KBAPI', () => {
 			const fromPages = kb.pages().find((p) => p.file.path === '/vault/beta.md');
 			const fromPage = kb.page('/vault/beta.md');
 			expect(fromPage).toBe(fromPages);
+		});
+	});
+
+	describe('which files are pages', () => {
+		const VIEW = '/vault/x.view';
+		const DEF = '/vault/Project.md';
+		const TEMPLATE = '/vault/_system/template.md';
+		const NOTE = '/vault/note.md';
+		const ARCHIVED = '/vault/old.md';
+		function vault(opts: { systemFolder?: string; entries?: NoteEntryV2[]; currentFilePath?: string } = {}) {
+			return createAPI({
+				records: [
+					makeRecord(VIEW, 'x', { _sidebar_label: 'X' }),
+					makeRecord(DEF, 'Project', { _type: 'Type' }),
+					makeRecord(TEMPLATE, 'template'),
+					makeRecord(NOTE, 'note'),
+					makeRecord(ARCHIVED, 'old', { _archived: true, archived: true }),
+				],
+				entries: opts.entries ?? [
+					entryV2(VIEW, { tags: ['t'] }),
+					entryV2(DEF, { tags: ['t'], isA: 'Type' }),
+					entryV2(TEMPLATE, { tags: ['t'] }),
+					entryV2(NOTE, { tags: ['t'] }),
+					entryV2(ARCHIVED, { tags: ['t'], archived: true }),
+				],
+				systemFolder: opts.systemFolder,
+				currentFilePath: opts.currentFilePath,
+			});
+		}
+
+		it('leaves .view files, type definitions and the system folder out of pages() and pagePaths()', () => {
+			const kb = vault();
+			expect(kb.pagePaths().array()).toEqual([NOTE, ARCHIVED]);
+			expect(kb.pages().map((p) => p.file.path).array()).toEqual([NOTE, ARCHIVED]);
+		});
+
+		it('leaves them out of a tag or folder source too', () => {
+			const kb = vault();
+			expect(kb.pagePaths('#t').array()).toEqual([NOTE, ARCHIVED]);
+			expect(kb.pagePaths('"_system"').array()).toEqual([]);
+		});
+
+		it('keeps archived notes', () => {
+			const archived = vault().pages().where((p) => p.archived === true);
+			expect(archived.map((p) => p.file.path).array()).toEqual([ARCHIVED]);
+		});
+
+		it('keeps the system folder notes when the setting is blank, still without .view files', () => {
+			expect(vault({ systemFolder: '' }).pagePaths().array()).toEqual([TEMPLATE, NOTE, ARCHIVED]);
+			expect(vault({ systemFolder: '  ' }).pagePaths().array()).toEqual([TEMPLATE, NOTE, ARCHIVED]);
+		});
+
+		it('leaves out a .view path that has no entry, by its extension', () => {
+			expect(vault({ entries: [] }).pagePaths().array()).toEqual([DEF, NOTE, ARCHIVED]);
+		});
+
+		it('honours another system folder over the same entries snapshot and index version', () => {
+			const entries = [entryV2(TEMPLATE), entryV2(NOTE), entryV2(ARCHIVED, { archived: true })];
+			expect(vault({ entries }).pagePaths().array()).toEqual([DEF, NOTE, ARCHIVED]);
+			expect(vault({ entries, systemFolder: 'elsewhere' }).pagePaths().array()).toEqual([DEF, TEMPLATE, NOTE, ARCHIVED]);
+		});
+
+		it('page() still finds a .view, a type definition and a system-folder note by path', () => {
+			const kb = vault();
+			expect(kb.page(VIEW)?.file.path).toBe(VIEW);
+			expect(kb.page(DEF)?.file.path).toBe(DEF);
+			expect(kb.page(TEMPLATE)?.file.path).toBe(TEMPLATE);
+		});
+
+		it('current() still returns a page under the system folder', () => {
+			expect(vault({ currentFilePath: TEMPLATE }).current()?.file.path).toBe(TEMPLATE);
+		});
+
+		it('still resolves links to and from a left-out file', () => {
+			const entries = [
+				entryV2(NOTE, { outgoingLinks: [{ target: 'Project', alias: null, heading: null, position: 0 }] }),
+				entryV2(DEF, { isA: 'Type' }),
+			];
+			const kb = vault({ entries });
+			expect(kb.page(NOTE)?.file.outlinks.map((l) => l.path)).toEqual([DEF]);
+			expect(kb.page(DEF)?.file.inlinks.map((l) => l.path)).toEqual([NOTE]);
 		});
 	});
 
@@ -252,7 +478,7 @@ describe('KBAPI', () => {
 			const kb = createAPI();
 			const days = kb.getDaysInRange('2026-02-09', '2026-02-15');
 			expect(days.length).toBe(7);
-			const isos = days.map((d: KBDateTime) => d.toISODate()).array();
+			const isos = days.map((d) => d.toISODate()).array();
 			expect(isos).toEqual([
 				'2026-02-09', '2026-02-10', '2026-02-11', '2026-02-12',
 				'2026-02-13', '2026-02-14', '2026-02-15',
@@ -422,6 +648,15 @@ describe('KBAPI', () => {
 			expect(h2.textContent).toBe('Title');
 		});
 
+		it('header renders KBLink as clickable <a>', () => {
+			const kb = createAPI();
+			const h5 = kb.header(5, { path: '/vault/test.md', display: 'test' });
+			expect(h5.tagName).toBe('H5');
+			const a = h5.querySelector(':scope > a.cm-lp-qjs-link');
+			expect(a).not.toBeNull();
+			expect(a!.textContent).toBe('test');
+		});
+
 		it('span creates <span>', () => {
 			const kb = createAPI();
 			const s = kb.span('inline');
@@ -443,6 +678,28 @@ describe('KBAPI', () => {
 			expect(a).not.toBeNull();
 			expect(a!.textContent).toBe('test');
 			expect(a!.className).toBe('cm-lp-qjs-link');
+		});
+
+		it('KBLink: only a primary click without macOS Ctrl opens the file', () => {
+			const kb = createAPI();
+			const a = kb.list(new DataArray([{ path: '/vault/test.md', display: 'test' }])).querySelector('a')!;
+			const press = (init: MouseEventInit) => {
+				const e = new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0, ...init });
+				a.dispatchEvent(e);
+				return e;
+			};
+			vi.mocked(openFileInEditor).mockClear();
+
+			platform.mac = true;
+			expect(press({ ctrlKey: true }).defaultPrevented).toBe(false);
+			expect(press({ button: 2 }).defaultPrevented).toBe(false);
+			expect(openFileInEditor).not.toHaveBeenCalled();
+
+			platform.mac = false;
+			expect(press({ button: 2 }).defaultPrevented).toBe(false);
+			expect(openFileInEditor).not.toHaveBeenCalled();
+			expect(press({}).defaultPrevented).toBe(true);
+			expect(openFileInEditor).toHaveBeenCalledWith('/vault/test.md');
 		});
 
 		it('renders object with non-string path/display as plain text, not link', () => {
@@ -467,6 +724,45 @@ describe('KBAPI', () => {
 			expect(tds.length).toBe(4);
 		});
 
+		it('table sits alone in a scroll div inside the container', () => {
+			const kb = createAPI();
+			const table = kb.table(['A'], [['row']]);
+			const scroll = table.parentElement!;
+			expect(scroll.className).toBe('cm-lp-table-scroll');
+			expect(scroll.children.length).toBe(1);
+			expect(scroll.parentElement).toBe(kb.container);
+			expect(kb.container.firstElementChild).toBe(scroll);
+		});
+
+		it('table moved by a script leaves an empty scroll div and nothing throws', () => {
+			const kb = createAPI();
+			const elsewhere = document.createElement('div');
+			const table = kb.table(['A'], [['row']]);
+			expect(() => elsewhere.appendChild(table)).not.toThrow();
+			expect(elsewhere.firstElementChild).toBe(table);
+			const scroll = kb.container.firstElementChild as HTMLElement;
+			expect(scroll.className).toBe('cm-lp-table-scroll');
+			expect(scroll.childNodes.length).toBe(0);
+		});
+
+		it('ui.table without paging also returns a table inside the scroll div', () => {
+			const kb = createAPI();
+			const table = kb.ui.table(['A'], [['row']]);
+			expect(table.tagName).toBe('TABLE');
+			expect(table.parentElement!.className).toBe('cm-lp-table-scroll');
+			expect(table.parentElement!.parentElement).toBe(kb.container);
+		});
+
+		it('date and number cells do not wrap; string cells keep wrapping', () => {
+			const kb = createAPI();
+			const table = kb.table(['DateTime', 'Date', 'Number', 'Text'], [
+				[new KBDateTime('2026-11-18'), new Date('2026-11-18T12:00:00Z'), 1234.5, 'two words'],
+			]);
+			const tds = [...table.querySelectorAll('td')];
+			expect(tds.map((td) => td.textContent)).toEqual(['2026-11-18', '2026-11-18', '1234.5', 'two words']);
+			expect(tds.map((td) => td.classList.contains('cm-lp-qjs-nowrap'))).toEqual([true, true, true, false]);
+		});
+
 		it('taskList creates checkbox list', () => {
 			const kb = createAPI();
 			const ul = kb.taskList([
@@ -485,7 +781,7 @@ describe('KBAPI', () => {
 		it('loads and executes external script', async () => {
 			const loadScript = vi.fn().mockResolvedValue('kb.paragraph("from view")');
 			const records = [makeRecord('/vault/test.md', 'test')];
-			const propertyIndex = new Map<string, NoteRecord>();
+			const propertyIndex = new Map<string, PropertyIndexRecord>();
 			for (const r of records) propertyIndex.set(r.path, r);
 			const container = document.createElement('div');
 
@@ -493,8 +789,10 @@ describe('KBAPI', () => {
 				container,
 				propertyIndex,
 				entries: [entryV2('/vault/test.md')],
+				propertyIndexVersion: 0,
 				currentFilePath: '/vault/test.md',
 				vaultPath: '/vault',
+				systemFolder: '_system',
 				loadScript,
 			});
 
@@ -507,7 +805,7 @@ describe('KBAPI', () => {
 			const asyncScript = 'await Promise.resolve(); throw new Error("script failed");';
 			const loadScript = vi.fn().mockResolvedValue(asyncScript);
 			const records = [makeRecord('/vault/test.md', 'test')];
-			const propertyIndex = new Map<string, NoteRecord>();
+			const propertyIndex = new Map<string, PropertyIndexRecord>();
 			for (const r of records) propertyIndex.set(r.path, r);
 
 			const container = document.createElement('div');
@@ -515,8 +813,10 @@ describe('KBAPI', () => {
 				container,
 				propertyIndex,
 				entries: [entryV2('/vault/test.md')],
+				propertyIndexVersion: 0,
 				currentFilePath: '/vault/test.md',
 				vaultPath: '/vault',
+				systemFolder: '_system',
 				loadScript,
 			});
 
@@ -530,7 +830,7 @@ describe('KBAPI', () => {
 			const syncScript = 'throw new Error("sync fail");';
 			const loadScript = vi.fn().mockResolvedValue(syncScript);
 			const records = [makeRecord('/vault/test.md', 'test')];
-			const propertyIndex = new Map<string, NoteRecord>();
+			const propertyIndex = new Map<string, PropertyIndexRecord>();
 			for (const r of records) propertyIndex.set(r.path, r);
 
 			const container = document.createElement('div');
@@ -538,8 +838,10 @@ describe('KBAPI', () => {
 				container,
 				propertyIndex,
 				entries: [entryV2('/vault/test.md')],
+				propertyIndexVersion: 0,
 				currentFilePath: '/vault/test.md',
 				vaultPath: '/vault',
+				systemFolder: '_system',
 				loadScript,
 			});
 
@@ -552,15 +854,17 @@ describe('KBAPI', () => {
 		it('normalizes double slashes in script path', async () => {
 			const loadScript = vi.fn().mockResolvedValue('/* noop */');
 			const records = [makeRecord('/vault/test.md', 'test')];
-			const propertyIndex = new Map<string, NoteRecord>();
+			const propertyIndex = new Map<string, PropertyIndexRecord>();
 			for (const r of records) propertyIndex.set(r.path, r);
 
 			const kb = new KBAPI({
 				container: document.createElement('div'),
 				propertyIndex,
 				entries: [entryV2('/vault/test.md')],
+				propertyIndexVersion: 0,
 				currentFilePath: '/vault/test.md',
 				vaultPath: '/vault',
+				systemFolder: '_system',
 				loadScript,
 			});
 
@@ -572,7 +876,7 @@ describe('KBAPI', () => {
 		it('shows path traversal error inline instead of rejecting', async () => {
 			const loadScript = vi.fn().mockResolvedValue('/* noop */');
 			const records = [makeRecord('/vault/test.md', 'test')];
-			const propertyIndex = new Map<string, NoteRecord>();
+			const propertyIndex = new Map<string, PropertyIndexRecord>();
 			for (const r of records) propertyIndex.set(r.path, r);
 
 			const container = document.createElement('div');
@@ -580,8 +884,10 @@ describe('KBAPI', () => {
 				container,
 				propertyIndex,
 				entries: [entryV2('/vault/test.md')],
+				propertyIndexVersion: 0,
 				currentFilePath: '/vault/test.md',
 				vaultPath: '/vault',
+				systemFolder: '_system',
 				loadScript,
 			});
 
@@ -650,5 +956,42 @@ describe('KBAPI', () => {
 			expect(cell!.children[0].textContent).toBe('tag1');
 			expect(cell!.children[1].textContent).toBe('tag2');
 		});
+	});
+});
+
+describe('runQueryjsBlock', () => {
+	it('runs the block with kb and dv bound to the api', async () => {
+		const kb = createAPI();
+		await runQueryjsBlock(kb, 'kb.paragraph("one"); dv.paragraph(String(kb === dv));');
+		expect(kb.container.textContent).toBe('onetrue');
+	});
+
+	it('waits for a kb.view() written without await before resolving', async () => {
+		const kb = createAPI();
+		await runQueryjsBlock(kb, 'kb.view("scripts/demo")');
+		expect(kb.container.querySelector('p')?.textContent).toBe('loaded');
+	});
+
+	it('lets the block use await at the top level', async () => {
+		const kb = createAPI();
+		await runQueryjsBlock(kb, 'const n = await Promise.resolve(2); kb.paragraph(String(n));');
+		expect(kb.container.textContent).toBe('2');
+	});
+
+	it('rejects with the error the block throws', async () => {
+		const kb = createAPI();
+		await expect(runQueryjsBlock(kb, 'throw new Error("block failed")')).rejects.toThrow('block failed');
+	});
+
+	it('gives the block no input parameter', async () => {
+		const kb = createAPI();
+		await runQueryjsBlock(kb, 'kb.paragraph(typeof input);');
+		expect(kb.container.textContent).toBe('undefined');
+	});
+
+	it('renders nothing for an empty block', async () => {
+		const kb = createAPI();
+		await runQueryjsBlock(kb, '');
+		expect(kb.container.childNodes.length).toBe(0);
 	});
 });

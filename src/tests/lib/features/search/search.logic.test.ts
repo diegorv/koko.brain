@@ -9,6 +9,10 @@ import {
 	matchesPathFilter,
 	getFileName,
 	performSearchOverFiles,
+	matchesIndexTag,
+	performOperatorOnlySearch,
+	isBelowSemanticMinimum,
+	SEMANTIC_MIN_QUERY_CHARS,
 } from '#lib/features/search/search.logic.js';
 
 describe('parseSearchQuery', () => {
@@ -55,6 +59,41 @@ describe('parseSearchQuery', () => {
 		expect(result.text).toBe('');
 		expect(result.tags).toHaveLength(0);
 		expect(result.paths).toHaveLength(0);
+	});
+});
+
+describe('isBelowSemanticMinimum', () => {
+	it('uses the Rust minimum of 3 characters', () => {
+		expect(SEMANTIC_MIN_QUERY_CHARS).toBe(3);
+	});
+
+	it('is below the minimum for an empty or whitespace-only query', () => {
+		expect(isBelowSemanticMinimum('')).toBe(true);
+		expect(isBelowSemanticMinimum('   ')).toBe(true);
+	});
+
+	it('is below the minimum at 2 code points and not at 3', () => {
+		expect(isBelowSemanticMinimum('ab')).toBe(true);
+		expect(isBelowSemanticMinimum('abc')).toBe(false);
+	});
+
+	it('counts code points, not UTF-16 units', () => {
+		// Each emoji is one code point but two UTF-16 units.
+		expect(isBelowSemanticMinimum('\u{1F600}\u{1F600}')).toBe(true);
+		expect(isBelowSemanticMinimum('\u{1F600}\u{1F600}\u{1F600}')).toBe(false);
+	});
+
+	it('ignores surrounding whitespace', () => {
+		expect(isBelowSemanticMinimum('  ab  ')).toBe(true);
+	});
+
+	it('measures the text left after the operators', () => {
+		expect(isBelowSemanticMinimum('tag:work ab')).toBe(true);
+		expect(isBelowSemanticMinimum('tag:work abc')).toBe(false);
+	});
+
+	it('measures the raw query for an operator-only query, as the service sends it', () => {
+		expect(isBelowSemanticMinimum('tag:work')).toBe(false);
 	});
 });
 
@@ -335,6 +374,109 @@ describe('performSearchOverFiles', () => {
 		const query = { text: 'javascript', tags: [], paths: [] };
 		const results = performSearchOverFiles(files, query, '/vault');
 		expect(results.length).toBe(1);
+	});
+});
+
+describe('matchesIndexTag', () => {
+	it('matches an exact tag case-insensitively', () => {
+		expect(matchesIndexTag(['Review'], 'review')).toBe(true);
+		expect(matchesIndexTag(['review'], 'REVIEW')).toBe(true);
+	});
+
+	it('matches a nested tag under the query tag', () => {
+		expect(matchesIndexTag(['project/Alpha'], 'project')).toBe(true);
+	});
+
+	it('does not match a parent tag for a nested query', () => {
+		expect(matchesIndexTag(['project'], 'project/alpha')).toBe(false);
+	});
+
+	it('does not match a sibling tag that only shares a prefix', () => {
+		expect(matchesIndexTag(['security-team'], 'security')).toBe(false);
+		expect(matchesIndexTag(['projects'], 'project')).toBe(false);
+	});
+
+	it('ignores a leading # on the query tag', () => {
+		expect(matchesIndexTag(['review'], '#review')).toBe(true);
+	});
+
+	it('returns false for a note with no tags', () => {
+		expect(matchesIndexTag([], 'review')).toBe(false);
+	});
+});
+
+describe('performOperatorOnlySearch', () => {
+	const entries = [
+		{ path: '/vault/Note B.md', tags: ['programming', 'data'] },
+		{ path: '/vault/Note A.md', tags: ['programming/js'] },
+		{ path: '/vault/daily/2024-01-01.md', tags: ['programming'] },
+		{ path: '/vault/projects/web.md', tags: [] },
+	];
+
+	it('returns the entries carrying the tag, nested tags included, sorted by name', () => {
+		const query = { text: '', tags: ['programming'], paths: [] };
+		const results = performOperatorOnlySearch(entries, query, '/vault');
+		expect(results.map((r) => r.filePath)).toEqual([
+			'/vault/daily/2024-01-01.md',
+			'/vault/Note A.md',
+			'/vault/Note B.md',
+		]);
+		expect(results[0]).toEqual({
+			filePath: '/vault/daily/2024-01-01.md',
+			fileName: '2024-01-01',
+			matches: [],
+			snippets: [],
+		});
+	});
+
+	it('never returns a .view, with a matching tag or path', () => {
+		const withView = [
+			{ path: '/vault/Projects.view', tags: ['programming'] },
+			{ path: '/vault/Projects.md', tags: ['programming'] },
+		];
+		expect(performOperatorOnlySearch(withView, { text: '', tags: ['programming'], paths: [] }, '/vault').map((r) => r.filePath)).toEqual(['/vault/Projects.md']);
+		expect(performOperatorOnlySearch(withView, { text: '', tags: [], paths: ['Projects'] }, '/vault').map((r) => r.filePath)).toEqual(['/vault/Projects.md']);
+	});
+
+	it('a .view does not use up the result cap', () => {
+		const withView = [
+			{ path: '/vault/Projects.view', tags: ['programming'] },
+			{ path: '/vault/Projects.md', tags: ['programming'] },
+		];
+		expect(performOperatorOnlySearch(withView, { text: '', tags: ['programming'], paths: [] }, '/vault', 1).map((r) => r.filePath)).toEqual(['/vault/Projects.md']);
+	});
+
+	it('requires every query tag', () => {
+		const query = { text: '', tags: ['programming', 'data'], paths: [] };
+		const results = performOperatorOnlySearch(entries, query, '/vault');
+		expect(results.map((r) => r.filePath)).toEqual(['/vault/Note B.md']);
+	});
+
+	it('filters by the vault-relative path', () => {
+		const query = { text: '', tags: [], paths: ['daily/'] };
+		const results = performOperatorOnlySearch(entries, query, '/vault');
+		expect(results.map((r) => r.filePath)).toEqual(['/vault/daily/2024-01-01.md']);
+	});
+
+	it('combines path and tag filters', () => {
+		const query = { text: '', tags: ['programming'], paths: ['Note'] };
+		const results = performOperatorOnlySearch(entries, query, '/vault');
+		expect(results.map((r) => r.filePath)).toEqual(['/vault/Note A.md', '/vault/Note B.md']);
+	});
+
+	it('stops at maxResults', () => {
+		const query = { text: '', tags: ['programming'], paths: [] };
+		expect(performOperatorOnlySearch(entries, query, '/vault', 2)).toHaveLength(2);
+	});
+
+	it('returns empty for no entries', () => {
+		const query = { text: '', tags: ['programming'], paths: [] };
+		expect(performOperatorOnlySearch([], query, '/vault')).toEqual([]);
+	});
+
+	it('returns empty when the query has no operators', () => {
+		const query = { text: '', tags: [], paths: [] };
+		expect(performOperatorOnlySearch(entries, query, '/vault')).toEqual([]);
 	});
 });
 

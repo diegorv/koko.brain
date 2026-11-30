@@ -1,14 +1,16 @@
-import { invoke } from '@tauri-apps/api/core';
+import { call } from '#lib/contracts/ipc.js';
 import { fsStore } from './fs.store.svelte';
-import { refreshTree } from './fs.service';
-import { collectFilePathsUnder, getFileName, isMarkdownFile } from './fs.logic';
+import { currentTreeOrder, refreshTree } from './fs.service';
+import { collectFilePathsUnder, findNodeByPath, getFileName, isMarkdownFile, moveTreeNode, PreDeleteSaveError, removeNodeByPath } from './fs.logic';
 import { updateLinksAfterRename, updateTabAfterRenameOrMove } from './link-updater.service';
 import { applyNoteChange } from './note-change.service';
-import { closeTabsForDeletedPath } from '#lib/core/editor/editor.service.js';
+import { closeTabsForDeletedPath, saveFileByPath } from '#lib/core/editor/editor.service.js';
+import { editorStore } from '#lib/core/editor/editor.store.svelte.js';
+import { isTabDirty, isVirtualTab } from '#lib/core/editor/editor.logic.js';
+import type { EditorTab } from '#lib/core/editor/editor.types.js';
 import { vaultStore } from '#lib/core/vault/vault.store.svelte.js';
-import { updateBookmarkPathsAfterMove } from '#lib/features/bookmarks/bookmarks.service.js';
-import { clearViewParseCache } from '#lib/features/type-definitions/view-parse-cache.js';
 import { debug, error } from '#lib/utils/debug.js';
+import { vaultRelativeKey } from '#lib/utils/path.js';
 
 /** One path change: where the item goes, and how the disk move is performed. */
 export interface PathChange {
@@ -44,6 +46,29 @@ export interface PathChangeConsumer {
 	 * @param to - absolute path it landed on, or `null` for a deletion
 	 */
 	pathChanged(from: string, to: string | null): void;
+	/**
+	 * Called once per rename or move, after `applyPathChange` finished every
+	 * step: the link rewrite, the tree re-key, `rename_note`,
+	 * `rename_in_search_index` and the removal sweep. Never for a delete,
+	 * never when `diskOp` failed, and not when the change rejected part way
+	 * (the link rewrite's `get_backlinks_v2` is not caught).
+	 * @param from - absolute path the item left
+	 * @param to - absolute path it landed on
+	 */
+	settled?(from: string, to: string): void;
+}
+
+/**
+ * Saves every non-virtual dirty tab at `path` or under `path + '/'`, in tab
+ * order. Throws `PreDeleteSaveError` on the first failed save.
+ */
+async function saveDirtyTabsUnder(path: string): Promise<void> {
+	const dirty = editorStore.tabs
+		.filter((t) => (t.path === path || t.path.startsWith(path + '/')) && !isVirtualTab(t) && isTabDirty(t))
+		.map((t) => t.path);
+	for (const tabPath of dirty) {
+		if (!(await saveFileByPath(tabPath))) throw new PreDeleteSaveError(tabPath);
+	}
 }
 
 /** Registered path-change consumers, in registration order. */
@@ -51,7 +76,11 @@ const pathChangeConsumers: PathChangeConsumer[] = [];
 
 /**
  * Registers a consumer to follow every path change. Returns an unregister
- * function; `app-lifecycle` calls it during vault teardown.
+ * function. A consumer has one of three lifetimes: vault-lifetime (wired by
+ * `initializeVault`, unregistered in `teardownVault`), app-lifetime (wired
+ * once by `app/boot.ts::registerAppPorts`, never unregistered) or
+ * mod-lifetime (registered by a mod's subscription, unregistered by its
+ * disposer or the mod's unload).
  */
 export function registerPathChangeConsumer(consumer: PathChangeConsumer): () => void {
 	pathChangeConsumers.push(consumer);
@@ -71,7 +100,10 @@ export function registerPathChangeConsumer(consumer: PathChangeConsumer): () => 
  *
  * A thin adapter over the note-change owner's delete branch. The vault root is
  * passed so the FTS5 row and the semantic chunks (+ the `mtime:` key) go with
- * it. The watcher event that follows the disk operation is NOT a substitute:
+ * it. On a rename or move `applyPathChange` has already moved those rows to the
+ * new key (`rename_in_search_index`), so these removals find nothing at the old
+ * one; on a delete they drop the rows. The watcher event that follows the disk
+ * operation is NOT a substitute for either:
  * it is dropped whenever the burst matches `areAllRecentSaves` (a 2 s autosave
  * before the delete leaves a 15 s marker), a folder delete arrives as a single
  * directory rename that the directory-only filter discards, and a burst above
@@ -88,25 +120,33 @@ export function forgetNote(path: string): void {
 
 /**
  * THE one owner of "a note's path changed". Delete, rename and move all route
- * through here so the six path-keyed consumers cannot drift into hand-picked
+ * through here so the path-keyed consumers cannot drift into hand-picked
  * per-operation subsets, and so a FOLDER change reaches its children instead of
  * evicting a single directory key that no index holds.
  *
  * Ordering is the whole point, and it is load-bearing at three places:
- * - `closeTabsForDeletedPath` runs BEFORE `diskOp` so the 2 s auto-save debounce
- *   cannot fire with a stale path during the async gap and recreate the file.
- *   That is why the disk operation arrives as a callback rather than being done
- *   by the caller beforehand.
+ * - On a delete, every dirty tab at or under `from` is saved first (the Trash
+ *   keeps the disk bytes), then `closeTabsForDeletedPath` runs BEFORE `diskOp`
+ *   so the 2 s auto-save debounce cannot fire with a stale path during the
+ *   async gap and recreate the file. That is why the disk operation arrives as
+ *   a callback rather than being done by the caller beforehand. A failed save
+ *   throws `PreDeleteSaveError` before anything is closed; a failed `diskOp`
+ *   re-adds the closed tabs (not their order, focus or view state).
  * - `updateTabAfterRenameOrMove` runs immediately after `diskOp`, before any
  *   further await, so the same debounce writes to the NEW path.
- * - Rust `rename_note` runs BEFORE the per-path removal sweep. Reversed, the
- *   sweep's `remove_note_from_index` would delete the entries the re-key needs
- *   and the children would vanish from the `VaultIndex` instead of following
- *   the folder.
+ * - Rust `rename_note` and `rename_in_search_index` run BEFORE the per-path
+ *   removal sweep. Reversed, the sweep's `remove_note_from_index`,
+ *   `remove_from_search_index` and `remove_semantic_file` would delete the
+ *   entries and search rows the re-keys need, and the children would vanish
+ *   from the `VaultIndex` and from text and semantic search instead of
+ *   following the folder.
  *
- * The child paths are snapshotted from `fsStore.fileTree` BEFORE `diskOp`,
- * because `refreshTree()` below replaces the tree with the post-rename shape
- * in which the old child paths no longer exist.
+ * The child paths and the moved node are snapshotted from `fsStore.fileTree`
+ * BEFORE `diskOp`. The tree drops the old paths after it: a delete removes
+ * the node, a rename or move re-inserts the snapshot at `to` (on the tree as
+ * it is after the link rewrite, so a watcher patch that landed meanwhile is
+ * kept). With no snapshot (the item was not in the tree), the tree is
+ * rescanned instead.
  *
  * Never throws on the index legs: the Rust IPC failures are logged, the
  * consumer fan-out isolates its own failures. `diskOp` rejections propagate:
@@ -117,15 +157,31 @@ export function forgetNote(path: string): void {
 export async function applyPathChange(change: PathChange): Promise<void> {
 	const { from, to, diskOp } = change;
 
-	// Snapshot before the disk op: refreshTree() re-scans into the new shape.
+	// Snapshot before the disk op: the tree loses the old paths after it.
 	const childPaths = change.isDirectory === false
 		? []
 		: collectFilePathsUnder(fsStore.fileTree, from);
+	const movedNode = to === null ? null : findNodeByPath(fsStore.fileTree, from);
 
-	if (to === null) closeTabsForDeletedPath(from);
+	let closedTabs: EditorTab[] = [];
+	if (to === null) {
+		await saveDirtyTabsUnder(from);
+		// No await between the last save and the close: the buffer the Trash
+		// receives is the one just written.
+		closedTabs = closeTabsForDeletedPath(from);
+	}
 
-	await diskOp();
+	try {
+		await diskOp();
+	} catch (err) {
+		// `moveToTrash` throws only before its rename lands, so the notes are
+		// still at their paths, holding the bytes the pre-delete save wrote.
+		for (const tab of closedTabs) editorStore.addTab(tab);
+		throw err;
+	}
 
+	// Removed at once: a deleted item left in the explorer stays clickable and fails to open.
+	if (to === null) fsStore.setFileTree(removeNodeByPath(fsStore.fileTree, from));
 	if (to !== null) updateTabAfterRenameOrMove(from, to);
 	// Synchronous and before the next await, so a consumer is never a step
 	// behind the disk while the link rewrite below runs.
@@ -147,38 +203,56 @@ export async function applyPathChange(change: PathChange): Promise<void> {
 		}
 	}
 
-	await refreshTree();
+	if (to !== null) {
+		// The tree is read here, after the await above, so a watcher patch
+		// that landed during the link rewrite is kept.
+		const vaultPath = vaultStore.path;
+		if (movedNode && vaultPath) {
+			fsStore.setFileTree(moveTreeNode(fsStore.fileTree, from, to, movedNode, currentTreeOrder(vaultPath), Date.now()));
+		} else {
+			await refreshTree();
+		}
+	}
 
 	if (to !== null) {
 		// Re-key the Rust `VaultIndex` for `from` and everything under
 		// `from + '/'`. Awaited so the sweep below cannot race ahead of it.
 		try {
-			await invoke('rename_note', { from, to });
+			await call('rename_note', { from, to });
 		} catch (err) {
 			error('FS', 'rename_note failed:', err);
+		}
+		// Same for the FTS5 rows, the semantic chunks and their `mtime:` keys,
+		// which are vault-relative. Moving them keeps every note findable at its
+		// new path without re-reading or re-embedding it. Skipped, like
+		// `forgetNote`'s search legs, when no key can be derived.
+		const vaultPath = vaultStore.path;
+		const fromKey = vaultPath ? vaultRelativeKey(vaultPath, from) : null;
+		const toKey = vaultPath ? vaultRelativeKey(vaultPath, to) : null;
+		if (fromKey !== null && toKey !== null) {
+			try {
+				await call('rename_in_search_index', { from: fromKey, to: toKey });
+			} catch (err) {
+				error('FS', 'rename_in_search_index failed:', err);
+			}
 		}
 	}
 
 	// Drop the OLD paths from the dedupe map, the registered per-file indexes
-	// and the Rust index. On a rename/move the Rust leg is a no-op by now (the
-	// entries already moved), while the TS leg still evicts the stale keys.
+	// and the Rust index. On a rename/move the Rust legs are no-ops by now (the
+	// entries and search rows already moved), while the TS leg still evicts the
+	// stale keys.
 	for (const path of [from, ...childPaths]) {
 		forgetNote(path);
-		// Drop the parsed `.view` definition so a view later living at this
-		// path is re-read from disk instead of served from the stale cache.
-		clearViewParseCache(path);
 	}
 
-	// Already prefix-aware internally, so do not walk the children again here.
-	const { quickSwitcherStore } = await import('#lib/features/quick-switcher/quick-switcher.store.svelte.js');
-	quickSwitcherStore.removeRecentPath(from);
-
 	if (to !== null) {
-		// Deliberately not done on delete: a trashed file is restorable, so its
-		// bookmark must survive.
-		const { vaultStore } = await import('#lib/core/vault/vault.store.svelte.js');
-		if (vaultStore.path) {
-			updateBookmarkPathsAfterMove(vaultStore.path, from, to);
+		for (const consumer of [...pathChangeConsumers]) {
+			try {
+				consumer.settled?.(from, to);
+			} catch (err) {
+				error('FS', `${consumer.name} settled failed:`, err);
+			}
 		}
 	}
 }

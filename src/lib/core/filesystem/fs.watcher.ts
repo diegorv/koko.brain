@@ -1,8 +1,10 @@
-import { invoke } from '@tauri-apps/api/core';
-import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import type { UnlistenFn } from '@tauri-apps/api/event';
+import { exists } from '@tauri-apps/plugin-fs';
+import { EVENT_NAMES } from '#lib/contracts/events.js';
+import { call, on } from '#lib/contracts/ipc.js';
 import { refreshTree } from './fs.service';
 import { fsStore } from './fs.store.svelte';
-import { getParentPath, applyFolderOrder, attachFileCounts } from './fs.logic';
+import { applyFolderOrder, findFileNode, resolveRescanParents } from './fs.logic';
 import { debug, error } from '#lib/utils/debug.js';
 import type { FileTreeNode } from './fs.types';
 
@@ -15,7 +17,7 @@ import type { FileTreeNode } from './fs.types';
  *
  *   1. `startWatching` invokes `start_vault_watcher` (Rust) which
  *      installs a `notify::recommended_watcher` rooted at the vault.
- *   2. `listen('vault-files-changed', ...)` receives the already-
+ *   2. `on('vault-files-changed', ...)` receives the already-
  *      filtered, already-debounced path bursts and runs the
  *      tree-rebuild orchestration (incremental vs full rescan, listener
  *      fan-out).
@@ -34,6 +36,7 @@ let counters = {
 	debounceFires: 0,
 	fullRefreshes: 0,
 	incrementalRefreshes: 0,
+	skippedModifyOnly: 0,
 };
 
 function logCounters() {
@@ -112,15 +115,29 @@ export function patchSubtree(
 	return changed ? result : tree;
 }
 
-/** Payload of the `vault-files-changed` event emitted by the Rust watcher. */
-interface VaultFilesChangedPayload {
-	paths: string[];
+/**
+ * Whether every path in the batch, all of them file nodes already in the tree
+ * (checked by the caller), is still on disk: a content edit (an autosave, an
+ * external editor), which changes no tree shape. The tree's `modifiedAt` goes
+ * stale for these; nothing shows it. A failed `exists()` counts as "no", so
+ * the batch rescans.
+ */
+async function allStillExist(changedPaths: string[]): Promise<boolean> {
+	try {
+		const present = await Promise.all(changedPaths.map((p) => exists(p)));
+		return present.every(Boolean);
+	} catch (err) {
+		debug('WATCHER', 'exists() failed, rescanning:', err);
+		return false;
+	}
 }
 
 /**
- * Handles a single Rust-emitted batch. Decides between incremental
- * (subtree rescan for ≤5 unique parent dirs) and full (`refreshTree`)
- * refresh, then notifies listeners. Mirrors the previous TS handler
+ * Handles a single Rust-emitted batch. A modify-only batch (every path a
+ * file node in the tree, still on disk) leaves the tree untouched; otherwise
+ * it decides between incremental
+ * (subtree rescan for ≤5 parent dirs, as picked by `resolveRescanParents`) and full (`refreshTree`)
+ * refresh. Every branch then notifies listeners. Mirrors the previous TS handler
  * minus the debounce + filter (now Rust-side).
  */
 async function handleChangedPaths(changedPaths: string[]) {
@@ -129,6 +146,23 @@ async function handleChangedPaths(changedPaths: string[]) {
 	counters.rawEvents += changedPaths.length;
 	const refreshStart = performance.now();
 	const version = watchVersion;
+	logBatchPaths(changedPaths);
+
+	// Step times for the branches that do their own IPC; the full branches
+	// go through `loadDirectoryTree`, which logs its own steps.
+	const steps = { pre: 0, ipc: 0, post: 0 };
+	let stepStart = refreshStart;
+	const endStep = (step: keyof typeof steps) => {
+		const now = performance.now();
+		steps[step] += now - stepStart;
+		stepStart = now;
+	};
+	const logSteps = (type: string) => {
+		debug(
+			'WATCHER',
+			`handleChangedPaths (${type}) steps: pre-IPC ${steps.pre.toFixed(1)}ms, IPC ${steps.ipc.toFixed(1)}ms, post-IPC ${steps.post.toFixed(1)}ms`,
+		);
+	};
 
 	const logElapsed = (type: string) => {
 		debug('WATCHER', `handleChangedPaths (${type}) completed in ${(performance.now() - refreshStart).toFixed(1)}ms`);
@@ -145,41 +179,59 @@ async function handleChangedPaths(changedPaths: string[]) {
 		return;
 	}
 
-	// Determine unique parent directories that need rescanning.
-	const parentsToRescan = new Set<string>();
-	for (const changedPath of changedPaths) {
-		const parent = getParentPath(changedPath);
-		if (parent.startsWith(vaultPath)) {
-			parentsToRescan.add(parent);
+	// Checked synchronously first, so a batch that changes the tree shape
+	// reaches its scan without an extra await.
+	const tree = fsStore.fileTree;
+	if (changedPaths.every((p) => findFileNode(tree, vaultPath, p) !== null)) {
+		endStep('pre');
+		const modifyOnly = await allStillExist(changedPaths);
+		endStep('ipc');
+		if (watchVersion !== version) return;
+		if (modifyOnly) {
+			counters.skippedModifyOnly++;
+			notifyListeners(changedPaths);
+			endStep('post');
+			logSteps('modify-only — tree untouched');
+			logElapsed('modify-only — tree untouched');
+			return;
 		}
 	}
 
+	const parentsToRescan = resolveRescanParents(changedPaths, vaultPath, fsStore.fileTree);
+
 	// Too many changes or no specific paths — full rescan.
-	if (parentsToRescan.size === 0 || parentsToRescan.size > 5) {
+	if (parentsToRescan.length === 0 || parentsToRescan.length > 5) {
 		counters.fullRefreshes++;
 		await refreshTree();
 		if (watchVersion !== version) return;
 		notifyListeners(changedPaths);
-		logElapsed(`full — ${parentsToRescan.size} parents`);
+		logElapsed(`full — ${parentsToRescan.length} parents`);
 		return;
 	}
 
-	// Incremental: rescan only affected parent directories.
-	let currentTree = [...fsStore.fileTree];
+	// Incremental: rescan only affected parent directories. The patches are
+	// applied to the tree as it is AFTER the last await, not to a snapshot:
+	// another batch, or an app create / rename / restore (`addToTree`,
+	// `moveTreeNode`), may have changed a different subtree meanwhile, and
+	// patching a stale snapshot would drop its change.
+	const patches: Array<{ parentDir: string; subtree: FileTreeNode[] }> = [];
 	const order = fsStore.folderOrder;
 	for (const parentDir of parentsToRescan) {
 		if (watchVersion !== version) return;
 		try {
-			let subtree = await invoke<FileTreeNode[]>('scan_vault', {
+			endStep('pre');
+			let subtree = await call('scan_vault', {
 				path: parentDir,
 				sortBy: 'name',
 			});
+			endStep('ipc');
 			if (watchVersion !== version) return;
 			const co = fsStore.contentOrder;
 			if (Object.keys(order).length > 0 || co.size > 0) {
 				subtree = applyFolderOrder(subtree, order, vaultPath, parentDir, co.size > 0 ? co : undefined);
 			}
-			currentTree = patchSubtree(currentTree, parentDir, subtree);
+			patches.push({ parentDir, subtree });
+			endStep('post');
 		} catch {
 			// If subtree scan fails, fall back to full rescan
 			counters.fullRefreshes++;
@@ -191,10 +243,25 @@ async function handleChangedPaths(changedPaths: string[]) {
 		}
 	}
 	counters.incrementalRefreshes++;
-	attachFileCounts(currentTree);
+	let currentTree = fsStore.fileTree;
+	for (const { parentDir, subtree } of patches) {
+		currentTree = patchSubtree(currentTree, parentDir, subtree);
+	}
 	fsStore.setFileTree(currentTree);
 	notifyListeners(changedPaths);
-	logElapsed(`incremental — ${parentsToRescan.size} parents`);
+	endStep('post');
+	logSteps(`incremental — ${parentsToRescan.length} parents`);
+	logElapsed(`incremental — ${parentsToRescan.length} parents`);
+}
+
+/** Paths logged per watcher batch; the rest are counted. */
+const MAX_LOGGED_BATCH_PATHS = 10;
+
+/** Logs the paths of a watcher batch, so the cause of a full rebuild (e.g. temp files) is visible. */
+function logBatchPaths(paths: string[]): void {
+	const shown = paths.slice(0, MAX_LOGGED_BATCH_PATHS).join(', ');
+	const rest = paths.length - MAX_LOGGED_BATCH_PATHS;
+	debug('WATCHER', `batch ${paths.length} paths: ${shown}${rest > 0 ? ` +${rest} more` : ''}`);
 }
 
 /** Starts the Rust-native vault watcher and subscribes to its events. */
@@ -206,10 +273,10 @@ export async function startWatching(vaultPath: string) {
 		// Register the event listener BEFORE starting the watcher to
 		// avoid losing the first burst from a fast filesystem (e.g. a
 		// rapid post-init save).
-		unlisten = await listen<VaultFilesChangedPayload>('vault-files-changed', (event) => {
-			void handleChangedPaths(event.payload.paths);
+		unlisten = await on(EVENT_NAMES.VAULT_FILES_CHANGED, (payload) => {
+			void handleChangedPaths(payload.paths);
 		});
-		await invoke('start_vault_watcher', { path: vaultPath });
+		await call('start_vault_watcher', { path: vaultPath });
 	} catch (err) {
 		error('WATCHER', 'Failed to start file watcher:', err);
 		// Tear down the listener if invoke failed so we don't leak it.
@@ -228,10 +295,10 @@ export async function stopWatching() {
 		unlisten = null;
 	}
 	try {
-		await invoke('stop_vault_watcher');
+		await call('stop_vault_watcher');
 	} catch (err) {
 		debug('WATCHER', 'stop_vault_watcher invoke failed (likely already stopped):', err);
 	}
 	currentVaultPath = null;
-	counters = { rawEvents: 0, skippedAncestorPaths: 0, debounceFires: 0, fullRefreshes: 0, incrementalRefreshes: 0 };
+	counters = { rawEvents: 0, skippedAncestorPaths: 0, debounceFires: 0, fullRefreshes: 0, incrementalRefreshes: 0, skippedModifyOnly: 0 };
 }

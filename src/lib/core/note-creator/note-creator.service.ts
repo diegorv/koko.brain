@@ -1,10 +1,10 @@
 import type { Dayjs } from 'dayjs';
 import { exists, readTextFile } from '@tauri-apps/plugin-fs';
-import { invoke } from '@tauri-apps/api/core';
+import { call } from '#lib/contracts/ipc.js';
 import { openFileInEditor } from '#lib/core/editor/editor.service.js';
-import { markRecentSave } from '#lib/core/editor/editor.hooks.js';
+import { markRecentSave, notifyNoteCreated } from '#lib/core/editor/editor.hooks.js';
 import { isMarkdownFile } from '#lib/core/filesystem/fs.logic.js';
-import { refreshTree } from '#lib/core/filesystem/fs.service.js';
+import { addToTree } from '#lib/core/filesystem/fs.service.js';
 import { applyNoteChange } from '#lib/core/filesystem/note-change.service.js';
 import { vaultStore } from '#lib/core/vault/vault.store.svelte.js';
 import { processTemplate } from '#lib/utils/template.js';
@@ -30,6 +30,12 @@ export interface NoteCreationOptions {
 	 * `tp.date.now()` falls back to the actual current date.
 	 */
 	contextDate?: Dayjs;
+	/**
+	 * Rewrites the rendered template before it is written, e.g. to add a link
+	 * the template may lack. Runs only when the note is created; a throw
+	 * propagates and no file is written.
+	 */
+	buildContent?: (content: string) => string;
 }
 
 /** Template inputs of {@link NoteCreationOptions}, without the target path. */
@@ -64,13 +70,14 @@ export async function loadNoteTemplate(options: NoteTemplateOptions): Promise<st
  * 1. Check if file exists — open and return
  * 2. Create parent directories (recursive)
  * 3. Load template from file or use inline fallback
- * 4. Process `<% %>` expressions
+ * 4. Process `<% %>` expressions, then `buildContent`
  * 5. Write file
- * 6. Refresh file tree
+ * 6. Add the note to the file tree
  * 7. Open in editor
+ * 8. When it created the note, notify the note-created observers
  */
 export async function openOrCreateNote(options: NoteCreationOptions): Promise<void> {
-	const { filePath, templatePath, inlineTemplate, title, customVariables, contextDate } = options;
+	const { filePath, templatePath, inlineTemplate, title, customVariables, contextDate, buildContent } = options;
 
 	// [FE-STARTUP-PROBE]
 	const probeStart = performance.now();
@@ -89,11 +96,12 @@ export async function openOrCreateNote(options: NoteCreationOptions): Promise<vo
 			// `vault-index-updated`, so the panels (Backlinks, Tags,
 			// Tasks, etc.) auto-refetch.
 			const parentDir = filePath.substring(0, filePath.lastIndexOf('/'));
-			await invoke('create_folder', { path: parentDir });
+			await call('create_folder', { path: parentDir });
 
-			const content = await loadNoteTemplate({ templatePath, inlineTemplate, title, customVariables, contextDate });
+			const rendered = await loadNoteTemplate({ templatePath, inlineTemplate, title, customVariables, contextDate });
+			const content = buildContent ? buildContent(rendered) : rendered;
 
-			await invoke('create_note', { path: filePath, content });
+			await call('create_note', { path: filePath, content });
 			// Mark the path as a self-save so the watcher's batch-rebuild
 			// guard (`areAllRecentSaves`) doesn't trigger a full vault
 			// rescan when it sees the write event we just made.
@@ -109,16 +117,17 @@ export async function openOrCreateNote(options: NoteCreationOptions): Promise<vo
 			// creation, so it is searchable before its first save.
 			const vaultPath = isMarkdownFile(filePath) ? (vaultStore.path ?? undefined) : undefined;
 			void applyNoteChange({ kind: 'upsert', source: 'create', path: filePath, content, vaultPath });
-			try {
-				await refreshTree();
-			} catch (refreshErr) {
-				error('NOTE_CREATOR', 'refreshTree failed after file creation:', refreshErr);
-			}
+			// Placed in the tree directly (parent folders included): a vault
+			// rescan here held the note back by hundreds of ms.
+			addToTree(filePath);
 			appendLog('FE-STARTUP-PROBE', `openOrCreateNote: file created @ ${(performance.now() - probeStart).toFixed(1)}ms`);
 		}
 
 		appendLog('FE-STARTUP-PROBE', `openOrCreateNote: before openFileInEditor @ ${(performance.now() - probeStart).toFixed(1)}ms`);
 		await openFileInEditor(filePath);
+		// After the open, so an observer's write reaches the tab instead of
+		// being overwritten by the tab's next autosave.
+		if (!fileExists) notifyNoteCreated(filePath);
 		appendLog('FE-STARTUP-PROBE', `openOrCreateNote: EXIT @ ${(performance.now() - probeStart).toFixed(1)}ms`);
 	} catch (err) {
 		error('NOTE_CREATOR', 'Failed to open or create note:', err);

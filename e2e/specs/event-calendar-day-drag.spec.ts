@@ -19,20 +19,16 @@ const FILES: Record<string, string> = {
 
 async function seedEvents(page: Page): Promise<void> {
 	await page.evaluate(({ files }) => {
-		const e2e = (window as any).__e2e;
+		const e2e = window.__e2e;
 		e2e.fs.populate(files);
-		e2e.events.emit('vault-index-updated', {
-			changed: true,
-			affected: Object.keys(files).filter((p) => !p.endsWith('/')),
-			version: e2e.vaultIndex.version,
-		});
+		e2e.events.emit('vault-index-updated', e2e.vaultIndex.rescanResult());
 	}, { files: FILES });
 }
 
 /** Seeds the events and opens the Calendar tab once the auto-opened daily note has landed. */
 async function openCalendar(page: Page): Promise<void> {
 	await seedEvents(page);
-	await expect(page.locator('[role="tab"]', { hasText: '2026-11-10.md' })).toBeVisible({ timeout: 10_000 });
+	await expect(page.locator('[role="tab"]', { hasText: '2026-11-10' })).toBeVisible({ timeout: 10_000 });
 	await openCommandPalette(page);
 	await page.locator('input[placeholder*="command"]:visible').first().fill('Toggle Calendar View');
 	await page.getByRole('option', { name: /Toggle Calendar View/ }).click();
@@ -95,8 +91,8 @@ test.describe('Event calendar day drag: month view', () => {
 		const to = (await page.locator('[data-month-cell="2026-11-17"]').boundingBox())!;
 		await dragTo(page, from, to);
 
-		await expect(chip(page, '2026-11-10', RETREAT)).toHaveText('Retreat');
-		await expect(chip(page, '2026-11-11', RETREAT)).toHaveText('Retreat');
+		await expect(chip(page, '2026-11-10', RETREAT)).toHaveText('Retreat, read-only');
+		await expect(chip(page, '2026-11-11', RETREAT)).toHaveText('Retreat, read-only');
 		await expect(chip(page, '2026-11-17', RETREAT)).toHaveCount(0);
 		expect(await readNote(page, RETREAT)).toBe(FILES[RETREAT]);
 	});
@@ -140,8 +136,8 @@ test.describe('Event calendar day drag: all-day lane', () => {
 		const to = (await page.locator('[data-all-day-cell="2026-11-13"]').boundingBox())!;
 		await dragTo(page, from, to);
 
-		await expect(chip(page, '2026-11-10', RETREAT)).toHaveText('Retreat');
-		await expect(chip(page, '2026-11-11', RETREAT)).toHaveText('Retreat');
+		await expect(chip(page, '2026-11-10', RETREAT)).toHaveText('Retreat, read-only');
+		await expect(chip(page, '2026-11-11', RETREAT)).toHaveText('Retreat, read-only');
 		await expect(chip(page, '2026-11-13', RETREAT)).toHaveCount(0);
 		expect(await readNote(page, RETREAT)).toBe(FILES[RETREAT]);
 	});

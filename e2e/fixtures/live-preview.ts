@@ -1,10 +1,16 @@
-import { test as base, expect, type Page, type Locator } from '@playwright/test';
+import type { Page, Locator } from '@playwright/test';
+import { test as base, expect } from './console-guard';
+import { openFile } from './helpers';
 
 const TEST_VAULT_PATH = '/test-vault';
 
 const DEFAULT_SETTINGS = {
 	layout: {
-		sidebarMode: 'files',
+		// The app's defaults are its minimums; these keep the editor's geometry independent of them.
+		railWidth: 192,
+		navigatorSize: 13,
+		noteListSize: 18,
+		rightSidebarSize: 20,
 		rightSidebarVisible: false,
 		propertiesVisible: false,
 		backlinksVisible: false,
@@ -30,16 +36,19 @@ async function waitForE2eApi(page: Page) {
 
 /**
  * Populates the virtual FS with a single markdown file, opens the vault,
- * clicks the file in the explorer, and waits for the editor to render.
+ * opens the file from the Files navigator, and waits for the editor to render.
  *
  * `settingsOverride` is shallow-merged into DEFAULT_SETTINGS — pass e.g.
  * `{ experimental: { newLivePreview: true } }` to drive a flag-on spec.
+ * `extraFiles` maps vault-relative paths to content, seeded with the note
+ * before the vault opens (a note to embed, an image, a row for a query).
  */
 export async function openMarkdownFile(
 	page: Page,
 	fileName: string,
 	content: string,
 	settingsOverride: Record<string, unknown> = {},
+	extraFiles: Record<string, string> = {},
 ): Promise<void> {
 	await page.goto('/', { waitUntil: 'networkidle' });
 	await waitForE2eApi(page);
@@ -47,6 +56,7 @@ export async function openMarkdownFile(
 	const settings = { ...DEFAULT_SETTINGS, ...settingsOverride };
 
 	const files: Record<string, string> = {
+		...Object.fromEntries(Object.entries(extraFiles).map(([p, c]) => [`${TEST_VAULT_PATH}/${p}`, c])),
 		[`${TEST_VAULT_PATH}/${fileName}`]: content,
 		[`${TEST_VAULT_PATH}/.kokobrain/`]: '',
 		[`${TEST_VAULT_PATH}/.kokobrain/settings.json`]: JSON.stringify(settings, null, 2),
@@ -55,12 +65,9 @@ export async function openMarkdownFile(
 	await page.evaluate(({ f }) => window.__e2e.fs.populate(f), { f: files });
 	await page.evaluate(({ p }) => window.__e2e.dialog.setOpenResponse(p), { p: TEST_VAULT_PATH });
 	await page.getByRole('button', { name: 'Open Vault' }).click();
-	await page.locator('[role="tree"]').waitFor({ state: 'visible', timeout: 10_000 });
+	await page.locator('[data-rail]').waitFor({ state: 'visible', timeout: 10_000 });
 
-	// Wait for the specific tree item to appear before clicking
-	const treeItem = page.locator('[role="treeitem"]', { hasText: fileName });
-	await treeItem.waitFor({ state: 'visible', timeout: 10_000 });
-	await treeItem.click();
+	await openFile(page, fileName);
 	await page.locator('.cm-content').waitFor({ state: 'visible', timeout: 15_000 });
 
 	// Brief wait for live preview decorations to apply

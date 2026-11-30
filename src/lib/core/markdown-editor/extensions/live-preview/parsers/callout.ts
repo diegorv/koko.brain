@@ -1,6 +1,7 @@
 import { syntaxTree } from '@codemirror/language';
 import type { EditorState } from '@codemirror/state';
-import { CALLOUT_COLORS } from '../../callout/callout.logic';
+import type { SyntaxNode } from '@lezer/common';
+import { CALLOUT_COLORS, matchCalloutHeader } from '../../callout/callout.logic';
 
 /** Parsed result of a callout header line `> [!type] title` */
 export interface CalloutHeader {
@@ -8,6 +9,8 @@ export interface CalloutHeader {
 	title: string;
 	foldable: '+' | '-' | null;
 	color: string;
+	/** Number of `>` quote prefixes before `[!type]` (2 for `> > [!tip]`) */
+	depth: number;
 	/** Range of the `> [!type]` marker (including optional fold char) */
 	markerFrom: number;
 	markerTo: number;
@@ -29,45 +32,57 @@ export interface CalloutBlock {
 	endLine: number;
 }
 
-/** Matches `> [!type]+/-` with optional title (supports nested `> > [!type]` with multiple `>` prefixes) */
-export const CALLOUT_HEADER_RE = /^(?:>\s*)+\[!([\w-]+)\]([+-])?\s*(.*)?$/;
-
-/** Matches a blockquote continuation line `> ...` (not a new callout) */
-export const CALLOUT_CONTENT_RE = /^>\s?/;
-
 /**
  * Parses a callout header line, or returns null if not a callout header.
- * Uses regex since the `[!type]` syntax is Obsidian-specific and not in the Lezer grammar.
+ * Uses `matchCalloutHeader` since the `[!type]` syntax is Obsidian-specific and not in the Lezer grammar.
  */
 export function parseCalloutHeader(text: string, offset: number): CalloutHeader | null {
-	const match = text.match(CALLOUT_HEADER_RE);
+	const match = matchCalloutHeader(text);
 	if (!match) return null;
 
-	const type = match[1].toLowerCase();
-	const foldable = (match[2] as '+' | '-') || null;
-	const title = (match[3] || '').trim();
+	const { type, foldable } = match;
+	const title = match.rawTitle.trim();
 	const color = CALLOUT_COLORS[type] || '#60a5fa';
 
-	// Marker is `> [!type]` + optional fold char
-	const markerEnd = match[0].length - (title ? title.length : 0);
+	// Marker is `> [!type]` + optional fold char + the whitespace before the title
+	const markerEnd = match.markerLength;
 
 	return {
 		type,
 		title,
 		foldable,
 		color,
+		depth: text.slice(0, text.indexOf('[!')).split('>').length - 1,
 		markerFrom: offset,
 		markerTo: offset + markerEnd,
 		titleFrom: offset + markerEnd,
-		titleTo: offset + text.length,
+		titleTo: offset + markerEnd + title.length,
 	};
+}
+
+/**
+ * Returns the callout header of a `Blockquote` node, or null if it is a plain
+ * blockquote. In `> > [!tip]` both the outer and the inner blockquote start on
+ * the header line; only the one whose nesting depth equals the header's `>`
+ * count (the inner one) is the callout.
+ */
+export function calloutHeaderOf(state: EditorState, node: SyntaxNode): CalloutHeader | null {
+	const firstLine = state.doc.lineAt(node.from);
+	const header = parseCalloutHeader(firstLine.text, firstLine.from);
+	if (!header) return null;
+	let depth = 0;
+	for (let n: SyntaxNode | null = node; n; n = n.parent) {
+		if (n.name === 'Blockquote') depth++;
+	}
+	return depth === header.depth ? header : null;
 }
 
 /**
  * Finds all callout blocks using the Lezer syntax tree (`Blockquote` nodes).
  * A callout is a blockquote whose first line matches `> [!type]...`.
  * Uses syntaxTree for robust blockquote boundary detection, with regex only
- * for the Obsidian-specific `[!type]` header parsing.
+ * for the Obsidian-specific `[!type]` header parsing. A callout nested in
+ * another is listed after it (tree order).
  */
 export function findAllCallouts(state: EditorState): CalloutBlock[] {
 	const callouts: CalloutBlock[] = [];
@@ -77,16 +92,14 @@ export function findAllCallouts(state: EditorState): CalloutBlock[] {
 		enter(node) {
 			if (node.name !== 'Blockquote') return;
 
-			// Check if first line is a callout header
-			const firstLine = state.doc.lineAt(node.from);
-			const header = parseCalloutHeader(firstLine.text, firstLine.from);
+			const header = calloutHeaderOf(state, node.node);
 			if (!header) return;
 
 			callouts.push({
 				header,
 				from: node.from,
 				to: node.to,
-				startLine: firstLine.number,
+				startLine: state.doc.lineAt(node.from).number,
 				endLine: state.doc.lineAt(node.to).number,
 			});
 		},

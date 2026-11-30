@@ -6,20 +6,31 @@ permissions:
 on:
   push:
     branches: [main]
-    paths-ignore:
-      - "**/*.md"
-      - ".scratch/**"
-      - "help/**"
-      - "LICENSE"
+    # Everything but docs, and under .github/ only what this workflow runs.
+    paths:
+      - "**"
+      - ".*"
+      - ".*/**"
+      - "!**/*.md"
+      - "!.scratch/**"
+      - "!help/**"
+      - "!LICENSE"
+      - "!.github/**"
+      - ".github/workflows/nightly.yml"
+      - ".github/actions/setup/**"
+      - ".github/actions/publish-checksums/**"
   workflow_dispatch:
+# Never cancel a running build: pushes come faster than a build finishes, so
+# cancelling meant most builds died near the end and none got published. The
+# running build finishes; GitHub keeps only the newest push pending.
 concurrency:
   group: nightly
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   guard:
     name: Repository guard
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 1
     outputs:
       should_build: ${{ steps.check.outputs.should_build }}
@@ -66,18 +77,6 @@ jobs:
           echo "Proceeding: '$SUBJECT' is not a release-flow commit."
           echo "should_build=true" >> "$GITHUB_OUTPUT"
 
-  ci:
-    name: CI
-    needs: guard
-    if: needs.guard.outputs.should_build == 'true'
-    uses: ./.github/workflows/ci.yml
-
-  e2e:
-    name: E2E
-    needs: guard
-    if: needs.guard.outputs.should_build == 'true'
-    uses: ./.github/workflows/e2e.yml
-
   build-macos:
     name: Build macOS nightly
     needs: [guard]
@@ -86,15 +85,23 @@ jobs:
     timeout-minutes: 45
     permissions:
       contents: write
+    env:
+      # The release profile's codegen-units = 1 compiles the kokobrain crate on
+      # one core. Nightly trades a slightly slower binary for a
+      # parallel build; stable releases keep the release profile as is.
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     steps:
       - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
 
+      # Own cache key: the codegen-units override changes every crate's
+      # artifacts, so sharing release.yml's cache would rebuild all deps.
       - name: Setup environment
         uses: ./.github/actions/setup
         with:
-          rust-cache-key: macos-release-aarch64
+          mods-repo-read-token: ${{ secrets.MODS_REPO_READ_TOKEN }}
+          rust-cache-key: macos-nightly-aarch64
 
       - name: Compute nightly version
         id: ver
@@ -103,12 +110,17 @@ jobs:
           SHORT_SHA=$(git rev-parse --short HEAD)
           BASE_VERSION=$(jq -r '.version' package.json)
           COMMIT_COUNT=$(git rev-list --count "${BASE_VERSION}..HEAD")
-          IFS='.' read -r MAJOR MINOR PATCH <<< "$(echo "$BASE_VERSION" | grep -oE '^[0-9]+\.[0-9]+\.[0-9]+')"
-          NIGHTLY_VERSION="${MAJOR}.${MINOR}.$((PATCH + 1))-nightly.${COMMIT_COUNT}.${SHORT_SHA}"
-          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
-          echo "commit_count=${COMMIT_COUNT}" >> "$GITHUB_OUTPUT"
-          echo "base_version=${BASE_VERSION}" >> "$GITHUB_OUTPUT"
-          echo "nightly_version=${NIGHTLY_VERSION}" >> "$GITHUB_OUTPUT"
+          # Same function Vite uses for __BUILD_INFO__, so the updater version and the UI agree.
+          NIGHTLY_VERSION=$(node --input-type=module -e "
+            import { resolveVersion } from './src/lib/utils/build-info.js';
+            console.log(resolveVersion({ pkgVersion: process.argv[1], gitHash: process.argv[2], commitCount: process.argv[3], channel: 'nightly' }));
+          " "$BASE_VERSION" "$SHORT_SHA" "$COMMIT_COUNT")
+          {
+            echo "short_sha=${SHORT_SHA}"
+            echo "commit_count=${COMMIT_COUNT}"
+            echo "base_version=${BASE_VERSION}"
+            echo "nightly_version=${NIGHTLY_VERSION}"
+          } >> "$GITHUB_OUTPUT"
           echo "Computed nightly version: ${NIGHTLY_VERSION}"
 
       - name: Patch tauri.conf.json with nightly version
@@ -190,6 +202,12 @@ jobs:
           releaseBody: ${{ steps.body.outputs.body }}
           releaseDraft: false
           prerelease: true
+
+      - name: Point latest.json at browser download URLs
+        uses: ./.github/actions/rewrite-updater-urls
+        with:
+          tag: nightly
+          token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Publish checksums
         uses: ./.github/actions/publish-checksums

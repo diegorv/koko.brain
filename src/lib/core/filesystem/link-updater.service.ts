@@ -1,12 +1,16 @@
 import { readTextFile, writeTextFile } from '@tauri-apps/plugin-fs';
-import { invoke } from '@tauri-apps/api/core';
+import { call } from '#lib/contracts/ipc.js';
 import { editorStore } from '#lib/core/editor/editor.store.svelte.js';
 import { syncExternalContentToEditor } from '#lib/core/editor/editor.service.js';
 import { isTabDirty } from '#lib/core/editor/editor.logic.js';
-import { extractNoteName, replaceWikilinks } from './link-updater.logic';
+import { renameTabViewState } from '#lib/core/markdown-editor/tab-view-state.js';
+import { vaultStore } from '#lib/core/vault/vault.store.svelte.js';
+import { flattenFileTree } from './file-entries.logic';
+import { fsStore } from './fs.store.svelte';
+import { isMarkdownFile } from './fs.logic';
+import { buildRenameResolution, extractNoteName, replaceWikilinks } from './link-updater.logic';
 import { applyNoteChange } from './note-change.service';
 import { error } from '#lib/utils/debug.js';
-import type { NoteEntryV2 } from '#lib/types/vault-v2.types.js';
 
 /**
  * Updates all wikilinks across the vault after a file rename.
@@ -18,6 +22,15 @@ import type { NoteEntryV2 } from '#lib/types/vault-v2.types.js';
  * registered per-file index see the new outgoing links immediately, ahead
  * of the watcher's 300 ms debounce. Skips when the note name didn't change
  * (pure folder move).
+ *
+ * Only links that resolve to `oldPath` are rewritten, judged against the
+ * markdown paths of `fsStore.fileTree`. `applyPathChange` moves the renamed
+ * node in the tree, and Rust `rename_note` re-keys the index, only after this
+ * call returns, so the tree still lists the pre-rename vault. The tree order
+ * follows the user's folder and content order, while Rust picks the winner of
+ * a duplicated stem by scan order (HashMap order after a removal), so with two
+ * notes sharing the OLD stem a bare link can be judged against a different
+ * winner than Rust's and be left unrewritten.
  */
 export async function updateLinksAfterRename(oldPath: string, newPath: string): Promise<void> {
 	const oldName = extractNoteName(oldPath);
@@ -25,7 +38,12 @@ export async function updateLinksAfterRename(oldPath: string, newPath: string): 
 
 	if (oldName.toLowerCase() === newName.toLowerCase()) return;
 
-	const sources = await invoke<NoteEntryV2[]>('get_backlinks_v2', { path: oldPath });
+	const notePaths = flattenFileTree(fsStore.fileTree)
+		.filter((f) => isMarkdownFile(f.name))
+		.map((f) => f.path);
+	const rename = buildRenameResolution(oldPath, newPath, notePaths, vaultStore.path);
+
+	const sources = await call('get_backlinks_v2', { path: oldPath });
 	const affectedPaths = sources.map((e) => e.path).filter((p) => p !== oldPath);
 
 	const results = await Promise.allSettled(
@@ -34,7 +52,7 @@ export async function updateLinksAfterRename(oldPath: string, newPath: string): 
 			const openTab = editorStore.tabs.find((t) => t.path === filePath);
 			const isDirty = openTab != null && isTabDirty(openTab);
 			const content = isDirty ? openTab.content : await readTextFile(filePath);
-			const updatedContent = replaceWikilinks(content, oldName, newName);
+			const updatedContent = replaceWikilinks(content, rename);
 
 			if (updatedContent !== content) {
 				await writeTextFile(filePath, updatedContent);
@@ -69,7 +87,8 @@ export async function updateLinksAfterRename(oldPath: string, newPath: string): 
  * The Rust `VaultIndex` is re-keyed by `path-change.service.ts`, which awaits
  * the `rename_note` command; the per-path `remove_note_from_index` sweep that
  * follows is a deliberate no-op for the entries it already moved. Editor tabs
- * are TS-only UI state, so they need this explicit sync.
+ * are TS-only UI state, so they need this explicit sync. Each re-pathed tab
+ * also takes its saved scroll/cursor and editor state (undo history) along.
  */
 export function updateTabAfterRenameOrMove(oldPath: string, newPath: string): void {
 	const oldPrefix = oldPath + '/';
@@ -78,10 +97,13 @@ export function updateTabAfterRenameOrMove(oldPath: string, newPath: string): vo
 		if (tab.path === oldPath) {
 			const newFileName = newPath.split('/').pop() ?? newPath;
 			editorStore.updateTabPath(oldPath, newPath, newFileName);
+			renameTabViewState(oldPath, newPath);
 		} else if (tab.path.startsWith(oldPrefix)) {
 			const childNewPath = newPath + tab.path.slice(oldPath.length);
 			const childNewName = childNewPath.split('/').pop() ?? childNewPath;
-			editorStore.updateTabPath(tab.path, childNewPath, childNewName);
+			const childOldPath = tab.path;
+			editorStore.updateTabPath(childOldPath, childNewPath, childNewName);
+			renameTabViewState(childOldPath, childNewPath);
 		}
 	}
 }

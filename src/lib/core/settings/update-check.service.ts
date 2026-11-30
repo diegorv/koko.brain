@@ -1,19 +1,7 @@
-import { invoke } from '@tauri-apps/api/core';
 import { toast } from 'svelte-sonner';
+import { call } from '#lib/contracts/ipc.js';
 import { settingsStore } from './settings.store.svelte';
 import { error } from '#lib/utils/debug.js';
-
-/**
- * Metadata for an available update, returned by the channel-aware Rust
- * command (`check_for_update_on_channel`). Mirrors the
- * `UpdateMetadata` struct in `src-tauri/src/commands/update_channel.rs`.
- */
-export interface UpdateMetadata {
-	rid: number;
-	currentVersion: string;
-	version: string;
-	body: string | null;
-}
 
 /**
  * Trigger a non-interactive update check on app launch if the user has
@@ -33,9 +21,9 @@ export async function maybeAutoCheckForUpdates(): Promise<void> {
 	if (!autoCheck) return;
 
 	try {
-		const update = await invoke<UpdateMetadata | null>('check_for_update_on_channel', { channel });
+		const update = await call('check_for_update_on_channel', { channel });
 		// Mutating the store IS persisting: the settings persistence owner
-		// writes the timestamp, so the "Last checked" row survives a relaunch.
+		// writes the timestamp, so the "Last checked" text survives a relaunch.
 		settingsStore.updateUpdates({ lastCheckedAt: Date.now() });
 		if (update) {
 			toast.info(`Update available: ${update.version}`, {

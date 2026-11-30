@@ -4,11 +4,13 @@ import { tags } from '@lezer/highlight';
 
 import {
 	markdownHighlight,
+	sourceHeadingSize,
 	codeHighlight,
 	markdownLanguage,
 	getLanguageEffects,
 	getLanguageEffectsSync,
 } from '#lib/core/markdown-editor/highlight-styles.js';
+import { MONO_FONT_STACK } from '#lib/utils/font-stacks.js';
 
 describe('markdownHighlight', () => {
 	it('is a valid HighlightStyle instance', () => {
@@ -28,6 +30,19 @@ describe('markdownHighlight', () => {
 		for (const tag of headingTags) {
 			const result = markdownHighlight.style([tag]);
 			expect(result).not.toBeNull();
+		}
+	});
+
+	it('leaves heading font size to the cm-lp-hN line class', () => {
+		// The heading span sits inside the line, so an em size here would
+		// multiply with the line's size instead of replacing it.
+		const headingRules = markdownHighlight
+			.module!.getRules()
+			.split('}')
+			.filter((rule) => rule.includes('--syntax-heading'));
+		expect(headingRules).toHaveLength(6);
+		for (const rule of headingRules) {
+			expect(rule).not.toMatch(/(?:^|[{;\s])font-size\s*:/);
 		}
 	});
 
@@ -55,6 +70,14 @@ describe('markdownHighlight', () => {
 		expect(markdownHighlight.style([tags.monospace])).not.toBeNull();
 	});
 
+	it('sets inline code in the shared monospace stack', () => {
+		const codeRule = markdownHighlight
+			.module!.getRules()
+			.split('}')
+			.find((rule) => rule.includes('var(--syntax-code)'));
+		expect(codeRule?.match(/font-family: ([^;]+);/)?.[1]).toBe(MONO_FONT_STACK);
+	});
+
 	it('defines a style for quote', () => {
 		expect(markdownHighlight.style([tags.quote])).not.toBeNull();
 	});
@@ -77,6 +100,21 @@ describe('markdownHighlight', () => {
 
 	it('does not define styles for code-specific tags like typeName', () => {
 		expect(markdownHighlight.style([tags.typeName])).toBeNull();
+	});
+});
+
+describe('sourceHeadingSize', () => {
+	it('sizes each heading level from its heading size setting and styles nothing else', () => {
+		const rules = sourceHeadingSize
+			.module!.getRules()
+			.split('}')
+			.filter((rule) => rule.trim() !== '');
+		expect(rules).toHaveLength(6);
+		for (const level of [1, 2, 3, 4, 5, 6]) {
+			const rule = rules.find((r) => r.includes(`--heading-h${level}-font-size`));
+			expect(rule, `H${level}`).toMatch(/(?:^|[{;\s])font-size\s*:/);
+		}
+		expect(sourceHeadingSize.style([tags.emphasis])).toBeNull();
 	});
 });
 
@@ -242,10 +280,10 @@ describe('getLanguageEffects', () => {
 		}
 	});
 
-	it('returns two effects for .collection files (YAML)', async () => {
+	it('returns two effects for .view files (YAML)', async () => {
 		const langComp = new Compartment();
 		const hlComp = new Compartment();
-		const effects = await getLanguageEffects('database.collection', langComp, hlComp);
+		const effects = await getLanguageEffects('database.view', langComp, hlComp);
 		expect(effects).toHaveLength(2);
 	});
 
@@ -256,16 +294,16 @@ describe('getLanguageEffects', () => {
 		expect(effects).toHaveLength(2);
 	});
 
-	it('returns code highlight (not markdown) for .collection files', async () => {
+	it('returns code highlight (not markdown) for .view files', async () => {
 		const langComp = new Compartment();
 		const hlComp = new Compartment();
-		const baseEffects = await getLanguageEffects('database.collection', langComp, hlComp);
+		const baseEffects = await getLanguageEffects('database.view', langComp, hlComp);
 
 		const langComp2 = new Compartment();
 		const hlComp2 = new Compartment();
 		const mdEffects = await getLanguageEffects('note.md', langComp2, hlComp2);
 
-		// .collection should use code highlight style, different from markdown
+		// .view should use code highlight style, different from markdown
 		expect(baseEffects[1].value).not.toBe(mdEffects[1].value);
 	});
 
@@ -316,8 +354,12 @@ describe('getLanguageEffectsSync', () => {
 		expect(getLanguageEffectsSync('lib.rs', new Compartment(), new Compartment())).toBeNull();
 	});
 
-	it('returns null for .collection (YAML — async load)', () => {
-		expect(getLanguageEffectsSync('database.collection', new Compartment(), new Compartment())).toBeNull();
+	it('returns null for .view (YAML — async load)', () => {
+		expect(getLanguageEffectsSync('database.view', new Compartment(), new Compartment())).toBeNull();
+	});
+
+	it('falls back to markdown (sync) for .collection, a plain text file', () => {
+		expect(getLanguageEffectsSync('database.collection', new Compartment(), new Compartment())).toHaveLength(2);
 	});
 
 	it('returns null for .canvas (JSON — async load)', () => {

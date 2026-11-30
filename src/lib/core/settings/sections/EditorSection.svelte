@@ -1,9 +1,11 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { invoke } from '@tauri-apps/api/core';
+	import { call } from '#lib/contracts/ipc.js';
+	import { buttonVariants } from '#lib/components/ui/button/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
 	import * as Popover from '#lib/components/ui/popover/index.js';
 	import * as Command from '#lib/components/ui/command/index.js';
+	import { quoteFontFamily } from '#lib/utils/font-stacks.js';
 	import { settingsStore } from '../settings.store.svelte';
 	import { clampFontSize, clampLineHeight, clampContentWidth, clampParagraphSpacing } from '../settings.logic';
 	import SettingItem from './SettingItem.svelte';
@@ -15,7 +17,7 @@
 
 	onMount(async () => {
 		try {
-			systemFonts = await invoke<string[]>('list_system_fonts');
+			systemFonts = await call('list_system_fonts');
 		} catch {
 			systemFonts = [];
 		}
@@ -23,6 +25,34 @@
 
 	function inputValue(e: Event): string {
 		return (e.currentTarget as HTMLInputElement).value;
+	}
+
+	/** The field's number, or `null` when it is empty or not a finite number (`Number('')` is 0). */
+	function typedNumber(e: Event): number | null {
+		const raw = inputValue(e);
+		if (raw.trim() === '') return null;
+		const n = Number(raw);
+		return Number.isFinite(n) ? n : null;
+	}
+
+	/**
+	 * Live preview while typing: writes only a value its clamp leaves unchanged,
+	 * so a half-typed or cleared field never reaches the editor.
+	 */
+	function writeInRange(e: Event, clampFn: (n: number) => number, write: (n: number) => void) {
+		const n = typedNumber(e);
+		if (n !== null && clampFn(n) === n) write(n);
+	}
+
+	/**
+	 * On commit: writes the clamped value (nothing for an empty or non-numeric field),
+	 * then shows the stored value. The field is set by hand because Svelte skips the
+	 * DOM write when the bound value did not change.
+	 */
+	function commitClamped(e: Event, clampFn: (n: number) => number, write: (n: number) => void, stored: () => number) {
+		const n = typedNumber(e);
+		if (n !== null) write(clampFn(n));
+		(e.currentTarget as HTMLInputElement).value = String(stored());
 	}
 
 	function selectFont(font: string) {
@@ -35,9 +65,12 @@
 <div class="flex flex-col gap-2">
 	<h2 class="mb-4 text-lg font-semibold">Editor</h2>
 
+	<h3 class="section-label mb-2">Text</h3>
+
 	<SettingItem
 		label="Font family"
-		description="CSS font-family value for the editor"
+		description="Fonts for the editor, comma-separated; the first one installed is used"
+		layout="stacked"
 	>
 		<div class="flex gap-1">
 			<Input
@@ -48,9 +81,7 @@
 			/>
 			{#if systemFonts.length > 0}
 				<Popover.Root bind:open={fontPickerOpen}>
-					<Popover.Trigger
-						class="border-input bg-background ring-offset-background placeholder:text-muted-foreground focus:ring-ring inline-flex h-9 items-center justify-center whitespace-nowrap rounded-md border px-3 text-sm font-medium transition-colors focus:ring-2 focus:ring-offset-2 focus:outline-none disabled:pointer-events-none disabled:opacity-50"
-					>
+					<Popover.Trigger class={buttonVariants({ variant: 'outline' })}>
 						Browse
 					</Popover.Trigger>
 					<Popover.Content class="w-64 p-0" align="end">
@@ -68,7 +99,7 @@
 										<Command.Item
 											value={font}
 											onSelect={() => selectFont(font)}
-											class="font-[{font}]"
+											style="font-family: {quoteFontFamily(font)}"
 										>
 											{font}
 										</Command.Item>
@@ -92,13 +123,8 @@
 			min={8}
 			max={32}
 			value={String(settingsStore.editor.fontSize)}
-			oninput={(e) => {
-				settingsStore.updateEditor({ fontSize: Number(inputValue(e)) });
-			}}
-			onchange={(e) => {
-				const val = clampFontSize(Number(inputValue(e)));
-				settingsStore.updateEditor({ fontSize: val });
-			}}
+			oninput={(e) => writeInRange(e, clampFontSize, (fontSize) => settingsStore.updateEditor({ fontSize }))}
+			onchange={(e) => commitClamped(e, clampFontSize, (fontSize) => settingsStore.updateEditor({ fontSize }), () => settingsStore.editor.fontSize)}
 		/>
 	</SettingItem>
 
@@ -113,34 +139,8 @@
 			max={3}
 			step={0.1}
 			value={String(settingsStore.editor.lineHeight)}
-			oninput={(e) => {
-				settingsStore.updateEditor({ lineHeight: Number(inputValue(e)) });
-			}}
-			onchange={(e) => {
-				const val = clampLineHeight(Number(inputValue(e)));
-				settingsStore.updateEditor({ lineHeight: val });
-			}}
-		/>
-	</SettingItem>
-
-	<SettingItem
-		label="Content width"
-		description="Maximum content width in pixels (0 = no limit)"
-	>
-		<Input
-			type="number"
-			class="w-24"
-			min={0}
-			max={2000}
-			step={10}
-			value={String(settingsStore.editor.contentWidth)}
-			oninput={(e) => {
-				settingsStore.updateEditor({ contentWidth: Number(inputValue(e)) });
-			}}
-			onchange={(e) => {
-				const val = clampContentWidth(Number(inputValue(e)));
-				settingsStore.updateEditor({ contentWidth: val });
-			}}
+			oninput={(e) => writeInRange(e, clampLineHeight, (lineHeight) => settingsStore.updateEditor({ lineHeight }))}
+			onchange={(e) => commitClamped(e, clampLineHeight, (lineHeight) => settingsStore.updateEditor({ lineHeight }), () => settingsStore.editor.lineHeight)}
 		/>
 	</SettingItem>
 
@@ -155,13 +155,26 @@
 			max={2}
 			step={0.1}
 			value={String(settingsStore.editor.paragraphSpacing)}
-			oninput={(e) => {
-				settingsStore.updateEditor({ paragraphSpacing: Number(inputValue(e)) });
-			}}
-			onchange={(e) => {
-				const val = clampParagraphSpacing(Number(inputValue(e)));
-				settingsStore.updateEditor({ paragraphSpacing: val });
-			}}
+			oninput={(e) => writeInRange(e, clampParagraphSpacing, (paragraphSpacing) => settingsStore.updateEditor({ paragraphSpacing }))}
+			onchange={(e) => commitClamped(e, clampParagraphSpacing, (paragraphSpacing) => settingsStore.updateEditor({ paragraphSpacing }), () => settingsStore.editor.paragraphSpacing)}
+		/>
+	</SettingItem>
+
+	<h3 class="section-label mt-6 mb-2">Page</h3>
+
+	<SettingItem
+		label="Content width"
+		description="Maximum content width in pixels (0 = no limit)"
+	>
+		<Input
+			type="number"
+			class="w-24"
+			min={0}
+			max={2000}
+			step={10}
+			value={String(settingsStore.editor.contentWidth)}
+			oninput={(e) => writeInRange(e, clampContentWidth, (contentWidth) => settingsStore.updateEditor({ contentWidth }))}
+			onchange={(e) => commitClamped(e, clampContentWidth, (contentWidth) => settingsStore.updateEditor({ contentWidth }), () => settingsStore.editor.contentWidth)}
 		/>
 	</SettingItem>
 

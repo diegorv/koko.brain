@@ -1,5 +1,5 @@
 import { Decoration } from '@codemirror/view';
-import { blockquoteLineDeco } from '../../styles';
+import { blockquoteLineDeco, hiddenSyntaxDeco, revealedBlockSyntaxDeco } from '../../styles';
 import { findBlockquoteMarkRange } from '../../parsers/blockquote';
 import type { NodeHandler } from '../inline-formatting-plugin';
 
@@ -19,12 +19,14 @@ const SCRATCH_KEY = 'blockquote-handler:lines';
  * shared scratch Map so each line is processed exactly once per build.
  *
  * Reuses `findBlockquoteMarkRange` from `parsers/blockquote.ts` for the
- * QuoteMark counting and callout-line exclusion (`> [!note]` is handled by
- * `calloutField`, not as a plain blockquote).
+ * QuoteMark counting and callout exclusion (every line of a `> [!note]`
+ * callout, nested ones included, is handled by `calloutField`, not as a
+ * plain blockquote; a plain quote inside a callout is styled past the
+ * callout's own `>` prefixes).
  */
 export const blockquoteHandler: NodeHandler = {
 	nodeType: 'QuoteMark',
-	decorate({ node, state, isTouched, decorations, scratch }) {
+	decorate({ node, state, isRevealed, decorations, scratch }) {
 		let seen = scratch.get(SCRATCH_KEY) as Set<number> | undefined;
 		if (!seen) {
 			seen = new Set();
@@ -41,10 +43,8 @@ export const blockquoteHandler: NodeHandler = {
 		const lineDeco = blockquoteDepthDeco[Math.min(range.depth, 3)] ?? blockquoteLineDeco;
 		decorations.push(lineDeco.range(line.from, line.from));
 
-		// Mark visibility — hide the `> ` prefix when cursor is away from the line
-		const cls = isTouched(line.from, line.to)
-			? 'cm-formatting-block cm-formatting-block-visible'
-			: 'cm-formatting-block';
-		decorations.push(Decoration.mark({ class: cls }).range(line.from, range.markTo));
+		// Mark visibility — hide the `> ` prefix unless the line is touched by the selection
+		const deco = isRevealed(line.from, line.to) ? revealedBlockSyntaxDeco : hiddenSyntaxDeco;
+		decorations.push(deco.range(range.markFrom, range.markTo));
 	},
 };

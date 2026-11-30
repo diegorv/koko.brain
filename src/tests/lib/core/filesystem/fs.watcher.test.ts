@@ -8,6 +8,10 @@ vi.mock('@tauri-apps/api/event', () => ({
 	listen: vi.fn(),
 }));
 
+vi.mock('@tauri-apps/plugin-fs', () => ({
+	exists: vi.fn(async () => true),
+}));
+
 vi.mock('#lib/core/filesystem/fs.service.js', () => ({
 	refreshTree: vi.fn(),
 }));
@@ -21,7 +25,9 @@ vi.mock('#lib/utils/debug.js', () => ({
 
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import { exists } from '@tauri-apps/plugin-fs';
 import { refreshTree } from '#lib/core/filesystem/fs.service.js';
+import { debug } from '#lib/utils/debug.js';
 import { fsStore } from '#lib/core/filesystem/fs.store.svelte.js';
 import type { FileTreeNode } from '#lib/core/filesystem/fs.types.js';
 import {
@@ -283,6 +289,7 @@ describe('watcher counters', () => {
 		expect(counters.debounceFires).toBe(0);
 		expect(counters.fullRefreshes).toBe(0);
 		expect(counters.incrementalRefreshes).toBe(0);
+		expect(counters.skippedModifyOnly).toBe(0);
 	});
 
 	it('increments rawEvents and debounceFires per Rust-emitted batch', async () => {
@@ -327,6 +334,7 @@ describe('vault-files-changed handling', () => {
 
 	it('performs full refresh when more than 5 parent directories change', async () => {
 		const { emit } = await setupWatcher();
+		fsStore.setFileTree(Array.from({ length: 6 }, (_, i) => makeDir(`dir${i}`, `/vault/dir${i}`)));
 		const paths = Array.from({ length: 6 }, (_, i) => `/vault/dir${i}/file.md`);
 
 		emit(paths);
@@ -334,6 +342,39 @@ describe('vault-files-changed handling', () => {
 
 		expect(refreshTree).toHaveBeenCalled();
 		expect(getWatcherCounters().fullRefreshes).toBe(1);
+	});
+
+	it('logs the batch paths, capped at ten', async () => {
+		const { emit } = await setupWatcher();
+		const paths = Array.from({ length: 12 }, (_, i) => `/vault/dir${i}/file.md`);
+
+		emit(paths);
+		await new Promise((r) => setTimeout(r, 0));
+
+		expect(debug).toHaveBeenCalledWith('WATCHER', `batch 12 paths: ${paths.slice(0, 10).join(', ')} +2 more`);
+	});
+
+	it('logs a short batch without a remainder', async () => {
+		const { emit } = await setupWatcher();
+
+		emit(['/vault/a.md']);
+		await new Promise((r) => setTimeout(r, 0));
+
+		expect(debug).toHaveBeenCalledWith('WATCHER', 'batch 1 paths: /vault/a.md');
+	});
+
+	it('times the pre-IPC, IPC and post-IPC steps of an incremental refresh', async () => {
+		const { emit } = await setupWatcher();
+		fsStore.setFileTree([{ name: 'docs', path: '/vault/docs', isDirectory: true, children: [] }]);
+		vi.mocked(invoke).mockResolvedValueOnce([{ name: 'new.md', path: '/vault/docs/new.md', isDirectory: false }]);
+
+		emit(['/vault/docs/new.md']);
+		await new Promise((r) => setTimeout(r, 0));
+
+		expect(debug).toHaveBeenCalledWith(
+			'WATCHER',
+			expect.stringMatching(/^handleChangedPaths \(incremental — 1 parents\) steps: pre-IPC \d+\.\dms, IPC \d+\.\dms, post-IPC \d+\.\dms$/),
+		);
 	});
 
 	it('performs incremental refresh for ≤5 parent directories', async () => {
@@ -356,6 +397,30 @@ describe('vault-files-changed handling', () => {
 		});
 		expect(getWatcherCounters().incrementalRefreshes).toBe(1);
 		expect(fsStore.fileTree[0].children).toHaveLength(1);
+	});
+
+	it('keeps both subtree patches when two batches resolve out of order', async () => {
+		const { emit } = await setupWatcher();
+		fsStore.setFileTree([makeDir('a', '/vault/a'), makeDir('b', '/vault/b')]);
+		let resolveA!: (nodes: FileTreeNode[]) => void;
+		vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
+			if (cmd !== 'scan_vault') return undefined;
+			const { path } = args as { path: string };
+			if (path === '/vault/a') return new Promise<FileTreeNode[]>((r) => { resolveA = r; });
+			return [makeFile('y.md', '/vault/b/y.md')];
+		});
+
+		emit(['/vault/a/x.md']);
+		emit(['/vault/b/y.md']);
+		await new Promise((r) => setTimeout(r, 0));
+		expect(fsStore.fileTree[1].children?.map((n) => n.name)).toEqual(['y.md']);
+
+		resolveA([makeFile('x.md', '/vault/a/x.md')]);
+		await new Promise((r) => setTimeout(r, 0));
+
+		expect(fsStore.fileTree[0].children?.map((n) => n.name)).toEqual(['x.md']);
+		expect(fsStore.fileTree[1].children?.map((n) => n.name)).toEqual(['y.md']);
+		expect(getWatcherCounters().incrementalRefreshes).toBe(2);
 	});
 
 	it('falls back to full refresh when incremental scan_vault fails', async () => {
@@ -386,9 +451,11 @@ describe('vault-files-changed handling', () => {
 		onFileChange(listener);
 
 		const { emit } = await setupWatcher();
+		fsStore.setFileTree(['a', 'b', 'c', 'd', 'e', 'f'].map((n) => makeDir(n, `/vault/${n}`)));
 		emit(['/vault/a/1.md', '/vault/b/2.md', '/vault/c/3.md', '/vault/d/4.md', '/vault/e/5.md', '/vault/f/6.md']);
 		await new Promise((r) => setTimeout(r, 0));
 
+		expect(refreshTree).toHaveBeenCalled();
 		expect(listener).toHaveBeenCalledWith(expect.arrayContaining(['/vault/a/1.md']));
 	});
 
@@ -432,6 +499,149 @@ describe('vault-files-changed handling', () => {
 		]);
 	});
 
+	/** Routes `scan_vault` calls to `scans[path]`; every other command resolves undefined. */
+	function mockScans(scans: Record<string, FileTreeNode[]>) {
+		vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
+			if (cmd !== 'scan_vault') return undefined;
+			const path = (args as { path: string }).path;
+			if (!(path in scans)) throw new Error(`unexpected scan of ${path}`);
+			return scans[path];
+		});
+	}
+
+	function scannedPaths(): string[] {
+		return vi.mocked(invoke).mock.calls
+			.filter(([cmd]) => cmd === 'scan_vault')
+			.map(([, args]) => (args as { path: string }).path);
+	}
+
+	it('shows files created inside a chain of new folders by rescanning the nearest existing ancestor', async () => {
+		const { emit } = await setupWatcher();
+		fsStore.setFileTree([makeDir('docs', '/vault/docs', [makeFile('old.md', '/vault/docs/old.md')])]);
+		mockScans({
+			'/vault/docs': [
+				makeDir('new-a', '/vault/docs/new-a', [
+					makeDir('new-b', '/vault/docs/new-a/new-b', [makeFile('file.md', '/vault/docs/new-a/new-b/file.md')]),
+				]),
+				makeFile('old.md', '/vault/docs/old.md'),
+			],
+		});
+
+		emit(['/vault/docs/new-a/new-b/file.md']);
+		await new Promise((r) => setTimeout(r, 0));
+
+		expect(scannedPaths()).toEqual(['/vault/docs']);
+		expect(refreshTree).not.toHaveBeenCalled();
+		const docs = fsStore.fileTree[0];
+		expect(docs.children!.map((n) => n.name)).toEqual(['new-a', 'old.md']);
+		const newA = docs.children![0];
+		expect(newA.children![0].name).toBe('new-b');
+		expect(newA.children![0].children!.map((n) => n.path)).toEqual(['/vault/docs/new-a/new-b/file.md']);
+	});
+
+	it('rescans the vault root when the new folder sits directly under it', async () => {
+		const { emit } = await setupWatcher();
+		fsStore.setFileTree([makeFile('root.md', '/vault/root.md')]);
+		mockScans({
+			'/vault': [
+				makeDir('fresh', '/vault/fresh', [makeFile('a.md', '/vault/fresh/a.md')]),
+				makeFile('root.md', '/vault/root.md'),
+			],
+		});
+
+		emit(['/vault/fresh/a.md']);
+		await new Promise((r) => setTimeout(r, 0));
+
+		expect(scannedPaths()).toEqual(['/vault']);
+		expect(fsStore.fileTree.map((n) => n.path)).toEqual(['/vault/fresh', '/vault/root.md']);
+		expect(fsStore.fileTree[0].children!.map((n) => n.path)).toEqual(['/vault/fresh/a.md']);
+	});
+
+	it('still rescans only the folder itself when it is already in the tree', async () => {
+		const { emit } = await setupWatcher();
+		fsStore.setFileTree([
+			makeDir('docs', '/vault/docs', [makeDir('sub', '/vault/docs/sub', [])]),
+		]);
+		mockScans({ '/vault/docs/sub': [makeFile('n.md', '/vault/docs/sub/n.md')] });
+
+		emit(['/vault/docs/sub/n.md']);
+		await new Promise((r) => setTimeout(r, 0));
+
+		expect(scannedPaths()).toEqual(['/vault/docs/sub']);
+		expect(fsStore.fileTree[0].children![0].children!.map((n) => n.path)).toEqual(['/vault/docs/sub/n.md']);
+	});
+
+	it('deduplicates walked-up parents so many new folders under one ancestor stay incremental', async () => {
+		const { emit } = await setupWatcher();
+		fsStore.setFileTree([makeDir('docs', '/vault/docs', [])]);
+		mockScans({ '/vault/docs': [] });
+
+		emit(Array.from({ length: 6 }, (_, i) => `/vault/docs/examples/set${i}/file.md`));
+		await new Promise((r) => setTimeout(r, 0));
+
+		expect(scannedPaths()).toEqual(['/vault/docs']);
+		expect(refreshTree).not.toHaveBeenCalled();
+		expect(getWatcherCounters().incrementalRefreshes).toBe(1);
+	});
+
+	it('performs full refresh when more than 5 distinct parents remain after the walk-up', async () => {
+		const { emit } = await setupWatcher();
+		const dirs = Array.from({ length: 6 }, (_, i) => makeDir(`d${i}`, `/vault/d${i}`, []));
+		fsStore.setFileTree(dirs);
+		mockScans({});
+
+		emit(dirs.map((d) => `${d.path}/new/file.md`));
+		await new Promise((r) => setTimeout(r, 0));
+
+		expect(scannedPaths()).toEqual([]);
+		expect(refreshTree).toHaveBeenCalled();
+		expect(getWatcherCounters().fullRefreshes).toBe(1);
+	});
+
+	it('applies folder order to the subtree of the walked-up ancestor', async () => {
+		const { emit } = await setupWatcher();
+		fsStore.setFileTree([makeDir('docs', '/vault/docs', [])]);
+		fsStore.setFolderOrder({ 'docs/new': ['zeta', 'alpha'] });
+		mockScans({
+			'/vault/docs': [
+				makeDir('new', '/vault/docs/new', [
+					makeDir('alpha', '/vault/docs/new/alpha', []),
+					makeDir('zeta', '/vault/docs/new/zeta', [makeFile('z.md', '/vault/docs/new/zeta/z.md')]),
+				]),
+			],
+		});
+
+		emit(['/vault/docs/new/zeta/z.md']);
+		await new Promise((r) => setTimeout(r, 0));
+
+		const newDir = fsStore.fileTree[0].children![0];
+		expect(newDir.children!.map((n) => n.name)).toEqual(['zeta', 'alpha']);
+	});
+
+	it('applies content order to the subtree of the walked-up ancestor', async () => {
+		const { emit } = await setupWatcher();
+		fsStore.setFileTree([makeDir('docs', '/vault/docs', [])]);
+		fsStore.setContentOrder(new Map([
+			['/vault/docs/new/b.md', 1],
+			['/vault/docs/new/a.md', 2],
+		]));
+		mockScans({
+			'/vault/docs': [
+				makeDir('new', '/vault/docs/new', [
+					makeFile('a.md', '/vault/docs/new/a.md'),
+					makeFile('b.md', '/vault/docs/new/b.md'),
+				]),
+			],
+		});
+
+		emit(['/vault/docs/new/a.md', '/vault/docs/new/b.md']);
+		await new Promise((r) => setTimeout(r, 0));
+
+		expect(scannedPaths()).toEqual(['/vault/docs']);
+		const newDir = fsStore.fileTree[0].children![0];
+		expect(newDir.children!.map((n) => n.name)).toEqual(['b.md', 'a.md']);
+	});
+
 	it('emits empty paths array as a no-op', async () => {
 		const { emit } = await setupWatcher();
 		emit([]);
@@ -441,5 +651,137 @@ describe('vault-files-changed handling', () => {
 		// Empty payload should NOT bump debounceFires either; the Rust
 		// watcher won't ever emit empty arrays, but defensive on TS side.
 		expect(getWatcherCounters().debounceFires).toBe(0);
+	});
+});
+
+// ---------------------------------------------------------------------------
+// modify-only batches skip the tree rescan
+// ---------------------------------------------------------------------------
+
+describe('modify-only watcher batches', () => {
+	beforeEach(() => {
+		vi.clearAllMocks();
+		fsStore.reset();
+		vi.mocked(refreshTree).mockResolvedValue(undefined);
+		vi.mocked(exists).mockResolvedValue(true);
+	});
+
+	afterEach(async () => {
+		await stopWatching();
+	});
+
+	/** A vault with `/vault/root.md` and `/vault/docs/a.md`. */
+	function knownTree(): FileTreeNode[] {
+		return [
+			makeDir('docs', '/vault/docs', [makeFile('a.md', '/vault/docs/a.md')]),
+			makeFile('root.md', '/vault/root.md'),
+		];
+	}
+
+	function scanCalls() {
+		return vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === 'scan_vault');
+	}
+
+	/** Answers every `scan_vault` with the known tree's `docs` children, or the whole tree for the root. */
+	function mockScanEcho() {
+		vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
+			if (cmd !== 'scan_vault') return undefined;
+			const path = (args as { path: string }).path;
+			return path === '/vault' ? knownTree() : knownTree()[0].children;
+		});
+	}
+
+	it('skips the scan and keeps the tree for a known file that still exists, and still notifies', async () => {
+		const listener = vi.fn();
+		onFileChange(listener);
+		const { emit } = await setupWatcher();
+		const tree = knownTree();
+		fsStore.setFileTree(tree);
+		mockScanEcho();
+
+		emit(['/vault/docs/a.md', '/vault/root.md']);
+		await new Promise((r) => setTimeout(r, 0));
+
+		expect(scanCalls()).toEqual([]);
+		expect(refreshTree).not.toHaveBeenCalled();
+		expect(fsStore.fileTree).toBe(tree);
+		expect(debug).toHaveBeenCalledWith(
+			'WATCHER',
+			expect.stringMatching(/^handleChangedPaths \(modify-only — tree untouched\) steps: pre-IPC \d+\.\dms, IPC \d+\.\dms, post-IPC \d+\.\dms$/),
+		);
+		expect(listener).toHaveBeenCalledWith(['/vault/docs/a.md', '/vault/root.md']);
+		expect(getWatcherCounters().skippedModifyOnly).toBe(1);
+		expect(getWatcherCounters().incrementalRefreshes).toBe(0);
+	});
+
+	it('does not notify a skipped batch once stopWatching ran', async () => {
+		const listener = vi.fn();
+		onFileChange(listener);
+		const { emit } = await setupWatcher();
+		fsStore.setFileTree(knownTree());
+		let resolveExists: (v: boolean) => void;
+		vi.mocked(exists).mockImplementationOnce(() => new Promise((r) => { resolveExists = r; }));
+
+		emit(['/vault/root.md']);
+		await stopWatching();
+		resolveExists!(true);
+		await new Promise((r) => setTimeout(r, 0));
+
+		expect(listener).not.toHaveBeenCalled();
+	});
+
+	const rescans: Array<[string, string[]]> = [
+		['an unknown file path', ['/vault/docs/b.md']],
+		['a new directory', ['/vault/docs/newdir']],
+		['a folder rename', ['/vault/docs', '/vault/renamed']],
+		['the batch from mkdir x; touch x/a; rm x/a', ['/vault/docs/x', '/vault/docs/x/a']],
+		['a known file batched with an unknown path', ['/vault/docs/a.md', '/vault/docs/b.md']],
+	];
+
+	for (const [label, paths] of rescans) {
+		it(`still rescans for ${label}`, async () => {
+			const listener = vi.fn();
+			onFileChange(listener);
+			const { emit } = await setupWatcher();
+			const tree = knownTree();
+			fsStore.setFileTree(tree);
+			mockScanEcho();
+
+			emit(paths);
+			await new Promise((r) => setTimeout(r, 0));
+
+			expect(scanCalls().length).toBeGreaterThan(0);
+			expect(fsStore.fileTree).not.toBe(tree);
+			expect(listener).toHaveBeenCalledWith(paths);
+			expect(getWatcherCounters().skippedModifyOnly).toBe(0);
+		});
+	}
+
+	it('still rescans a known file that no longer exists', async () => {
+		const { emit } = await setupWatcher();
+		const tree = knownTree();
+		fsStore.setFileTree(tree);
+		mockScanEcho();
+		vi.mocked(exists).mockResolvedValue(false);
+
+		emit(['/vault/docs/a.md']);
+		await new Promise((r) => setTimeout(r, 0));
+
+		expect(scanCalls().map(([, a]) => (a as { path: string }).path)).toEqual(['/vault/docs']);
+		expect(fsStore.fileTree).not.toBe(tree);
+		expect(getWatcherCounters().skippedModifyOnly).toBe(0);
+	});
+
+	it('still rescans when the exists check fails', async () => {
+		const { emit } = await setupWatcher();
+		fsStore.setFileTree(knownTree());
+		mockScanEcho();
+		vi.mocked(exists).mockRejectedValue(new Error('denied'));
+
+		emit(['/vault/root.md']);
+		await new Promise((r) => setTimeout(r, 0));
+
+		expect(scanCalls().map(([, a]) => (a as { path: string }).path)).toEqual(['/vault']);
+		expect(getWatcherCounters().skippedModifyOnly).toBe(0);
 	});
 });

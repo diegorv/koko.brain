@@ -1,9 +1,10 @@
 import { Compartment } from '@codemirror/state';
 import type { Extension } from '@codemirror/state';
 import { livePreviewClickHandler } from './click-handler';
-import { livePreviewStyles } from './styles';
+import { livePreviewActiveLineTheme, livePreviewStyles } from './styles';
 import { mouseSelectingField, mouseSelectingHandlers } from './core/mouse-selecting';
-import { frontmatterField, frontmatterGutter } from './plugins/frontmatter-field';
+import { bandDragHead, blockBandClick } from './core/block-band-click';
+import { frontmatterClick, frontmatterField, frontmatterGuard, frontmatterGutter } from './plugins/frontmatter-field';
 import { codeBlockField } from './plugins/code-block-field';
 import { blockCommentField } from './plugins/block-comment-field';
 import { tableField } from './plugins/table-field';
@@ -30,17 +31,11 @@ import {
 import { inlineExtensions } from './inline/inline-extensions';
 import { pasteHtmlLinkHandler } from './handlers/paste-html-link-handler';
 import { pasteTsvHandler } from './handlers/paste-tsv-handler';
-import { settingsStore } from '#lib/core/settings/settings.store.svelte.js';
 
 export { forceDecorationRebuild } from './core/effects';
 import { calloutFoldState } from './core/effects';
 
 export const livePreviewCompartment = new Compartment();
-
-/** Checks if a decorator is disabled via settings. Returns false (enabled) by default. */
-function isDisabled(name: DecoratorName): boolean {
-	return settingsStore.disabledDecorators[name] ?? false;
-}
 
 /**
  * Kill-switch name -> the extensions it installs, for the block decorators that
@@ -49,7 +44,7 @@ function isDisabled(name: DecoratorName): boolean {
  * what keeps every switch in Troubleshooting connected to something.
  */
 const BLOCK_EXTENSIONS: Record<BlockDecoratorName, Extension> = {
-	frontmatter: [frontmatterField, frontmatterGutter],
+	frontmatter: [frontmatterField, frontmatterGutter, frontmatterClick, frontmatterGuard],
 	codeBlock: codeBlockField,
 	blockComment: blockCommentField,
 	table: tableField,
@@ -76,14 +71,18 @@ const INLINE_PLUGIN_EXTENSIONS: Record<InlinePluginName, Extension> = {
  * unified `HighlightStyle` + `inlineFormattingPlugin` set from `inline/`;
  * block fields and the inline plugins (image, footnote, wikilink-embed,
  * metaBindInput) are kept side-by-side. Every decorator goes through the same
- * `disabledDecorators` gate. Source mode is handled at the compartment level
+ * `disabledDecorators` gate (Settings > Troubleshooting: name -> disabled; a
+ * missing name is enabled). Source mode is handled at the compartment level
  * by `livePreview(enabled)` — when off, the entire array is replaced with `[]`
  * so line numbers + gutter come back.
  */
-export function livePreviewExtensions(): Extension[] {
+export function livePreviewExtensions(disabledDecorators: Record<string, boolean>): Extension[] {
+	const isDisabled = (name: DecoratorName) => disabledDecorators[name] ?? false;
 	const exts: Extension[] = [
 		mouseSelectingField,
 		mouseSelectingHandlers,
+		blockBandClick,
+		bandDragHead,
 		calloutFoldState,
 	];
 
@@ -93,13 +92,13 @@ export function livePreviewExtensions(): Extension[] {
 	}
 
 	// Unified inline pipeline (ex-Phases 3–10) + the inline plugins
-	exts.push(...inlineExtensions(settingsStore.disabledDecorators));
+	exts.push(...inlineExtensions(disabledDecorators));
 	for (const name of INLINE_PLUGIN_NAMES) {
 		if (!isDisabled(name)) { exts.push(INLINE_PLUGIN_EXTENSIONS[name]); }
 	}
 
 	// Scroll debounce + shared
-	exts.push(scrollDebouncePlugin, livePreviewClickHandler, livePreviewStyles);
+	exts.push(scrollDebouncePlugin, livePreviewClickHandler, livePreviewStyles, livePreviewActiveLineTheme);
 	// Paste handlers (after scroll/click so click takes precedence);
 	// html-link runs before TSV so its null result falls through to the TSV check
 	exts.push(pasteHtmlLinkHandler, pasteTsvHandler);
@@ -107,6 +106,6 @@ export function livePreviewExtensions(): Extension[] {
 	return exts;
 }
 
-export function livePreview(enabled: boolean): Extension {
-	return livePreviewCompartment.of(enabled ? livePreviewExtensions() : []);
+export function livePreview(enabled: boolean, disabledDecorators: Record<string, boolean>): Extension {
+	return livePreviewCompartment.of(enabled ? livePreviewExtensions(disabledDecorators) : []);
 }

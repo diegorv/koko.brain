@@ -16,9 +16,10 @@
 	import { drag as d3Drag } from 'd3-drag';
 	import { graphViewStore } from './graph-view.store.svelte';
 	import { buildGraph } from './graph-view.service';
-	import { filterGraphData, getLocalGraph, getNodeRadius } from './graph-view.logic';
+	import { filterGraphData, formatGraphStats, getLocalGraph, getNodeRadius, graphPalette, selectLabels, FALLBACK_GRAPH_PALETTE, type GraphPalette, type LabelCandidate } from './graph-view.logic';
 	import type { GraphNode, GraphLink, GraphData } from './graph-view.types';
-	import { editorStore } from '#lib/core/editor/editor.store.svelte.js';
+	import { Button } from '#lib/components/ui/button/index.js';
+	import { appliedThemeStore } from '#lib/core/settings/applied-theme.store.svelte.js';
 	import { vaultStore } from '#lib/core/vault/vault.store.svelte.js';
 	import { openFileInEditor } from '#lib/core/editor/editor.service.js';
 	import { error } from '#lib/utils/debug.js';
@@ -43,17 +44,53 @@
 	// filter/mode/tab effects below do NOT refetch — they reuse this cache.
 	let fullData: GraphData = { nodes: [], links: [] };
 
-	const NODE_COLOR = '#8b8b8b';
-	const NODE_ACTIVE_COLOR = '#c084fc';
-	const EDGE_COLOR = 'rgba(160, 160, 180, 0.6)';
-	const EDGE_HIGHLIGHT_COLOR = 'rgba(192, 132, 252, 0.5)';
-	const LABEL_COLOR = '#a1a1aa';
-	const BG_COLOR = '#1a1a1e';
+	// Nodes of the graph on screen before filters apply (global, or local when
+	// centered). The filter options come from these, not from `simNodes`, so
+	// picking a folder or tag never removes the option that clears it.
+	let filterOptionNodes = $state.raw<GraphNode[]>([]);
 
-	function getDisplayData() {
-		let data = graphViewStore.mode === 'local' && editorStore.activeTabPath
-			? getLocalGraph(fullData, editorStore.activeTabPath, 1)
+	/** True once a snapshot has resolved; later refreshes keep the graph on screen without the loading line. */
+	let loaded = $state(false);
+	/** True while the latest load failed; the previous `fullData` stays on screen under the alert. */
+	let loadFailed = $state(false);
+	/** True when the latest resolved snapshot has no notes. */
+	let vaultEmpty = $state(false);
+
+	// Read from the pre-filter nodes: with Orphans off the filter drops the
+	// lone center, so the displayed graph has nothing to check.
+	const isolated = $derived(
+		graphViewStore.mode === 'local' &&
+			graphViewStore.centerPath !== null &&
+			filterOptionNodes.some((n) => n.id === graphViewStore.centerPath && n.linkCount === 0),
+	);
+
+	// Colors read from the applied theme's CSS variables; refreshed by the
+	// `appliedThemeStore.revision` effect below. Raw: it is only replaced whole,
+	// and `render()` reads it per node and link on every tick.
+	let palette = $state.raw<GraphPalette>(FALLBACK_GRAPH_PALETTE);
+
+	/** Derives the palette from the theme tokens currently set on the document root. */
+	function readPalette(): GraphPalette {
+		const style = getComputedStyle(document.documentElement);
+		const token = (name: string) => style.getPropertyValue(name).trim();
+		return graphPalette({
+			editorBg: token('--editor-bg'),
+			foreground: token('--foreground'),
+			mutedForeground: token('--muted-foreground'),
+			primary: token('--primary'),
+		});
+	}
+
+	/** The graph for the current mode, before filters apply. */
+	function getBaseData(): GraphData {
+		return graphViewStore.mode === 'local' && graphViewStore.centerPath
+			? getLocalGraph(fullData, graphViewStore.centerPath, graphViewStore.localDepth)
 			: fullData;
+	}
+
+	/** Applies the store's filters to `base`. */
+	function getDisplayData(base: GraphData): GraphData {
+		let data = base;
 
 		const { tag, folder, searchQuery, showOrphans } = graphViewStore.filters;
 		if (tag || folder || searchQuery || !showOrphans) {
@@ -73,8 +110,12 @@
 			fullData = await buildGraph();
 		} catch (err) {
 			error('GRAPH_VIEW', 'buildGraph failed:', err);
+			loadFailed = true;
 			return;
 		}
+		loaded = true;
+		loadFailed = false;
+		vaultEmpty = fullData.nodes.length === 0;
 		if (canvasEl && width > 0) {
 			initSimulation();
 		}
@@ -83,7 +124,9 @@
 	function initSimulation() {
 		if (simulation) simulation.stop();
 
-		const data = getDisplayData();
+		const base = getBaseData();
+		filterOptionNodes = base.nodes;
+		const data = getDisplayData(base);
 
 		// Create sim nodes with copies so d3 can mutate x/y
 		simNodes = data.nodes.map((n) => ({ ...n }));
@@ -127,6 +170,25 @@
 		simulation.alpha(1).restart();
 	}
 
+	// Label widths for the font in `labelWidthsFont`. render() runs on every
+	// tick, zoom, resize and hover, so a name is measured once per font size.
+	const labelWidths = new Map<string, number>();
+	let labelWidthsFont = '';
+
+	/** The width of `name` in `ctx.font`, measured on the first ask for that font. */
+	function measureLabel(ctx: CanvasRenderingContext2D, name: string): number {
+		if (ctx.font !== labelWidthsFont) {
+			labelWidths.clear();
+			labelWidthsFont = ctx.font;
+		}
+		let labelWidth = labelWidths.get(name);
+		if (labelWidth === undefined) {
+			labelWidth = ctx.measureText(name).width;
+			labelWidths.set(name, labelWidth);
+		}
+		return labelWidth;
+	}
+
 	function render() {
 		if (!canvasEl) return;
 		const ctx = canvasEl.getContext('2d');
@@ -165,7 +227,7 @@
 			const dy = ty - sy;
 			const len = Math.sqrt(dx * dx + dy * dy);
 
-			ctx.strokeStyle = isHighlighted ? EDGE_HIGHLIGHT_COLOR : EDGE_COLOR;
+			ctx.strokeStyle = isHighlighted ? palette.edgeHighlight : palette.edge;
 			ctx.lineWidth = isHighlighted ? 1.5 : 0.5;
 
 			if (drawArrows && len > 0) {
@@ -174,7 +236,7 @@
 				const targetR = getNodeRadius(link.target.linkCount);
 				const sourceR = getNodeRadius(link.source.linkCount);
 				const arrowSize = isHighlighted ? 5 : 3.5;
-				const color = isHighlighted ? EDGE_HIGHLIGHT_COLOR : EDGE_COLOR;
+				const color = isHighlighted ? palette.edgeHighlight : palette.edge;
 
 				// Target arrow: tip at target node edge
 				const tipX = tx - ux * targetR;
@@ -227,11 +289,36 @@
 			}
 		}
 
+		// Pick the labels to draw: the nodes the zoom gate admits, minus those
+		// that would overlap a label of higher priority.
+		const centerPath = graphViewStore.centerPath;
+		const fontSize = Math.max(10, 11 / currentTransform.k);
+		ctx.font = `${fontSize}px sans-serif`;
+		ctx.textAlign = 'center';
+		ctx.textBaseline = 'top';
+		const candidates: LabelCandidate[] = [];
+		for (const node of simNodes) {
+			const isActive = node.id === centerPath;
+			const isConnected = connectedIds.has(node.id);
+			if (currentTransform.k > 0.8 || isConnected || isActive) {
+				const labelWidth = measureLabel(ctx, node.name);
+				candidates.push({
+					id: node.id,
+					x: node.x! - labelWidth / 2,
+					y: node.y! + getNodeRadius(node.linkCount) + 3,
+					width: labelWidth,
+					height: fontSize,
+					degree: node.linkCount,
+					forced: isConnected || isActive,
+				});
+			}
+		}
+		const labelIds = selectLabels(candidates);
+
 		// Draw nodes
-		const activeTabPath = editorStore.activeTabPath;
 		for (const node of simNodes) {
 			const r = getNodeRadius(node.linkCount);
-			const isActive = node.id === activeTabPath;
+			const isActive = node.id === centerPath;
 			const isConnected = connectedIds.has(node.id);
 			const isDimmed = highlightedId && !isConnected;
 
@@ -239,20 +326,16 @@
 			ctx.arc(node.x!, node.y!, r, 0, Math.PI * 2);
 
 			if (isActive) {
-				ctx.fillStyle = NODE_ACTIVE_COLOR;
+				ctx.fillStyle = palette.nodeActive;
 			} else if (isDimmed) {
-				ctx.fillStyle = 'rgba(139, 139, 139, 0.2)';
+				ctx.fillStyle = palette.nodeDimmed;
 			} else {
-				ctx.fillStyle = NODE_COLOR;
+				ctx.fillStyle = palette.node;
 			}
 			ctx.fill();
 
-			// Draw label when zoomed in enough or when highlighted
-			if (currentTransform.k > 0.8 || isConnected || isActive) {
-				ctx.fillStyle = isDimmed ? 'rgba(161, 161, 170, 0.3)' : LABEL_COLOR;
-				ctx.font = `${Math.max(10, 11 / currentTransform.k)}px sans-serif`;
-				ctx.textAlign = 'center';
-				ctx.textBaseline = 'top';
+			if (labelIds.has(node.id)) {
+				ctx.fillStyle = isDimmed ? palette.labelDimmed : palette.label;
 				ctx.fillText(node.name, node.x!, node.y! + r + 3);
 			}
 		}
@@ -371,17 +454,28 @@
 		zoomBehavior.scaleBy(canvasSel, 1 / 1.4);
 	}
 
-	// Reinitialize simulation when mode / filters / active tab change. These
-	// are pure UI knobs over the cached `fullData` — no IPC needed.
+	// Reinitialize simulation when mode / filters / center note / local depth
+	// change. These are pure UI knobs over the cached `fullData` — no IPC needed.
 	$effect(() => {
 		graphViewStore.mode;
 		graphViewStore.filters;
-		editorStore.activeTabPath;
+		graphViewStore.centerPath;
+		graphViewStore.localDepth;
 
 		untrack(() => {
 			if (canvasEl && width > 0) {
 				initSimulation();
 			}
+		});
+	});
+
+	// Repaint with the theme's colors on mount and after every theme apply.
+	// The simulation may have cooled, so no tick would repaint on its own.
+	$effect(() => {
+		appliedThemeStore.revision;
+		untrack(() => {
+			palette = readPalette();
+			render();
 		});
 	});
 
@@ -426,19 +520,39 @@
 	});
 </script>
 
-<div bind:this={containerEl} class="relative h-full w-full overflow-hidden" style="background: {BG_COLOR};">
+<div bind:this={containerEl} data-testid="graph-view" class="relative h-full w-full overflow-hidden" style="background: {palette.background};">
 	<canvas bind:this={canvasEl}></canvas>
-	{#if graphViewStore.mode === 'local' && !editorStore.activeTabPath}
+	<!-- Overlays other than the hint let pointer events through, so a graph kept under them still pans and clicks. -->
+	{#if loadFailed}
+		<div class="pointer-events-none absolute inset-0 flex items-center justify-center">
+			<div role="alert" class="pointer-events-auto flex flex-col items-center gap-2">
+				<p class="text-sm text-muted-foreground">Could not build the graph.</p>
+				<Button variant="outline" size="sm" onclick={() => loadAndRebuild()}>Retry</Button>
+			</div>
+		</div>
+	{:else if graphViewStore.mode === 'local' && !graphViewStore.centerPath}
 		<div class="absolute inset-0 flex items-center justify-center">
 			<p class="text-sm text-muted-foreground">Open a note to see its local graph</p>
 		</div>
+	{:else if !loaded}
+		<div class="pointer-events-none absolute inset-0 flex items-center justify-center">
+			<p class="text-sm text-muted-foreground">Building graph...</p>
+		</div>
+	{:else if vaultEmpty}
+		<div class="pointer-events-none absolute inset-0 flex items-center justify-center">
+			<p class="text-sm text-muted-foreground">No notes to graph yet</p>
+		</div>
+	{:else if isolated}
+		<div class="pointer-events-none absolute inset-0 flex items-center justify-center">
+			<p class="text-sm text-muted-foreground">This note has no links yet</p>
+		</div>
 	{/if}
 	<GraphControls
-		nodes={simNodes}
+		nodes={filterOptionNodes}
 		onZoomIn={handleZoomIn}
 		onZoomOut={handleZoomOut}
 	/>
-	<div class="absolute bottom-3 right-3 rounded border border-border bg-background/90 px-2 py-1 text-xs text-muted-foreground backdrop-blur-sm">
-		{simNodes.length} notes &middot; {simLinks.length} links
+	<div class="absolute bottom-3 right-3 rounded-xs border border-border bg-background/90 px-2 py-1 text-xs text-muted-foreground backdrop-blur-sm">
+		{formatGraphStats(simNodes.length, simLinks.length)}
 	</div>
 </div>

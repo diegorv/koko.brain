@@ -10,7 +10,8 @@ function collectDecos(decoSet: ReturnType<typeof buildFootnoteDecorations>) {
 		result.push({
 			from: iter.from,
 			to: iter.to,
-			class: (iter.value.spec as { class?: string }).class,
+			// A point decoration spanning text is a `Decoration.replace`
+			class: iter.value.point && iter.from < iter.to ? 'replace' : (iter.value.spec as { class?: string }).class,
 			hasWidget: !!(iter.value.spec as { widget?: unknown }).widget,
 		});
 		iter.next();
@@ -30,9 +31,9 @@ function buildFootnotes(doc: string, cursor?: number) {
 
 describe('footnotePlugin — buildFootnoteDecorations', () => {
 	describe('footnote references [^label]', () => {
-		it('applies footnote-ref styling when cursor is outside', () => {
-			const doc = 'text[^1] more';
-			const decos = buildFootnotes(doc, 0);
+		it('applies footnote-ref styling when cursor is on another line', () => {
+			const doc = 'text[^1] more\nnext';
+			const decos = buildFootnotes(doc, doc.length);
 			const refDecos = decos.filter((d) => d.class === 'cm-lp-footnote-ref');
 			expect(refDecos).toHaveLength(1);
 			expect(refDecos[0].from).toBe(4); // [^1]
@@ -47,10 +48,17 @@ describe('footnotePlugin — buildFootnoteDecorations', () => {
 		});
 
 		it('handles multiple refs on one line', () => {
-			const doc = 'a[^1] b[^2] c';
+			const doc = 'a[^1] b[^2] c\nnext';
 			const decos = buildFootnotes(doc, doc.length);
 			const refDecos = decos.filter((d) => d.class === 'cm-lp-footnote-ref');
 			expect(refDecos).toHaveLength(2);
+		});
+
+		it('shows source with the cursor elsewhere on the reference line', () => {
+			const doc = 'text[^1] more\nnext';
+			const decos = buildFootnotes(doc, 0); // line 1, before the reference
+			const refDecos = decos.filter((d) => d.class === 'cm-lp-footnote-ref');
+			expect(refDecos).toHaveLength(0);
 		});
 	});
 
@@ -73,11 +81,11 @@ describe('footnotePlugin — buildFootnoteDecorations', () => {
 	});
 
 	describe('inline footnotes ^[text]', () => {
-		it('hides markers and styles text when cursor is outside', () => {
-			const doc = 'hello ^[inline note] world';
-			const decos = buildFootnotes(doc, 0);
-			// Should have: cm-formatting-inline on ^[ and ], footnote-ref on text
-			const marks = decos.filter((d) => d.class === 'cm-formatting-inline');
+		it('hides markers and styles text when cursor is on another line', () => {
+			const doc = 'hello ^[inline note] world\nnext';
+			const decos = buildFootnotes(doc, doc.length);
+			// Should have: replace on ^[ and ], footnote-ref on text
+			const marks = decos.filter((d) => d.class === 'replace');
 			const refs = decos.filter((d) => d.class === 'cm-lp-footnote-ref');
 			expect(marks).toHaveLength(2); // ^[ and ]
 			expect(refs).toHaveLength(1); // inline text
@@ -93,6 +101,32 @@ describe('footnotePlugin — buildFootnoteDecorations', () => {
 				(d) => d.from >= 6 && d.to <= 20,
 			);
 			expect(inlineDecos).toHaveLength(0);
+		});
+
+		it('does not throw on an empty inline footnote off the cursor line', () => {
+			const doc = 'hello ^[]\nnext';
+			const state = createMarkdownState(doc).update({
+				selection: EditorSelection.single(doc.length),
+			}).state;
+			expect(() =>
+				buildFootnoteDecorations(state, [{ from: 0, to: state.doc.length }]),
+			).not.toThrow();
+		});
+
+		it('leaves an empty inline footnote unstyled and still decorates a non-empty one', () => {
+			const doc = 'a ^[] b ^[note] c\nnext';
+			const decos = buildFootnotes(doc, doc.length);
+			// ^[] spans 2-5: no decoration touches it
+			expect(decos.filter((d) => d.from < 5 && d.to > 2)).toHaveLength(0);
+			const marks = decos.filter((d) => d.class === 'replace');
+			const refs = decos.filter((d) => d.class === 'cm-lp-footnote-ref');
+			expect(marks.map((d) => [d.from, d.to])).toEqual([
+				[8, 10], // ^[
+				[14, 15], // ]
+			]);
+			expect(refs).toHaveLength(1);
+			expect(refs[0].from).toBe(10); // start of "note"
+			expect(refs[0].to).toBe(14);
 		});
 	});
 

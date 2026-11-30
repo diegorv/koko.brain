@@ -1,11 +1,12 @@
-import type { NoteRecord } from '#lib/features/collection/collection.types.js';
+import type { PropertyIndexRecord } from '#lib/features/collection/collection.types.js';
 import type { KBPage, KBLink, KBTask } from './queryjs.types';
 import type { NoteEntryV2 } from '#lib/types/vault-v2.types.js';
 import { KBDateTime } from './kb-datetime';
 import {
+	isLinkTargetFile,
 	resolveWikilinkCached,
 	type WikilinkResolutionCache,
-} from '#lib/features/backlinks/backlinks.logic.js';
+} from '#lib/core/filesystem/wikilink-resolution.logic.js';
 
 /** Extracts basename (without extension) from a file path */
 function getBasename(filePath: string): string {
@@ -64,12 +65,14 @@ export function buildReverseIndex(
 /**
  * Finds all files whose outgoing wikilinks target the given file.
  * Uses a pre-computed reverse index for O(1) lookup instead of scanning all entries.
- * Returns one KBLink per source file (deduped, excluding self-links).
+ * Returns one KBLink per source file (deduped, excluding self-links), and none
+ * for a file that is never a link target (`isLinkTargetFile`: a `.view`).
  */
 export function resolveInlinks(
 	filePath: string,
 	reverseIndex: Map<string, Set<string>>,
 ): KBLink[] {
+	if (!isLinkTargetFile(filePath)) return [];
 	const targetBasename = getBasename(filePath).toLowerCase();
 	const sources = reverseIndex.get(targetBasename);
 	if (!sources) return [];
@@ -96,20 +99,24 @@ function maybeParseDate(value: unknown): unknown {
 }
 
 /**
- * Builds a KBPage from a NoteRecord and its corresponding Rust-parsed
+ * Builds a KBPage from a PropertyIndexRecord and its corresponding Rust-parsed
  * `NoteEntryV2` (matched by absolute path). Tags, tasks, and outgoing
  * wikilinks come pre-parsed from `entry`; this function only does the
  * shape mapping (TaskV2 → KBTask) and the wikilink-target resolution.
  *
  * `entry` is optional so test fixtures can pass minimal records when
  * tags/tasks/outlinks aren't relevant — those default to empty.
+ *
+ * `vaultRoot` lets a path-style outlink resolve to its vault-relative file
+ * first (only used with `resolutionCache`).
  */
 export function buildKBPage(
-	record: NoteRecord,
+	record: PropertyIndexRecord,
 	entry: NoteEntryV2 | undefined,
 	allFilePaths: string[],
 	reverseIndex?: Map<string, Set<string>>,
 	resolutionCache?: WikilinkResolutionCache,
+	vaultRoot?: string | null,
 ): KBPage {
 	const tags = entry?.tags ?? [];
 	const inlinks = reverseIndex
@@ -131,7 +138,7 @@ export function buildKBPage(
 	const outlinks: KBLink[] = [];
 	for (const wl of outWikiLinks) {
 		const resolved = resolutionCache
-			? resolveWikilinkCached(wl.target, resolutionCache)
+			? resolveWikilinkCached(wl.target, resolutionCache, vaultRoot)
 			: resolveWikiLinkTarget(wl.target, allFilePaths);
 		if (resolved) {
 			outlinks.push({ path: resolved, display: wl.alias ?? wl.target });
@@ -167,10 +174,17 @@ export function buildKBPage(
 
 /**
  * Parses a kb.pages() source string into a filter function.
- * Supports #tag (with subtag hierarchy) and "folder" filters.
+ * Supports #tag (with subtag hierarchy) and "folder" filters. A folder source
+ * is vault-relative, or an absolute path inside the vault (any other leading
+ * `/` stands for the vault root), and matches that
+ * folder and its subfolders by whole path segments, ignoring case.
  * Returns null if source is empty/undefined (meaning: all pages).
+ * @param vaultPath - absolute vault root that a relative folder source resolves against
  */
-export function parseSource(source: string | undefined): ((page: KBPage) => boolean) | null {
+export function parseSource(
+	source: string | undefined,
+	vaultPath: string,
+): ((page: KBPage) => boolean) | null {
 	if (!source || !source.trim()) return null;
 
 	const trimmed = source.trim();
@@ -187,8 +201,17 @@ export function parseSource(source: string | undefined): ((page: KBPage) => bool
 	// Folder filter: "folder" or 'folder' (matching quotes required)
 	const folderMatch = trimmed.match(/^"(.+)"$/) ?? trimmed.match(/^'(.+)'$/);
 	if (folderMatch) {
-		const folder = folderMatch[1].toLowerCase();
-		return (page) => page.file.folder.toLowerCase().includes(folder);
+		const folder = folderMatch[1].toLowerCase().replace(/\/+$/, '');
+		const root = vaultPath.toLowerCase().replace(/\/+$/, '');
+		// file.folder is absolute, so any source that is not an absolute path inside the
+		// vault is anchored at the vault root: '"/Projects"' reads as '"Projects"', '"/"' as the root.
+		const insideVault = folder === root || folder.startsWith(root + '/');
+		const relative = folder.replace(/^\/+/, '');
+		const target = insideVault ? folder : relative ? `${root}/${relative}` : root;
+		return (page) => {
+			const pageFolder = page.file.folder.toLowerCase();
+			return pageFolder === target || pageFolder.startsWith(target + '/');
+		};
 	}
 
 	return null;

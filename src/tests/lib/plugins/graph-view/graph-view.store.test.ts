@@ -11,6 +11,32 @@ describe('graphViewStore', () => {
 		expect(graphViewStore.filters).toEqual({ tag: null, folder: null, searchQuery: '', showOrphans: true });
 		expect(graphViewStore.display).toEqual({ showArrows: false });
 		expect(graphViewStore.highlightedNodeId).toBeNull();
+		expect(graphViewStore.centerPath).toBeNull();
+		expect(graphViewStore.localDepth).toBe(1);
+	});
+
+	it('setLocalDepth sets a depth within 1 to 3', () => {
+		graphViewStore.setLocalDepth(2);
+		expect(graphViewStore.localDepth).toBe(2);
+
+		graphViewStore.setLocalDepth(3);
+		expect(graphViewStore.localDepth).toBe(3);
+	});
+
+	it('setLocalDepth clamps to 1 to 3', () => {
+		graphViewStore.setLocalDepth(0);
+		expect(graphViewStore.localDepth).toBe(1);
+
+		graphViewStore.setLocalDepth(5);
+		expect(graphViewStore.localDepth).toBe(3);
+	});
+
+	it('setCenterPath updates the center path', () => {
+		graphViewStore.setCenterPath('/vault/A.md');
+		expect(graphViewStore.centerPath).toBe('/vault/A.md');
+
+		graphViewStore.setCenterPath(null);
+		expect(graphViewStore.centerPath).toBeNull();
 	});
 
 	it('setMode updates mode', () => {
@@ -47,6 +73,8 @@ describe('graphViewStore', () => {
 		graphViewStore.setFilters({ tag: 'work', searchQuery: 'test' });
 		graphViewStore.setDisplay({ showArrows: true });
 		graphViewStore.setHighlightedNode('n1');
+		graphViewStore.setCenterPath('/vault/A.md');
+		graphViewStore.setLocalDepth(3);
 
 		graphViewStore.reset();
 
@@ -54,5 +82,7 @@ describe('graphViewStore', () => {
 		expect(graphViewStore.filters).toEqual({ tag: null, folder: null, searchQuery: '', showOrphans: true });
 		expect(graphViewStore.display).toEqual({ showArrows: false });
 		expect(graphViewStore.highlightedNodeId).toBeNull();
+		expect(graphViewStore.centerPath).toBeNull();
+		expect(graphViewStore.localDepth).toBe(1);
 	});
 });

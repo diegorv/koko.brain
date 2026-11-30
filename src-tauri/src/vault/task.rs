@@ -1,8 +1,8 @@
 //! Task data types and IPC structs for the Tasks/Tags Phase 7 work.
 //!
-//! Mirrors the TS interfaces in
-//! `src/lib/features/tasks/{tasks.types.ts, task-metadata.types.ts}` exactly.
-//! Field names are camelCase over IPC; enum variants use kebab-case to match
+//! `Task` mirrors `src/lib/features/tasks/tasks.types.ts::TaskItem` and the
+//! metadata types mirror `src/lib/features/tasks/task-metadata.types.ts`
+//! exactly. Field names are camelCase over IPC; enum variants use kebab-case to match
 //! the TS string-literal unions (`'in-progress'`, `'highest'`, etc.).
 //!
 //! `Task` is parsed at `NoteEntry::from_content` time via
@@ -15,8 +15,9 @@ use serde::{Deserialize, Serialize};
 /// One task list item parsed from a note's body.
 ///
 /// Mirrors `tasks.types.ts::TaskItem`. `line_number` is 1-based to match
-/// the TS contract used by `toggleTask(filePath, lineNumber)`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+/// the TS contract used by `toggleTask(filePath, task)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, ts_rs::TS)]
+#[ts(export)]
 #[serde(rename_all = "camelCase")]
 pub struct Task {
 	/// Raw task text (without the `- [ ] ` prefix).
@@ -31,13 +32,36 @@ pub struct Task {
 	pub status: TaskStatus,
 	/// Structured metadata extracted from emoji signifiers in `text`.
 	pub metadata: TaskMetadata,
+	/// Index into the note's `NoteEntry.task_headings` of the nearest heading
+	/// above the task. Absent when the task sits before the first heading.
+	#[serde(skip_serializing_if = "Option::is_none", default)]
+	#[ts(optional)]
+	pub heading: Option<u32>,
+}
+
+/// One markdown heading of a note that has tasks, as stored in
+/// `NoteEntry.task_headings`. A task's ancestors follow from the levels of
+/// the headings before the one `Task.heading` points at.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, ts_rs::TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskHeading {
+	/// Number of `#` characters, 1 to 6.
+	pub level: u8,
+	/// Heading text without the `#` run, trimmed.
+	pub text: String,
+	/// 1-based line number within the whole file, frontmatter included, like
+	/// `Task.line_number`.
+	pub line: u32,
 }
 
 /// Task status parsed from the checkbox character. Mirrors
 /// `task-metadata.types.ts::TaskStatus` with kebab-case JSON values.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[ts(export)]
 #[serde(rename_all = "kebab-case")]
 pub enum TaskStatus {
+	#[default]
 	Todo,
 	Done,
 	Cancelled,
@@ -47,15 +71,10 @@ pub enum TaskStatus {
 	Important,
 }
 
-impl Default for TaskStatus {
-	fn default() -> Self {
-		TaskStatus::Todo
-	}
-}
-
 /// Task priority parsed from emoji signifiers (🔺/⏫/🔼/🔽/⏬). Mirrors
 /// `task-metadata.types.ts::TaskPriority` — note `'none'` is a valid value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[ts(export)]
 #[serde(rename_all = "kebab-case")]
 pub enum TaskPriority {
 	Highest,
@@ -68,7 +87,8 @@ pub enum TaskPriority {
 
 /// Recurrence rule extracted from the 🔁 signifier. The `text` field carries
 /// the raw recurrence text verbatim (e.g. `"every week"`, `"every 3 days"`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, ts_rs::TS)]
+#[ts(export)]
 #[serde(rename_all = "camelCase")]
 pub struct RecurrenceRule {
 	pub text: String,
@@ -77,43 +97,55 @@ pub struct RecurrenceRule {
 /// Structured metadata extracted from a task's raw text. Mirrors
 /// `task-metadata.types.ts::TaskMetadata` exactly — every field is optional
 /// except `description` and `tags` (which always serialize, possibly empty).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, ts_rs::TS)]
+#[ts(export)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskMetadata {
 	/// Clean task text with all signifiers stripped.
 	pub description: String,
 	/// Due date in YYYY-MM-DD format (📅).
 	#[serde(skip_serializing_if = "Option::is_none", default)]
+	#[ts(optional)]
 	pub due_date: Option<String>,
 	/// Scheduled date (⏳).
 	#[serde(skip_serializing_if = "Option::is_none", default)]
+	#[ts(optional)]
 	pub scheduled_date: Option<String>,
 	/// Start date (🛫).
 	#[serde(skip_serializing_if = "Option::is_none", default)]
+	#[ts(optional)]
 	pub start_date: Option<String>,
 	/// Created date (➕).
 	#[serde(skip_serializing_if = "Option::is_none", default)]
+	#[ts(optional)]
 	pub created_date: Option<String>,
 	/// Done date (✅).
 	#[serde(skip_serializing_if = "Option::is_none", default)]
+	#[ts(optional)]
 	pub done_date: Option<String>,
 	/// Cancelled date (❌).
 	#[serde(skip_serializing_if = "Option::is_none", default)]
+	#[ts(optional)]
 	pub cancelled_date: Option<String>,
 	/// Priority level.
 	#[serde(skip_serializing_if = "Option::is_none", default)]
+	#[ts(optional)]
 	pub priority: Option<TaskPriority>,
 	/// Recurrence rule (🔁).
 	#[serde(skip_serializing_if = "Option::is_none", default)]
+	#[ts(optional)]
 	pub recurrence: Option<RecurrenceRule>,
 	/// Task ID (🆔).
 	#[serde(skip_serializing_if = "Option::is_none", default)]
+	#[ts(optional)]
 	pub id: Option<String>,
 	/// Task IDs this task depends on (⛔).
 	#[serde(skip_serializing_if = "Option::is_none", default)]
+	#[ts(optional)]
 	pub depends_on: Option<Vec<String>>,
 	/// Action on completion (🏁).
 	#[serde(skip_serializing_if = "Option::is_none", default)]
+	#[ts(optional)]
 	pub on_completion: Option<String>,
 	/// Tags extracted from the description (e.g. `#work`, `#home`).
 	pub tags: Vec<String>,
@@ -122,11 +154,12 @@ pub struct TaskMetadata {
 /// Aggregate tag info returned by `VaultIndex::lookup_all_tags`. Mirrors
 /// the shape consumed by the TS `buildTagTree` (which expects
 /// `{ name, count, filePaths }`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[ts(export)]
 #[serde(rename_all = "camelCase")]
 pub struct TagAggregate {
 	/// Original-case tag name (first occurrence wins per
-	/// `tags.logic.ts::extractAllTags` semantics).
+	/// `utils/tag-extraction.ts::extractAllTags` semantics).
 	pub name: String,
 	/// Number of distinct notes that use this tag (case-insensitively).
 	pub count: usize,
@@ -134,9 +167,9 @@ pub struct TagAggregate {
 	pub file_paths: Vec<String>,
 }
 
-/// One file's worth of tasks, as returned by
-/// `VaultIndex::lookup_all_tasks`. Mirrors `tasks.types.ts::FileTaskGroup`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// One file's worth of tasks, as returned by `VaultIndex::lookup_all_tasks`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[ts(export)]
 #[serde(rename_all = "camelCase")]
 pub struct FileTaskGroup {
 	/// Absolute file path.
@@ -168,17 +201,45 @@ pub fn display_name(path: &str) -> String {
 /// Result of a single `toggle_task_status` mutation. Carries the updated
 /// content back to the frontend so it can sync `noteIndexStore` and the
 /// open editor without re-reading the file.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
+#[ts(export)]
 #[serde(rename_all = "camelCase")]
 pub struct ToggleTaskResult {
 	/// New file content after the toggle (entire body — frontend uses it
 	/// to update `noteIndexStore` and the editor view).
 	pub updated_content: String,
 	/// `UpdateResult` from the `VaultIndex::update_entry` call that ran
-	/// after the disk write. `changed: false` means the line was a no-op
-	/// (out of bounds or no checkbox); the disk file is untouched in that
-	/// case and the content equals the pre-call content.
+	/// after the disk write. `changed: false` means nothing was written (a
+	/// stale line, see `stale`, or `target` already the line's status); the
+	/// disk file is untouched in that case and the content equals the
+	/// pre-call content.
 	pub update_result: crate::vault::index::UpdateResult,
+	/// true when the line no longer held the expected task, so nothing was
+	/// written.
+	pub stale: bool,
+}
+
+/// Result of `write_task_text`: the note content after the call, the index
+/// diff, whether the line was stale, and the re-parsed task. The task carries
+/// the `metadata` (due date, priority) only Rust parses, for the Tasks view's
+/// write overlay.
+#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskTextWriteResult {
+	/// File content after the call; the pre-call content when nothing was
+	/// written.
+	pub updated_content: String,
+	/// `UpdateResult` of the index update after the write. `changed: false`
+	/// means nothing was written: a stale line, or the new text equals the
+	/// expected text.
+	pub update_result: crate::vault::index::UpdateResult,
+	/// true when the line no longer held the expected task, so nothing was
+	/// written.
+	pub stale: bool,
+	/// `parse_task_line` of the written line; `None` when nothing was written.
+	/// Its `heading` is always absent (the index entry carries it).
+	pub task: Option<Task>,
 }
 
 #[cfg(test)]

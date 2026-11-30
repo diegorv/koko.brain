@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach } from 'vitest';
 import { EditorSelection } from '@codemirror/state';
 import { simpleWidgetHandlers } from '#lib/core/markdown-editor/extensions/live-preview/inline/handlers/simple-widget-handlers.js';
 import { buildInlineDecorations } from '#lib/core/markdown-editor/extensions/live-preview/inline/inline-formatting-plugin.js';
+import { OrderedListMarkerWidget } from '#lib/core/markdown-editor/extensions/live-preview/widgets.js';
 import { settingsStore } from '#lib/core/settings/settings.store.svelte.js';
 import { createMarkdownState } from '../../../../test-helpers';
 
@@ -108,6 +109,10 @@ describe('simpleWidgetHandlers', () => {
 			const widget = decos.find((d) => d.kind === 'OrderedListMarkerWidget');
 			expect(widget).toBeDefined();
 		});
+
+		it('lets CodeMirror handle a click on the number so the cursor moves to the item', () => {
+			expect(new OrderedListMarkerWidget(1).ignoreEvent()).toBe(false);
+		});
 	});
 
 	describe('HardBreak', () => {
@@ -126,6 +131,19 @@ describe('simpleWidgetHandlers', () => {
 			const breakMark = decos.find((d) => d.class === 'cm-formatting-hard-break');
 			expect(breakMark).toBeUndefined();
 		});
+
+		// The HardBreak node includes its newline, so it ends at the next line's start.
+		it('keeps the trailing-space break hidden when the cursor is on the next line', () => {
+			const doc = 'one  \ntwo words\n\nx';
+			const decos = build(doc, 9); // middle of "two words"
+			expect(decos.find((d) => d.class === 'cm-formatting-hard-break')).toBeDefined();
+		});
+
+		it('keeps the backslash break hidden when the cursor is on the next line', () => {
+			const doc = 'one\\\ntwo words\n\nx';
+			const decos = build(doc, 8); // middle of "two words"
+			expect(decos.find((d) => d.class === 'cm-formatting-hard-break')).toBeDefined();
+		});
 	});
 
 	describe('InlineMath', () => {
@@ -136,6 +154,12 @@ describe('simpleWidgetHandlers', () => {
 			expect(widget).toBeDefined();
 			// Inline sites must construct the widget in inline mode (span + inline KaTeX).
 			expect(widget?.displayMode).toBe(false);
+		});
+
+		it('renders the $x^2$ source when the cursor is elsewhere on its line', () => {
+			const doc = 'paragraph $x^2$ more\n\nplain';
+			const decos = build(doc, 2); // cursor on "paragraph"
+			expect(decos.find((d) => d.kind === 'MathWidget')).toBeUndefined();
 		});
 	});
 

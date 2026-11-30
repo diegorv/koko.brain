@@ -1,23 +1,18 @@
-import { listen } from '@tauri-apps/api/event';
 import { toast } from 'svelte-sonner';
+import { EVENT_NAMES } from '#lib/contracts/events.js';
+import { call, on } from '#lib/contracts/ipc.js';
 import { vaultStore } from '#lib/core/vault/vault.store.svelte.js';
 import { executeAction } from '#lib/features/deep-link/deep-link.service.js';
 import type { CaptureAction, CaptureKind } from '#lib/features/deep-link/deep-link.types.js';
 import { debug, error } from '#lib/utils/debug.js';
 
 /**
- * Event emitted by the Rust side (`quick_capture::commands::capture_clipboard_now`
- * and the global-shortcut dispatcher in `lib.rs`) when a clipboard capture is
- * detected. The payload mirrors a kokobrain `CaptureAction` minus the `vault`
- * field, which the frontend fills from `vaultStore` before dispatching.
- */
-export const QC_CAPTURE_DETECTED_EVENT = 'qc:capture-detected';
-
-/**
- * Partial `CaptureAction` shape emitted by the Rust side. Missing `vault`,
+ * Partial `CaptureAction` shape the Rust side (`quick_capture::commands` and
+ * the global-shortcut dispatcher in `lib.rs`) emits on `qc:capture-detected`,
+ * built with `json!` so no type is generated. Missing `vault`,
  * which the frontend fills from `vaultStore` before dispatching. Image
- * clipboard bytes are always materialized to a temp file path by the Rust
- * side before this is emitted, so every shot payload carries a real `path`.
+ * clipboard bytes are always staged in a temp file by the Rust side before
+ * this is emitted, so every shot payload carries a real `path`.
  */
 export interface QuickCaptureDetectedPayload {
 	type: 'capture';
@@ -35,6 +30,13 @@ export interface QuickCaptureDetectedPayload {
 	sourceTitle?: string;
 	/** Browser tab URL (Chrome / Safari only). */
 	sourceUrl?: string;
+	/** `true` on a shot whose `path` is clipboard bytes staged in the OS temp dir. */
+	staged?: boolean;
+	/**
+	 * Set only on a composer capture: the id the composer waits on, answered
+	 * with `report_composer_capture_result`.
+	 */
+	composerRequestId?: string;
 }
 
 /**
@@ -57,9 +59,9 @@ export function registerQuickCaptureListener(): () => void {
 	// exists()-then-write uniqueness guard in `executeCaptureAction` race-free).
 	let queue: Promise<void> = Promise.resolve();
 
-	listen<QuickCaptureDetectedPayload>(QC_CAPTURE_DETECTED_EVENT, (event) => {
+	on(EVENT_NAMES.QC_CAPTURE_DETECTED, (payload) => {
 		queue = queue
-			.then(() => handleDetectedCapture(event.payload))
+			.then(() => handleDetectedCapture(payload as QuickCaptureDetectedPayload))
 			.catch((err) => {
 				// Keep the queue alive: one failed capture must not stall the rest.
 				error('QUICK_CAPTURE', 'Capture handler failed:', err);
@@ -81,28 +83,38 @@ export function registerQuickCaptureListener(): () => void {
 
 /**
  * Handles a single detected capture: fills `vault` from the active vault
- * and dispatches via `executeAction`. Exposed for unit tests so they don't
- * need a Tauri runtime.
+ * and dispatches via `executeAction`. A composer capture (one with a
+ * `composerRequestId`) is answered with whether its note was written, so
+ * the composer keeps its text until the write succeeded. Exposed for unit
+ * tests so they don't need a Tauri runtime.
  */
 export async function handleDetectedCapture(
 	payload: QuickCaptureDetectedPayload,
 ): Promise<void> {
+	const ok = await dispatchCapture(payload);
+	if (payload.composerRequestId !== undefined) {
+		await call('report_composer_capture_result', { requestId: payload.composerRequestId, ok });
+	}
+}
+
+/** Dispatches one capture; `true` once its note is written. */
+async function dispatchCapture(payload: QuickCaptureDetectedPayload): Promise<boolean> {
 	const vaultPath = vaultStore.path;
 	const vaultName = vaultStore.name;
 	if (!vaultPath || !vaultName) {
 		error('QUICK_CAPTURE', 'No vault open; ignoring capture');
 		toast.error('Open a vault before capturing');
-		return;
+		return false;
 	}
 
 	const action = buildCaptureAction(payload, vaultName);
 	if (!action) {
 		error('QUICK_CAPTURE', 'Invalid capture payload:', payload);
-		return;
+		return false;
 	}
 
 	debug('QUICK_CAPTURE', 'Dispatching capture:', action.kind);
-	await executeAction(action, vaultPath);
+	return executeAction(action, vaultPath);
 }
 
 /**
@@ -146,6 +158,7 @@ export function buildCaptureAction(
 				kind: 'shot',
 				path: payload.path,
 				mime: payload.mime,
+				...(payload.staged === true ? { staged: true } : {}),
 			};
 		case 'file':
 			if (typeof payload.path !== 'string' || payload.path.length === 0) return null;

@@ -1,3 +1,5 @@
+import type { ThemePackage } from './theme-package.logic';
+
 /** Color tokens for the application UI shell */
 export interface UIColors {
 	/** File explorer / sidebar background */
@@ -6,8 +8,6 @@ export interface UIColors {
 	foreground: string;
 	/** Editor content area background */
 	card: string;
-	/** Text on card surfaces */
-	cardForeground: string;
 	/** Popover/dropdown background */
 	popover: string;
 	/** Text in popovers */
@@ -70,8 +70,6 @@ export interface UIColors {
 	rightSidebarAccent: string;
 	/** Right sidebar primary accent color (headings, links) */
 	rightSidebarPrimary: string;
-	/** Right sidebar border/separator color */
-	rightSidebarBorder: string;
 	/** Editor content area background */
 	editorBg: string;
 	/** Editor primary text color */
@@ -94,14 +92,34 @@ export interface UIColors {
 	settingItemBg: string;
 	/** Input field background */
 	inputBg: string;
-	/** Input field text color */
-	inputText: string;
 	/** Status bar background */
 	statusBarBg: string;
 	/** Status bar text color */
 	statusBarFg: string;
 	/** Switch unchecked track background */
 	switchUncheckedBg: string;
+	/** Type palette red: an icon whose `_color` is `red` */
+	typeRed: string;
+	/** Type palette orange: an icon whose `_color` is `orange` */
+	typeOrange: string;
+	/** Type palette yellow: an icon whose `_color` is `yellow` */
+	typeYellow: string;
+	/** Type palette green: an icon whose `_color` is `green` */
+	typeGreen: string;
+	/** Type palette teal: an icon whose `_color` is `teal` */
+	typeTeal: string;
+	/** Type palette blue: an icon whose `_color` is `blue` */
+	typeBlue: string;
+	/** Type palette purple: an icon whose `_color` is `purple` */
+	typePurple: string;
+	/** Type palette pink: an icon whose `_color` is `pink` */
+	typePink: string;
+	/** Type palette gray: an icon whose `_color` is `gray` */
+	typeGray: string;
+	/** Warning text in the sidebars (an overdue 1:1) */
+	warning: string;
+	/** Success text in the sidebars and editor (up to date, synced, done) */
+	success: string;
 }
 
 /** Color tokens for CodeMirror syntax highlighting */
@@ -149,19 +167,7 @@ export interface PreviewColors {
 	tableBorder: string;
 	tableHeaderBg: string;
 	tableAlt: string;
-	tableHover: string;
 	footnote: string;
-	frontmatterBg: string;
-	frontmatterBorder: string;
-	frontmatterLabel: string;
-	frontmatterCountBg: string;
-	frontmatterCountText: string;
-	frontmatterRowBorder: string;
-	frontmatterKey: string;
-	frontmatterValue: string;
-	frontmatterTagBg: string;
-	frontmatterTagText: string;
-	frontmatterTagX: string;
 	collectionBg: string;
 	collectionBorder: string;
 	collectionHeader: string;
@@ -224,4 +230,22 @@ export interface AppearanceSettings {
 	activeTheme: string;
 	/** Array of available themes (includes built-in + user-created) */
 	themes: Theme[];
+	/**
+	 * True once saved copies of built-in themes stopped overriding the code.
+	 * Before that, a saved built-in that differs from the code is kept as an
+	 * "(edited)" copy so a user's in-place edit is not lost.
+	 */
+	builtinsFromCode?: boolean;
+	/**
+	 * True once the 22 themes that used to be built in were moved to the
+	 * catalog. Before that, the active one becomes an installed package rebuilt
+	 * from its saved colors and the others are dropped (`loadAppearance`).
+	 */
+	exBuiltinsMigrated?: boolean;
+	/**
+	 * Packages installed from the online catalog, stored as their source. Each
+	 * one's built theme also sits in `themes` under the package name; on load
+	 * that copy is rebuilt from the package (`loadAppearance`).
+	 */
+	installed?: ThemePackage[];
 }

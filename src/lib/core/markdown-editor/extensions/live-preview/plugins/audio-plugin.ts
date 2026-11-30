@@ -3,13 +3,14 @@ import type { EditorState } from '@codemirror/state';
 import { Decoration, type DecorationSet } from '@codemirror/view';
 import { findMediaBlock } from '../parsers/media';
 import { MediaWidget } from '../widgets';
-import { hiddenLineDeco } from '../styles';
+import { hideLines } from '../core/hide-lines';
 import { blockDecorator } from '../core/block-decorator';
-import { shouldShowSource } from '../core/should-show-source';
+import { revealPredicate } from '../core/reveal';
 import { getAllLines } from '../core/get-all-lines';
 
 /** Computes audio block decorations */
 export function computeAudioBlocks(state: EditorState): DecorationSet {
+	const isRevealed = revealPredicate(state);
 	const lines = getAllLines(state);
 	const builder = new RangeSetBuilder<Decoration>();
 	let idx = 0;
@@ -20,7 +21,7 @@ export function computeAudioBlocks(state: EditorState): DecorationSet {
 			const { block, endIdx } = result;
 
 			// When cursor is outside, replace opening line with widget and hide remaining lines
-			if (!shouldShowSource(state, block.openFrom, block.closeTo)) {
+			if (!isRevealed(block.openFrom, block.closeTo)) {
 				const widget = new MediaWidget('audio', block.src);
 
 				// Opening line: replace with MediaWidget
@@ -31,10 +32,7 @@ export function computeAudioBlocks(state: EditorState): DecorationSet {
 				);
 
 				// Content lines + closing line: hide (for multi-line blocks)
-				for (let i = idx + 1; i <= endIdx; i++) {
-					builder.add(lines[i].from, lines[i].from, hiddenLineDeco);
-					builder.add(lines[i].from, lines[i].to, Decoration.replace({}));
-				}
+				hideLines(builder, state.doc, lines[idx].number + 1, lines[endIdx].number);
 			}
 
 			idx = endIdx + 1;

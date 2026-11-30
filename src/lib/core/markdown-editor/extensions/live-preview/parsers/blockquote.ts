@@ -1,5 +1,6 @@
 import { syntaxTree } from '@codemirror/language';
 import type { EditorState } from '@codemirror/state';
+import { calloutHeaderOf } from './callout';
 
 /** Range positions for a blockquote `> ` prefix, with nesting depth */
 export interface BlockquoteMarkRange {
@@ -8,26 +9,24 @@ export interface BlockquoteMarkRange {
 	depth: number;
 }
 
-/** Matches callout syntax `> [!type]` to exclude from plain blockquote detection */
-export const CALLOUT_RE = /^>\s*\[![\w-]+\]/;
-
 /**
  * Finds the blockquote mark range using the Lezer syntax tree.
- * Counts QuoteMark nodes for nesting depth, excludes callout syntax.
- * Returns null if the line is not a blockquote or is a callout.
+ * Counts QuoteMark nodes for nesting depth.
+ * Returns null if the line is not a blockquote or its innermost blockquote is
+ * a callout (header and content lines alike, nested `> > [!type]` included):
+ * the callout field draws those. A plain quote nested in a callout gets a
+ * range past the callout's own `>` prefixes, which the callout field hides,
+ * with depth counted from there.
  */
 export function findBlockquoteMarkRange(
 	state: EditorState,
 	from: number,
 	to: number,
 ): BlockquoteMarkRange | null {
-	// Exclude callout syntax (Obsidian-specific, not in Lezer grammar)
-	const lineText = state.doc.sliceString(from, to);
-	if (CALLOUT_RE.test(lineText)) return null;
-
 	const quoteMarks: { from: number; to: number }[] = [];
+	const tree = syntaxTree(state);
 
-	syntaxTree(state).iterate({
+	tree.iterate({
 		from,
 		to,
 		enter: (node) => {
@@ -39,8 +38,22 @@ export function findBlockquoteMarkRange(
 
 	if (quoteMarks.length === 0) return null;
 
-	const depth = quoteMarks.length;
 	const lastMark = quoteMarks[quoteMarks.length - 1];
+
+	// Callout syntax is Obsidian-specific, so it is not in the Lezer grammar
+	let skip = 0;
+	let innermost = true;
+	for (let node = tree.resolveInner(lastMark.from, 1).parent; node; node = node.parent) {
+		if (node.name !== 'Blockquote') continue;
+		const header = calloutHeaderOf(state, node);
+		if (header) {
+			if (innermost) return null;
+			skip = header.depth;
+			break;
+		}
+		innermost = false;
+	}
+	if (skip >= quoteMarks.length) return null;
 
 	// Include trailing space after last QuoteMark if present
 	let markTo = lastMark.to;
@@ -49,8 +62,10 @@ export function findBlockquoteMarkRange(
 	}
 
 	return {
-		markFrom: from,
+		// Starts at the first `>`, not the line start: in `- > quote` the list
+		// marker before it belongs to the list, not the blockquote.
+		markFrom: quoteMarks[skip].from,
 		markTo,
-		depth,
+		depth: quoteMarks.length - skip,
 	};
 }

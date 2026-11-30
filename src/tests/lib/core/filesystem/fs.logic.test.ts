@@ -1,16 +1,21 @@
 import { describe, it, expect } from 'vitest';
 import {
 	findNodeByPath,
+	findFileNode,
 	getParentPath,
+	renamedPath,
 	getFileName,
 	getFileExtension,
 	isMarkdownFile,
-	isCollectionFile,
 	isViewFile,
 	isCanvasFile,
 	isKanbanFile,
 	isBinaryFile,
 	isValidFileName,
+	getFileNameError,
+	fileOperationErrorMessage,
+	PreDeleteSaveError,
+	TargetExistsError,
 	getLanguageForFile,
 	collectAllDirPaths,
 	collectFilePathsUnder,
@@ -20,13 +25,60 @@ import {
 	getRelativePath,
 	validateDragDrop,
 	applyFolderOrder,
-	attachFileCounts,
+	removeNodeByPath,
+	resolveRescanParents,
+	naturalCompare,
+	compareTreeNodes,
+	insertTreeNode,
+	moveTreeNode,
+	type TreeOrder,
 } from '#lib/core/filesystem/fs.logic.js';
 import type { FileTreeNode } from '#lib/core/filesystem/fs.types.js';
+import sortParity from '../../../fixtures/natural-sort-parity.fixture.json';
 
 function makeNode(name: string, isDirectory: boolean, children?: FileTreeNode[]): FileTreeNode {
 	return { name, path: `/vault/${name}`, isDirectory, children };
 }
+
+describe('findFileNode', () => {
+	const tree: FileTreeNode[] = [
+		{
+			name: 'folder',
+			path: '/vault/folder',
+			isDirectory: true,
+			children: [
+				{ name: 'sub', path: '/vault/folder/sub', isDirectory: true, children: [
+					{ name: 'deep.md', path: '/vault/folder/sub/deep.md', isDirectory: false },
+				] },
+				{ name: 'nested.md', path: '/vault/folder/nested.md', isDirectory: false },
+			],
+		},
+		{ name: 'root.md', path: '/vault/root.md', isDirectory: false },
+	];
+
+	it('finds a root-level and a nested file', () => {
+		expect(findFileNode(tree, '/vault', '/vault/root.md')).toBe(tree[1]);
+		expect(findFileNode(tree, '/vault', '/vault/folder/sub/deep.md')!.name).toBe('deep.md');
+	});
+
+	it('returns null for a directory path', () => {
+		expect(findFileNode(tree, '/vault', '/vault/folder')).toBeNull();
+		expect(findFileNode(tree, '/vault', '/vault/folder/sub')).toBeNull();
+	});
+
+	it('returns null for a path the tree lacks', () => {
+		expect(findFileNode(tree, '/vault', '/vault/folder/missing.md')).toBeNull();
+		expect(findFileNode(tree, '/vault', '/vault/new/a.md')).toBeNull();
+		expect(findFileNode(tree, '/vault', '/vault/root.md/x')).toBeNull();
+	});
+
+	it('returns null for the vault root, a path outside it and an empty tree', () => {
+		expect(findFileNode(tree, '/vault', '/vault')).toBeNull();
+		expect(findFileNode(tree, '/vault', '/vaultx/root.md')).toBeNull();
+		expect(findFileNode(tree, '/vault', '/other/root.md')).toBeNull();
+		expect(findFileNode([], '/vault', '/vault/root.md')).toBeNull();
+	});
+});
 
 describe('findNodeByPath', () => {
 	const tree: FileTreeNode[] = [
@@ -65,6 +117,20 @@ describe('findNodeByPath', () => {
 
 	it('returns null for empty tree', () => {
 		expect(findNodeByPath([], '/vault/file.md')).toBeNull();
+	});
+});
+
+describe('renamedPath', () => {
+	it('puts the new name in the old path\'s folder', () => {
+		expect(renamedPath('/vault/notes/Standup.md', 'Daily sync.md')).toBe('/vault/notes/Daily sync.md');
+	});
+
+	it('keeps a vault-root note at the root', () => {
+		expect(renamedPath('/vault/Standup.md', 'Retro.md')).toBe('/vault/Retro.md');
+	});
+
+	it('returns the old path for the same name', () => {
+		expect(renamedPath('/vault/Standup.md', 'Standup.md')).toBe('/vault/Standup.md');
 	});
 });
 
@@ -133,21 +199,6 @@ describe('isMarkdownFile', () => {
 
 	it('is case insensitive', () => {
 		expect(isMarkdownFile('hello.MD')).toBe(true);
-	});
-});
-
-describe('isCollectionFile', () => {
-	it('returns true for .collection files', () => {
-		expect(isCollectionFile('test.collection')).toBe(true);
-	});
-
-	it('returns false for other files', () => {
-		expect(isCollectionFile('test.md')).toBe(false);
-		expect(isCollectionFile('test.txt')).toBe(false);
-	});
-
-	it('is case insensitive', () => {
-		expect(isCollectionFile('test.COLLECTION')).toBe(true);
 	});
 });
 
@@ -298,10 +349,14 @@ describe('getLanguageForFile', () => {
 		expect(getLanguageForFile('data.xyz')).toBeNull();
 	});
 
-	it('returns YAML LanguageDescription for .collection files', () => {
-		const result = getLanguageForFile('database.collection');
+	it('returns YAML LanguageDescription for .view files', () => {
+		const result = getLanguageForFile('database.view');
 		expect(result).not.toBeNull();
 		expect(result!.name).toBe('YAML');
+	});
+
+	it('returns null for .collection files, like any unknown extension', () => {
+		expect(getLanguageForFile('database.collection')).toBeNull();
 	});
 
 	it('returns JSON LanguageDescription for .canvas files', () => {
@@ -345,6 +400,67 @@ describe('isValidFileName', () => {
 	it('returns false for names with path separators', () => {
 		expect(isValidFileName('path/file')).toBe(false);
 		expect(isValidFileName('path\\file')).toBe(false);
+	});
+});
+
+describe('getFileNameError', () => {
+	it('returns null for a valid name', () => {
+		expect(getFileNameError('my notes.md')).toBeNull();
+	});
+
+	it('rejects an empty or whitespace-only name', () => {
+		expect(getFileNameError('')).toBe('Name cannot be empty');
+		expect(getFileNameError('   ')).toBe('Name cannot be empty');
+	});
+
+	it('rejects a leading dot', () => {
+		expect(getFileNameError('.hidden')).toBe('Name cannot start with "."');
+	});
+
+	it('names the forbidden character it found', () => {
+		expect(getFileNameError('a:b.md')).toBe('Name cannot contain ":"');
+		expect(getFileNameError('a/b.md')).toBe('Name cannot contain "/"');
+		expect(getFileNameError('what?.md')).toBe('Name cannot contain "?"');
+		expect(getFileNameError('a\\b')).toBe('Name cannot contain "\\"');
+	});
+
+	it('rejects control characters without echoing them', () => {
+		expect(getFileNameError('a\tb.md')).toBe('Name cannot contain control characters');
+	});
+});
+
+describe('PreDeleteSaveError', () => {
+	it('names the note whose save failed and keeps its path', () => {
+		const err = new PreDeleteSaveError('/vault/a.md');
+		expect(err).toBeInstanceOf(Error);
+		expect(err.path).toBe('/vault/a.md');
+		expect(err.message).toBe('Could not save "/vault/a.md" before moving it to the Trash');
+	});
+});
+
+describe('TargetExistsError', () => {
+	it('names the taken name in a message for the user', () => {
+		const err = new TargetExistsError('note.md');
+		expect(err).toBeInstanceOf(Error);
+		expect(err.name).toBe('TargetExistsError');
+		expect(err.message).toBe('"note.md" already exists in this folder');
+	});
+});
+
+describe('fileOperationErrorMessage', () => {
+	it('names the operation, the item and the Error message', () => {
+		expect(fileOperationErrorMessage('rename', 'a.md', new Error('"b.md" already exists in this folder')))
+			.toBe('Could not rename "a.md": "b.md" already exists in this folder');
+	});
+
+	it('uses a thrown string as the reason (Tauri plugin errors are strings)', () => {
+		expect(fileOperationErrorMessage('move', 'a.md', 'Permission denied (os error 13)'))
+			.toBe('Could not move "a.md": Permission denied (os error 13)');
+	});
+
+	it('puts the name where the action places {name}', () => {
+		expect(fileOperationErrorMessage('move {name} to the Trash', 'a.md', 'trash is not writable'))
+			.toBe('Could not move "a.md" to the Trash: trash is not writable');
 	});
 });
 
@@ -395,99 +511,6 @@ describe('countFiles', () => {
 	});
 });
 
-describe('attachFileCounts', () => {
-	it('sets fileCount on directory nodes with direct files', () => {
-		const tree: FileTreeNode[] = [
-			makeNode('folder', true, [
-				makeNode('a.md', false),
-				makeNode('b.md', false),
-			]),
-		];
-		attachFileCounts(tree);
-		expect(tree[0].fileCount).toBe(2);
-	});
-
-	it('counts files recursively through nested directories', () => {
-		const tree: FileTreeNode[] = [
-			makeNode('root', true, [
-				makeNode('sub', true, [
-					makeNode('deep.md', false),
-					makeNode('deep2.md', false),
-				]),
-				makeNode('top.md', false),
-			]),
-		];
-		attachFileCounts(tree);
-		expect(tree[0].fileCount).toBe(3);
-		expect(tree[0].children![0].fileCount).toBe(2);
-	});
-
-	it('returns total file count across all root nodes', () => {
-		const tree: FileTreeNode[] = [
-			makeNode('a.md', false),
-			makeNode('b.md', false),
-			makeNode('folder', true, [
-				makeNode('c.md', false),
-			]),
-		];
-		const total = attachFileCounts(tree);
-		expect(total).toBe(3);
-		expect(tree[2].fileCount).toBe(1);
-	});
-
-	it('sets fileCount to 0 for empty directories', () => {
-		const tree: FileTreeNode[] = [
-			makeNode('empty', true, []),
-		];
-		attachFileCounts(tree);
-		expect(tree[0].fileCount).toBe(0);
-	});
-
-	it('does not set fileCount on file nodes', () => {
-		const tree: FileTreeNode[] = [
-			makeNode('file.md', false),
-		];
-		attachFileCounts(tree);
-		expect(tree[0].fileCount).toBeUndefined();
-	});
-
-	it('returns 0 for empty tree', () => {
-		expect(attachFileCounts([])).toBe(0);
-	});
-
-	it('handles null/undefined input gracefully', () => {
-		expect(attachFileCounts(null as unknown as FileTreeNode[])).toBe(0);
-		expect(attachFileCounts(undefined as unknown as FileTreeNode[])).toBe(0);
-	});
-
-	it('does not count subdirectories as files', () => {
-		const tree: FileTreeNode[] = [
-			makeNode('root', true, [
-				makeNode('sub1', true, []),
-				makeNode('sub2', true, [
-					makeNode('a.md', false),
-				]),
-			]),
-		];
-		attachFileCounts(tree);
-		expect(tree[0].fileCount).toBe(1);
-		expect(tree[0].children![0].fileCount).toBe(0);
-		expect(tree[0].children![1].fileCount).toBe(1);
-	});
-
-	it('mutates nodes in-place', () => {
-		const tree: FileTreeNode[] = [
-			makeNode('folder', true, [
-				makeNode('a.md', false),
-			]),
-		];
-		const folderRef = tree[0];
-		attachFileCounts(tree);
-		expect(folderRef).toBe(tree[0]);
-		expect(folderRef.fileCount).toBe(1);
-	});
-});
-
 describe('collectAllDirPaths', () => {
 	it('collects all directory paths', () => {
 		const tree: FileTreeNode[] = [
@@ -513,6 +536,60 @@ describe('collectAllDirPaths', () => {
 			{ name: 'a.md', path: '/vault/a.md', isDirectory: false },
 		];
 		expect(collectAllDirPaths(tree)).toEqual(new Set());
+	});
+});
+
+describe('resolveRescanParents', () => {
+	const tree: FileTreeNode[] = [
+		{
+			name: 'docs', path: '/vault/docs', isDirectory: true, children: [
+				{ name: 'sub', path: '/vault/docs/sub', isDirectory: true, children: [] },
+			],
+		},
+		{ name: 'other', path: '/vault/other', isDirectory: true, children: [] },
+	];
+
+	it('keeps a parent that is already in the tree', () => {
+		expect(resolveRescanParents(['/vault/docs/sub/a.md'], '/vault', tree)).toEqual(['/vault/docs/sub']);
+	});
+
+	it('keeps the vault root for a file directly under it', () => {
+		expect(resolveRescanParents(['/vault/a.md'], '/vault', tree)).toEqual(['/vault']);
+	});
+
+	it('walks a missing parent up to the nearest folder in the tree', () => {
+		expect(resolveRescanParents(['/vault/docs/new-a/new-b/f.md'], '/vault', tree)).toEqual(['/vault/docs']);
+	});
+
+	it('walks up to the vault root when no ancestor is in the tree', () => {
+		expect(resolveRescanParents(['/vault/fresh/deep/f.md'], '/vault', tree)).toEqual(['/vault']);
+	});
+
+	it('deduplicates parents that collapse to the same ancestor', () => {
+		const paths = ['/vault/docs/x/1.md', '/vault/docs/y/2.md', '/vault/docs/x/3.md'];
+		expect(resolveRescanParents(paths, '/vault', tree)).toEqual(['/vault/docs']);
+	});
+
+	it('drops a parent nested under another parent in the set', () => {
+		const paths = ['/vault/docs/sub/a.md', '/vault/docs/b.md', '/vault/other/c.md'];
+		expect(resolveRescanParents(paths, '/vault', tree)).toEqual(['/vault/docs', '/vault/other']);
+	});
+
+	it('collapses everything into the vault root when the root is rescanned', () => {
+		const paths = ['/vault/docs/sub/a.md', '/vault/new/b.md'];
+		expect(resolveRescanParents(paths, '/vault', tree)).toEqual(['/vault']);
+	});
+
+	it('skips paths outside the vault, including a sibling sharing its prefix', () => {
+		expect(resolveRescanParents(['/elsewhere/a.md', '/vault2/b.md'], '/vault', tree)).toEqual([]);
+	});
+
+	it('returns an empty list for no paths', () => {
+		expect(resolveRescanParents([], '/vault', tree)).toEqual([]);
+	});
+
+	it('walks up to the vault root on an empty tree', () => {
+		expect(resolveRescanParents(['/vault/docs/a.md'], '/vault', [])).toEqual(['/vault']);
 	});
 });
 
@@ -787,6 +864,25 @@ describe('applyFolderOrder', () => {
 		expect(result[1].children!.map((n) => n.name)).toEqual(['done', 'backlog', 'active']);
 	});
 
+	it('keeps the natural scan order for nodes without an override', () => {
+		// scan_vault already sorts naturally; a second name sort here would
+		// visibly re-sort the tree after the first render.
+		const nodes: FileTreeNode[] = [
+			makeDir('Day 9'),
+			makeDir('Day 10'),
+			makeDir('Day 11'),
+			makeFile('note 1.md'),
+			makeFile('Note 2.md'),
+			makeFile('Note 10.md'),
+		];
+		const order = { '.': ['Day 11'] };
+		const co = new Map([[`${vault}/Note 10.md`, 1]]);
+		const result = applyFolderOrder(nodes, order, vault, vault, co);
+		expect(result.map((n) => n.name)).toEqual([
+			'Day 11', 'Day 9', 'Day 10', 'Note 10.md', 'note 1.md', 'Note 2.md',
+		]);
+	});
+
 	it('ignores order entries that reference non-existent folders', () => {
 		const nodes: FileTreeNode[] = [
 			makeDir('Alpha'),
@@ -871,5 +967,213 @@ describe('applyFolderOrder', () => {
 			const result = applyFolderOrder(nodes, {}, vault, vault, co);
 			expect(result[0].children!.map((n) => n.name)).toEqual(['a.md', 'z.md']);
 		});
+	});
+});
+
+describe('removeNodeByPath', () => {
+	const tree = (): FileTreeNode[] => [
+		{ name: 'a.md', path: '/v/a.md', isDirectory: false },
+		{
+			name: 'dir',
+			path: '/v/dir',
+			isDirectory: true,
+			children: [
+				{ name: 'b.md', path: '/v/dir/b.md', isDirectory: false },
+				{ name: 'sub', path: '/v/dir/sub', isDirectory: true, children: [{ name: 'c.md', path: '/v/dir/sub/c.md', isDirectory: false }] },
+			],
+		},
+	];
+
+	it('removes a top-level file', () => {
+		expect(removeNodeByPath(tree(), '/v/a.md').map((n) => n.path)).toEqual(['/v/dir']);
+	});
+
+	it('removes a nested file and keeps its siblings', () => {
+		const out = removeNodeByPath(tree(), '/v/dir/sub/c.md');
+		expect(out[1].children![1].children).toEqual([]);
+		expect(out[1].children![0].path).toBe('/v/dir/b.md');
+	});
+
+	it('removes a folder with everything under it', () => {
+		expect(removeNodeByPath(tree(), '/v/dir/sub')[1].children!.map((n) => n.path)).toEqual(['/v/dir/b.md']);
+	});
+
+	it('returns the same array when the path is not in the tree', () => {
+		const input = tree();
+		expect(removeNodeByPath(input, '/v/missing.md')).toBe(input);
+	});
+
+	it('does not mutate the input tree', () => {
+		const input = tree();
+		removeNodeByPath(input, '/v/dir/b.md');
+		expect(input[1].children!.map((n) => n.path)).toEqual(['/v/dir/b.md', '/v/dir/sub']);
+	});
+
+	it('handles an empty tree', () => {
+		expect(removeNodeByPath([], '/v/a.md')).toEqual([]);
+	});
+});
+
+describe('naturalCompare (parity with Rust natural_cmp)', () => {
+	for (const { name, expected } of sortParity.cases) {
+		it(`orders every pair: ${name}`, () => {
+			for (let i = 0; i < expected.length; i++) {
+				for (let j = i + 1; j < expected.length; j++) {
+					expect(naturalCompare(expected[i], expected[j]), `${expected[i]} < ${expected[j]}`).toBeLessThan(0);
+					expect(naturalCompare(expected[j], expected[i]), `${expected[j]} > ${expected[i]}`).toBeGreaterThan(0);
+				}
+			}
+		});
+
+		it(`sorts the reversed list back: ${name}`, () => {
+			expect([...expected].reverse().sort(naturalCompare)).toEqual(expected);
+		});
+	}
+
+	it('returns 0 only for identical names', () => {
+		expect(naturalCompare('a.md', 'a.md')).toBe(0);
+		expect(naturalCompare('', '')).toBe(0);
+		expect(naturalCompare('', 'a')).toBeLessThan(0);
+	});
+});
+
+describe('compareTreeNodes', () => {
+	it('puts directories before files, then natural name order', () => {
+		const nodes: FileTreeNode[] = [
+			{ name: 'Day 1.md', path: '/v/Day 1.md', isDirectory: false },
+			{ name: 'Day 10', path: '/v/Day 10', isDirectory: true, children: [] },
+			{ name: 'Day 9', path: '/v/Day 9', isDirectory: true, children: [] },
+		];
+		expect([...nodes].sort(compareTreeNodes).map((n) => n.name)).toEqual(['Day 9', 'Day 10', 'Day 1.md']);
+	});
+});
+
+describe('insertTreeNode', () => {
+	const order = (extra: Partial<TreeOrder> = {}): TreeOrder => ({ vaultPath: '/v', folderOrder: {}, ...extra });
+	const file = (path: string): FileTreeNode => ({ name: path.split('/').pop()!, path, isDirectory: false });
+	const dir = (path: string, children: FileTreeNode[] = []): FileTreeNode => ({ name: path.split('/').pop()!, path, isDirectory: true, children });
+	const tree = (): FileTreeNode[] => [
+		dir('/v/Daily', [file('/v/Daily/Note 2.md'), file('/v/Daily/Note 10.md')]),
+		dir('/v/Projects'),
+		file('/v/a.md'),
+		file('/v/c.md'),
+	];
+
+	it('inserts a root file in natural name order', () => {
+		const out = insertTreeNode(tree(), file('/v/b.md'), order(), 1);
+		expect(out.map((n) => n.name)).toEqual(['Daily', 'Projects', 'a.md', 'b.md', 'c.md']);
+	});
+
+	it('inserts a nested file in natural order and keeps untouched branches', () => {
+		const input = tree();
+		const out = insertTreeNode(input, file('/v/Daily/Note 3.md'), order(), 1);
+		expect(out[0].children!.map((n) => n.name)).toEqual(['Note 2.md', 'Note 3.md', 'Note 10.md']);
+		expect(out[1]).toBe(input[1]);
+		expect(input[0].children).toHaveLength(2);
+	});
+
+	it('inserts a folder before the files of its level', () => {
+		const out = insertTreeNode(tree(), dir('/v/Zed'), order(), 1);
+		expect(out.map((n) => n.name)).toEqual(['Daily', 'Projects', 'Zed', 'a.md', 'c.md']);
+	});
+
+	it('creates missing ancestor folders with the given time', () => {
+		const out = insertTreeNode(tree(), file('/v/Archive/2026/x.md'), order(), 42);
+		expect(out.map((n) => n.name)).toEqual(['Archive', 'Daily', 'Projects', 'a.md', 'c.md']);
+		expect(out[0]).toMatchObject({ isDirectory: true, modifiedAt: 42, createdAt: 42 });
+		expect(out[0].children![0]).toMatchObject({ path: '/v/Archive/2026', isDirectory: true });
+		expect(out[0].children![0].children!.map((n) => n.path)).toEqual(['/v/Archive/2026/x.md']);
+	});
+
+	it('returns the same tree when the path is already there', () => {
+		const input = tree();
+		expect(insertTreeNode(input, file('/v/Daily/Note 2.md'), order(), 1)).toBe(input);
+	});
+
+	it('returns the same tree for a path outside the vault', () => {
+		const input = tree();
+		expect(insertTreeNode(input, file('/other/x.md'), order(), 1)).toBe(input);
+	});
+
+	it('inserts into an empty tree', () => {
+		expect(insertTreeNode([], file('/v/a.md'), order(), 1).map((n) => n.path)).toEqual(['/v/a.md']);
+	});
+
+	it('applies folder-order.json to the level it inserts into', () => {
+		const out = insertTreeNode(tree(), dir('/v/Archive'), order({ folderOrder: { '.': ['Projects'] } }), 1);
+		expect(out.map((n) => n.name)).toEqual(['Projects', 'Archive', 'Daily', 'a.md', 'c.md']);
+	});
+
+	it('returns the same tree for a dot-prefixed name, which scan_vault hides', () => {
+		const input = tree();
+		expect(insertTreeNode(input, file('/v/.x.md'), order(), 1)).toBe(input);
+		expect(insertTreeNode(input, file('/v/Daily/.hidden.md'), order(), 1)).toBe(input);
+		expect(insertTreeNode(input, file('/v/.kokobrain/a.md'), order(), 1)).toBe(input);
+		expect(insertTreeNode(input, dir('/v/.git'), order(), 1)).toBe(input);
+	});
+
+	it('puts files with _order first, the new file among the unordered ones by name', () => {
+		const contentOrder = new Map([['/v/c.md', 1]]);
+		const input = applyFolderOrder(tree(), {}, '/v', '/v', contentOrder);
+		const out = insertTreeNode(input, file('/v/b.md'), order({ contentOrder }), 1);
+		expect(out.map((n) => n.name)).toEqual(['Daily', 'Projects', 'c.md', 'a.md', 'b.md']);
+	});
+});
+
+describe('moveTreeNode', () => {
+	const order: TreeOrder = { vaultPath: '/v', folderOrder: {} };
+	const tree = (): FileTreeNode[] => [
+		{
+			name: 'Inbox',
+			path: '/v/Inbox',
+			isDirectory: true,
+			modifiedAt: 5,
+			children: [
+				{ name: 'sub', path: '/v/Inbox/sub', isDirectory: true, children: [{ name: 'n.md', path: '/v/Inbox/sub/n.md', isDirectory: false }] },
+				{ name: 'b.md', path: '/v/Inbox/b.md', isDirectory: false },
+				{ name: 'a 10.md', path: '/v/Inbox/a 10.md', isDirectory: false },
+			],
+		},
+		{ name: 'Projects', path: '/v/Projects', isDirectory: true, children: [] },
+		{ name: 'z.md', path: '/v/z.md', isDirectory: false, modifiedAt: 7, createdAt: 3 },
+	];
+
+	it('renames a file and re-sorts it among its siblings, keeping its times', () => {
+		const input = tree();
+		const out = moveTreeNode(input, '/v/z.md', '/v/a.md', input[2], order, 1);
+		expect(out.map((n) => n.path)).toEqual(['/v/Inbox', '/v/Projects', '/v/a.md']);
+		expect(out[2]).toMatchObject({ name: 'a.md', modifiedAt: 7, createdAt: 3 });
+	});
+
+	it('moves a folder with its subtree, rewriting every path', () => {
+		const input = tree();
+		const out = moveTreeNode(input, '/v/Inbox', '/v/Projects/Box', input[0], order, 1);
+		expect(out.map((n) => n.path)).toEqual(['/v/Projects', '/v/z.md']);
+		const box = out[0].children![0];
+		expect(box).toMatchObject({ name: 'Box', path: '/v/Projects/Box', modifiedAt: 5 });
+		expect(box.children!.map((n) => n.path)).toEqual(['/v/Projects/Box/sub', '/v/Projects/Box/a 10.md', '/v/Projects/Box/b.md']);
+		expect(box.children![0].children![0].path).toBe('/v/Projects/Box/sub/n.md');
+	});
+
+	it('keeps the node already at the target and only drops the source', () => {
+		const input = tree();
+		const existing = { name: 'a.md', path: '/v/a.md', isDirectory: false, modifiedAt: 99 };
+		const withTarget = [...input, existing];
+		const out = moveTreeNode(withTarget, '/v/z.md', '/v/a.md', input[2], order, 1);
+		expect(out.map((n) => n.path)).toEqual(['/v/Inbox', '/v/Projects', '/v/a.md']);
+		expect(out[2]).toBe(existing);
+	});
+
+	it('only removes the source when the target is a hidden path', () => {
+		const input = tree();
+		const out = moveTreeNode(input, '/v/z.md', '/v/.z.md', input[2], order, 1);
+		expect(out.map((n) => n.path)).toEqual(['/v/Inbox', '/v/Projects']);
+	});
+
+	it('inserts the snapshot when the source is already gone from the tree', () => {
+		const input = tree();
+		const snapshot = input[2];
+		const out = moveTreeNode(input.slice(0, 2), '/v/z.md', '/v/Projects/z.md', snapshot, order, 1);
+		expect(out[1].children!.map((n) => n.path)).toEqual(['/v/Projects/z.md']);
 	});
 });

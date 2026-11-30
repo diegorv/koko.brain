@@ -13,23 +13,26 @@ A desktop note-taking app inspired by [Obsidian.md](https://obsidian.md) built w
 
 1. **Never mock stores or `.logic.ts` files** in tests — use real stores, verify real state
 2. **Always wrap service calls in `$effect` with `untrack()`** — see [docs/PATTERNS.md](docs/PATTERNS.md)
-3. **Use getters, not `$derived`** in stores — `$derived` doesn't work in vitest; every computed getter must have a test
+3. **Stores expose getters; a getter may return a module-level `$derived`** when memoizing pays off (Svelte cannot export derived state from a module). Do not migrate existing getters en masse; every computed getter must have a test. See [ADR-0034](docs/adr/0034-derived-allowed-behind-store-getters.md)
 4. **Never remove code claiming "redundant"** without tracing the full execution chain first
-5. **Use tabs, not spaces** — all code files use tabs for indentation
+5. **Use tabs, not spaces** — all code files use tabs for indentation. Exempt: the ts-rs output in `src/lib/contracts/generated/` (written by `cargo test`, never edited by hand)
 6. **Run the right tests before EVERY commit** — match the tests to what you changed:
    - **Rust only** (`src-tauri/`): `cargo test --manifest-path src-tauri/Cargo.toml`
-   - **Frontend only** (`src/`, styles, config, `package.json`/`pnpm-lock.yaml`): `pnpm check` + `pnpm vitest run` + `pnpm build`
-   - **Both**: all four commands. No exceptions.
+   - **Frontend only** (`src/`, styles, config, `package.json`/`pnpm-lock.yaml`): `pnpm check` + `pnpm vitest run`
+   - **Both**: all three commands. No exceptions.
+   - **`package.json` or `pnpm-lock.yaml` changed**: also `pnpm build`.
+   - **IPC DTO change** (any `src-tauri/` type with `#[ts(export)]`, including its doc comments, which ts-rs emits as JSDoc) is **Both**: `cargo test` regenerates `src/lib/contracts/generated/`, which you commit and `pnpm check` type-checks. CI fails the Rust job when the committed bindings are stale. Run cargo from the checkout or worktree root (see [docs/DEV-ENVIRONMENT.md](docs/DEV-ENVIRONMENT.md) § Generated TS bindings).
 
-   `pnpm build` is part of the gate because vitest does not exercise the
-   production bundler. A dependency bump that moves `rolldown`, `vite` or
-   `es-module-lexer`, a circular import, or an adapter-static prerender failure
-   passes `check` and `vitest` and still breaks `pnpm build`. It costs ~17s.
+   `pnpm build` runs locally only for dependency changes because vitest does not
+   exercise the production bundler: a bump that moves `rolldown`, `vite` or
+   `es-module-lexer` can pass `check` and `vitest` and still break the build. CI
+   runs `pnpm build` on every PR, which also catches circular imports and
+   adapter-static prerender failures.
 7. **Services return errors via try/catch** — propagate to caller, never silently swallow
 8. **Assert on rendered content** in E2E tests, not just container existence
 9. **Verify staging area before every commit** — run `git diff --cached --stat` to ensure only intended files are staged. See [docs/COMMITS.md](docs/COMMITS.md)
 10. **Commit after EVERY completed task in a plan** — each task = one commit, immediately after passing the relevant tests (see rule 6). NEVER batch multiple tasks into one commit. See [docs/COMMITS.md](docs/COMMITS.md)
-11. **Check test files BEFORE committing** — for every source file you changed, find its test file and update/create it. NEVER commit source changes without test changes. See [docs/TESTING.md](docs/TESTING.md) § Task Completion Gate.
+11. **Check test files BEFORE committing** — for every source file you changed, find its test file and update/create it. NEVER commit source changes without test changes. `.svelte` components count as source. A `fix:` commit that changes app code without a test is rejected by the `commit-msg` hook and flagged by CI, unless it carries a `Test-Exempt: <reason>` trailer (for a fix no test can cover, e.g. CSS only). See [docs/TESTING.md](docs/TESTING.md) § Task Completion Gate and [docs/COMMITS.md](docs/COMMITS.md) § fix: commits need a test.
 
 ## Stack
 
@@ -53,6 +56,8 @@ bash scripts/e2e.sh   # Run E2E tests (starts server, runs Playwright, cleans up
 
 **Build performance:** `.cargo/config.toml` requires `sccache` on PATH (`brew install sccache`); on a box without it, `RUSTC_WRAPPER=` (empty) disables the wrapper. Linux / remote-container prerequisites and the ONNX Runtime download workaround are in [docs/DEV-ENVIRONMENT.md](docs/DEV-ENVIRONMENT.md). The `beforeBuildCommand` is `bash scripts/tauri-before-build.sh`, which skips `pnpm build` when frontend inputs are unchanged; bypass with `KOKO_FORCE_FRONTEND_BUILD=1`.
 
+**Worktrees:** give each git worktree its own `node_modules` with `pnpm install --frozen-lockfile --offline` (a few seconds, reused from the shared pnpm store). NEVER symlink `node_modules` from the main checkout: `svelte-kit sync` writes the generated tsconfig into `node_modules/$app/`, so through a symlink `pnpm check` in the worktree reports false errors and the worktree's route types overwrite the main checkout's. See [docs/DEV-ENVIRONMENT.md](docs/DEV-ENVIRONMENT.md) § Frontend gate.
+
 **E2E tests:** ALWAYS run via `bash scripts/e2e.sh`. NEVER run `PLAYWRIGHT=true pnpm dev` manually — the script handles server lifecycle, port cleanup, and teardown automatically.
 
 ## Project Structure
@@ -60,12 +65,13 @@ bash scripts/e2e.sh   # Run E2E tests (starts server, runs Playwright, cleans up
 ```
 src/lib/
   components/ui/      # shadcn-svelte components (generated via CLI)
-  core/               # Essential: app-lifecycle, editor, file-explorer, filesystem, keybindings,
-                      #   layout, markdown-editor, note-creator, settings, status-bar, trash, vault, zoom
-  features/           # Built-in features: auto-move, backlinks, bookmarks, canvas, collection,
+  core/               # Essential: app-lifecycle, editor, filesystem, frontmatter, keybindings, layout,
+                      #   markdown-editor, note-creator, settings, status-bar, trash, vault, zoom
+  features/           # Built-in features: auto-organize, backlinks, canvas, collection,
                       #   command-palette, copy-block-link, deep-link, dock-badge, event-calendar,
-                      #   file-history, file-icons, folder-notes, outgoing-links, properties,
-                      #   quick-switcher, search, tags, tasks, type-definitions
+                      #   file-history, file-icons, note-action-bar, note-list, outgoing-links,
+                      #   properties, quick-switcher, rail-shell, search, tags, tasks, todoist-sync,
+                      #   type-definitions
   plugins/            # Optional modules: calendar, graph-view, kanban, one-on-one, periodic-notes,
                       #   queryjs, quick-capture, table-of-contents, templates, word-count
   utils/              # Pure shared utilities (no state, no side effects)
@@ -76,10 +82,13 @@ src/lib/
 | Layer | Rule |
 |-------|------|
 | `components/ui/` | shadcn-svelte generated components. Customized via Tailwind. |
+| `components/` (outside `ui/`) | Hand-written shared primitives (e.g. `EmptyState.svelte`). Same import rule as `components/ui/`: nothing from `core/`, `features/` or `plugins/`. |
 | `core/` | App breaks without it. Stores + services + core components. |
 | `features/` | Always loaded. Each feature is self-contained in its own folder. |
 | `plugins/` | App works without them. Self-contained, could be toggled off. |
-| `utils/` | No state, no side effects. Can be used by any layer. |
+| `utils/` | No state, no side effects. Can be used by any layer. Known exception: `utils/debug.ts` (settings store, Sentry service) and `utils/app-channel.ts` (a settings type) import `core/`. |
+
+These rules do not all hold today. The known violations (`core/` importing `features/` or `plugins/`, `features/` importing `plugins/`, and the two `utils/` files above importing `core/`) are debt listed in `src/tests/lib/architecture/layer-baseline.json` (ADR-0003, 2026-11-01 amendment). `layer-rules.test.ts` fails on any new violation, and the baseline only shrinks.
 
 ## Architecture Guidelines
 
@@ -166,13 +175,20 @@ All app logs are written to `~/Library/Logs/com.diegorv.kokobrain/` (one file pe
 
 ### Frontend logging
 
-**Use `appendLog(tag, ...args)` from `#lib/utils/log.service.js`** — NOT `console.log`. `appendLog` writes to the session log file; `console.log` only goes to browser devtools (which requires right-click → Inspect in the Tauri window) and is not persisted.
+**Use `debug(tag, ...args)` and `error(tag, ...args)` from `#lib/utils/debug.js`** — NOT `console.log`. This is the idiom across the frontend:
+
+- `debug()` writes to the session log file when Settings > Troubleshooting "Save debug log to file" (`settingsStore.debugLogToFile`) is on, and to the devtools console when "Debug mode" (`settingsStore.debugMode`) is on. Off by default, so it is safe to leave in.
+- `error()` always logs to the console, reports to Sentry (`captureSentryException`), and writes to the log file when `debugLogToFile` is on.
+- `timeAsync()` / `timeSync()` in the same file log an operation's elapsed time through `debug()`.
 
 ```typescript
-import { appendLog } from '#lib/utils/log.service.js';
-appendLog('MY-TAG', `value=${someVar} state=${otherVar}`);
-// Output in log file: [HH:mm:ss.SSS] [MY-TAG] value=... state=...
+import { debug, error } from '#lib/utils/debug.js';
+debug('MY-TAG', `value=${someVar} state=${otherVar}`);
+// Output in log file: [HH:mm:ss.SSS] [FRONT-END:MY-TAG] value=... state=...
+error('MY-TAG', 'save failed:', err);
 ```
+
+`appendLog(tag, ...args)` from `#lib/utils/log.service.js` is the raw writer underneath: it writes to the session log file whenever a log session is active, regardless of the settings. Use it for temporary debugging that must reach the file without toggling a setting, and for hot-path timing logs such as the LP-PROFILE lines (`core/profiling.ts`). `console.log` only goes to browser devtools (right-click → Inspect in the Tauri window) and is not persisted.
 
 ### Rust logging
 
@@ -190,7 +206,7 @@ See [docs/TESTING.md](docs/TESTING.md) for the full testing guide: mock rules, a
 - **Assert on real store state** and computed getters — never `.toHaveBeenCalled()` as the sole assertion.
 - **Every test suite** must cover: happy path, empty/null input, and error handling.
 - **Every computed getter** in a store must have a corresponding test.
-- **Use getters, not `$derived`** in stores — `$derived` doesn't update synchronously in vitest.
+- **Stores expose getters**; a getter may return a module-level `$derived` (ADR-0034). Under vitest a derived read through a getter is fresh right after a `$state` write, in the node and jsdom environments (`src/tests/lib/svelte-derived-sync*.test.ts`).
 - **Task completion gate:** Run the relevant tests for what you changed (see Quick Reference rule 6) before any commit.
 
 ## Conventions
@@ -220,73 +236,10 @@ See [docs/TESTING.md](docs/TESTING.md) for the full testing guide: mock rules, a
 
 ## Performance Guidelines
 
-### Live Preview (CodeMirror Decorations)
+These files hold correctness invariants as well as performance rules. Read the one that applies before changing or reviewing that code, and follow it. A one-line reminder to read it attaches by itself only when a session started in the same checkout reads or edits a file in its `paths`. The file itself never loads, and no reminder does not mean the rules do not apply. A relay-lite agent in `brain.worktrees/issue-NN` never gets the reminder and opens the file by hand, at the same path under the worktree root. Citations such as "CLAUDE.md Indexing 12" or "Live Preview rule 11" in comments, ADRs and Issues mean these files, with the same numbering.
 
-The live-preview system splits decoration into two tracks: per-feature `StateField`s for **block** widgets (frontmatter, code-block, table, callout, queryjs, mermaid, math, …) and **one** unified `inlineFormattingPlugin` for inline marks/styles (driven by a node + line handler registry from `live-preview/inline/`). Tag-based styling (bold/italic/strikethrough/monospace) goes through `HighlightStyle` in `inline/markdown-highlight-style.ts` — same `cm-lp-*` class names themes already target. Key performance rules:
-
-1. **Use `Decoration.mark()` + CSS over `Decoration.replace()` + widgets** — marks are CSS-only (GPU-accelerated paint), widgets cause DOM reflow. Only use widgets for complex interactive elements (tables, code blocks, meta-bind selects, queryjs blocks). For simple visual replacements (bullets, HR, hard breaks), use marks with `font-size: 0` + `::before`/`::after` pseudo-elements.
-
-2. **Never re-execute expensive code in `toDOM()`** — widgets are destroyed and recreated when scrolling in/out of viewport. Cache the expensive RESULT, but never hand a cached live element to more than one widget: CodeMirror builds new lines detached, so an `!isConnected` guard cannot tell "same widget re-entering the viewport" from "second widget for a duplicated block", and a shared node gets moved to the last widget, blanking the earlier occurrences. Cache by widget content:
-   - `queryjs-block-widget.ts` + `queryjs-session.store.svelte.ts`: the ONLY live-DOM cache — required so `<canvas>` / `<video>` / `<iframe>` state survives re-mount; the `!isConnected` guard is a partial mitigation there.
-   - `math-widget.ts`: caches the sanitized KaTeX HTML string; every `toDOM()` builds a fresh element. One widget serves both `$$...$$` blocks (a `<div>`, `displayMode: true`) and inline `$...$` (a `<span>`), so the cache key MUST carry `displayMode` — KaTeX emits different markup per mode and a formula-only key would serve block markup to an inline site.
-   - `mermaid-widget.ts`: cache the sanitized SVG markup string (post id-strip).
-   - `collection-block-widget.ts`: cache the query DATA (view + QueryResult) and rebuild the DOM per `toDOM()` — rows/pills/bars carry click listeners, so markup strings don't work there.
-
-3. **Widgets with `eq()` don't prevent `toDOM()` calls** — `eq()` returning `true` keeps existing DOM, but when the widget is removed from viewport and re-enters, CM calls `toDOM()` fresh. Cache is the only way to avoid re-execution.
-
-4. **Block plugins must skip viewport-only scroll** — `if (update.viewportChanged && !update.docChanged && !update.selectionSet) return;` as the first line of `update()` in any plugin that scans the full document. Eleven of the twelve block decorators inherit it from `live-preview/core/block-decorator.ts`: build them with `blockDecorator({ settingsKey, profileLabel, compute })` and the factory supplies the guard, the `checkUpdateAction` + `lastCursorLine` gate and the profiling wrapper. `settingsKey` is typed `BlockDecoratorName` and must also appear in `BLOCK_EXTENSIONS` in `live-preview.ts` — that pair is what gives the decorator its Troubleshooting kill-switch. The twelfth name, `frontmatter`, is the exception: a hand-written `StateField` (`plugins/frontmatter-field.ts`) with no factory and no `settingsKey`, and it needs no guard at all — a pure scroll dispatches no transaction, so a `StateField.update()` never runs for it. `BLOCK_EXTENSIONS` still wires its kill-switch. The only remaining hand-written guard is in the inline `inlineFormattingPlugin`; the four inline ViewPlugins (image, footnote, wikilink-embed, meta-bind-input) get the same viewport skip from `checkUpdateAction`, which returns `'none'` on `viewportChanged` — do not add the guard line to them.
-
-5. **`checkUpdateAction` with `lastCursorLine`** — pass cursor line to skip rebuilds when cursor stays on the same line. All plugins use this.
-
-6. **Profile before optimizing** — the LP-PROFILE timing logs (via `appendLog` from `core/profiling.ts`) measure JS computation. If JS is fast (~1ms per plugin), the bottleneck is DOM rendering, not JS. Disable per-feature decorators via `settingsStore.disabledDecorators` to isolate which plugin causes lag.
-
-7. **Scroll debounce** — `scrollDebouncePlugin` defers `forceDecorationRebuild` by 150ms after scroll stops. `expandedVisibleRanges()` pre-computes decorations 2000 chars beyond viewport so content has decorations ready when it scrolls in.
-
-8. **QueryJS uses `_pendingViews` instead of an auto-await regex.** `KBAPI.view()` registers its returned Promise on `this._pendingViews`; the widget calls `await api.awaitAllPending()` after running the user script. A block like `` ```queryjs\nkb.view("…")\n``` `` works whether the user wrote `await` or not — the IIFE returns Promise<undefined> immediately, but `awaitAllPending()` waits on every `view()` started during the run, so DOM mutations finish before the result is cached. **Do not add a regex rewrite back** — the legacy `s/(?<![\w.])(kb|dv)\.view\(/await $1.view(/g` was the source of the "function-local `kb.view()` accidentally awaited" footgun and is permanently obsoleted by `_pendingViews`.
-
-9. **QueryJS `resultCache` holds the LIVE element, not a clone.** `queryjs-session.store.svelte.ts` keeps `Map<contentHash, HTMLElement>` and re-attaches the same DOM node on cache hit. `<canvas>` pixel buffers, `<video>` playback state, and `<iframe>` loaded content survive widget destruction because the element keeps living through the store reference; CodeMirror destroys the widget but the DOM is detached, not garbage-collected. **Do not bring back `cloneNode(true)` + `<canvas>/<video>/<iframe>` exclusion** — the live-ref scheme is correct, simpler, and preserves chart state without the special case.
-
-11. **Interactive widget elements must `stopPropagation` on `mousedown`** — CodeMirror processes mousedown for cursor positioning. Without explicit stopPropagation, clicking a button inside a widget moves the cursor → `shouldShowSource(...)` returns true → widget destroyed → click fires on detached DOM → handler never runs. Pattern used by every interactive control: meta-bind select/inputs, code-block language switcher, callout type popover, table +col/+row buttons, queryjs ▶ Run button.
-
-10. **`autoRunQueries` policy matrix governs when a queryjs block executes.** Set via `settingsStore.queryjs.autoRunQueries`. Each toDOM() lookup runs in this order:
-    - Cache hit (`queryjsSessionStore.hasResult(jsContent)`) → re-attach the cached element. No execution.
-    - Cache miss + `'always'` → execute. Mark autoRun (harmless — not consulted).
-    - Cache miss + `'first-open'` + file not in `autoRunOnFirstOpen` → execute, mark autoRun.
-    - Cache miss + `'first-open'` + file already in `autoRunOnFirstOpen` → render `▶ Run` button.
-    - Cache miss + `'manual'` → render `▶ Run` button.
-
-    **Invariant: manual mode never marks `autoRunOnFirstOpen`.** A user clicking ▶ Run while in manual does NOT promote the file to "auto-run". If they later switch to `'first-open'`, every block re-shows ▶ Run on the first render after the switch. This invariant lives in `queryjs-block-widget.ts → renderRunPrompt` (no markAutoRun call inside the click handler) and is exercised by the session-store + widget tests. Don't break it — the policy switch would silently corrupt user expectations otherwise.
-
-### Indexing & Watcher
-
-1. **Vault metadata lives in Rust `VaultIndex`** (`src-tauri/src/vault/index.rs`). The TS side does not mirror it — every read goes through a `*_v2` Tauri command (`get_backlinks_v2`, `get_outgoing_links_v2`, `get_outgoing_unlinked_mentions_v2`, `get_unlinked_mentions_v2`, `get_all_tags_v2`, `get_all_tasks_v2`, `get_tasks_in_section_v2`, `get_all_property_records`, `get_all_vault_entries_v2`). The Rust side parses wikilinks / tags / tasks / frontmatter / properties at scan time and maintains backlinks + tags + properties reverse indexes in lock-step with entries.
-
-2. **Reactive consumer pattern: `vaultIndexVersion`** — TS panels (`BacklinksPanel`, `OutgoingLinksPanel`, `TagsView`, `TasksView`, `GraphView`, etc.) attach a `$effect` that reads `vaultStore.vaultIndexVersion` and re-invokes the relevant `*_v2` command. The version bumps when Rust emits `vault-index-updated` (after `update_note_in_index`, `remove_note_from_index`, `scan_vault_v2`, `toggle_task_status`, or any watcher-driven update). Panels store the result locally; no central TS-side mirror.
-
-3. **Unlinked mentions are deferred** — only computed on save and tab switch, never on keystroke. Controlled by `backlinksStore.unlinkedDirty` flag. The actual scan runs Rust-side via `get_unlinked_mentions_v2(path)` (which re-reads candidate files from disk inside Rust + applies the same word-boundary + frontmatter/code-stripping rules as the legacy TS `findUnlinkedMentions`).
-
-4. **Watcher is native Rust** (`src-tauri/src/vault/watcher.rs`, notify crate, dedicated thread, 500 ms debounce). Emits `vault-files-changed` with absolute paths. The TS consumer at `watcher-handler.service.ts` decides incremental (≤10 files) vs full rebuild — incremental fans `read_files_batch` + `update_note_in_index` + `remove_note_from_index` per changed path; full rebuild calls `scan_vault_v2` and the per-feature TS bulk builders that survive (`buildPropertyIndex`, `buildFrontmatterIconIndex`, `scanFilesForCalendar`).
-
-5. **Hidden-directory filter is Rust-side** — `is_inside_hidden_dir` in the watcher silently discards events from any dot-prefixed directory (`.git`, `.kokobrain`, `.claude`, `.obsidian`, etc.). No TS-side filtering needed.
-
-6. **`applyNoteChange` is the ONE owner of "a note's bytes changed"** - `core/filesystem/note-change.service.ts`. Every write path (`notifyAfterSave`, the layout content-effect via `updateIndexesForFile`, the watcher, the note creator, `fs.service::createFile`, `trash.service::restoreItem`) and every removal path (`path-change.service::forgetNote`, the watcher's deletion branch) routes through it. Anything that changes a note's PATH goes one level up, through `path-change.service::applyPathChange`, which owns the ordering and the folder-children walk and calls `forgetNote` per path. It owns the `index-dedupe` map, the Rust `update_note_in_index` / `remove_note_from_index` IPC, the FTS5 + semantic legs and the fan-out to the registered per-file indexes. Do not grow a second owner and do not call the per-file updaters directly.
-   - **Consumers register, they are not imported.** `core/` must not import `features/` or `plugins/` (ADR-0003), so `registerCollectionNoteChangeConsumer` / `registerFileIconsNoteChangeConsumer` / `registerCalendarNoteChangeConsumer` are wired in `initializeVault` and unwound in `teardownVault`. Path changes have their own registry, `registerPathChangeConsumer` in `path-change.service.ts` (`registerEventCalendarPathChangeConsumer` is wired the same way): `applyPathChange` calls each consumer synchronously after `diskOp` succeeds and before the link rewrite, once per change, and a folder change is reported once, for the folder. Forgetting the registration is a SILENT no-op.
-   - **The per-source policy has two independent axes.** `SOURCE_POLICY` gives each of `save` / `edit` / `watcher` / `create` / `fs` / `restore` its own `consumers` and `rust` rule. `save` fires the Rust IPC even on a dedupe hit (Rust has its own `UpdateResult.changed` short-circuit) while skipping the TS consumers; `edit` skips both; `create` and `fs` skip the IPC because `create_note` already indexed the note; `restore` fires the IPC on every call because nothing indexed the restored note (the delete removed it from Rust and no `create_note` runs on restore). Collapsing the axes into one boolean silently drops the save-side `VaultIndex` refresh.
-   - **`save` must stay synchronous.** `applyNoteChange` is `async`, but only the `edit` row yields (`yieldBeforeConsumers`). `notifyAfterSave` depends on the consumer fan-out finishing before `invalidateQueryjsCache()`.
-   - **FTS5 / semantic keys go through `vaultRelativeKey`** (`utils/path.ts`), the one nullable derivation. A path that is not inside the vault yields `null` and the update is skipped - never fall back to the absolute path. The watcher, Trash restore and the two create paths (`createFile`, `openOrCreateNote`, Markdown only) pass a `vaultPath`; on the save side those tables belong to the search after-save observer.
-   - **The delete branch removes BOTH tables' rows, from every source.** `remove_from_search_index` drops the FTS5 row and `remove_semantic_file` drops the chunk rows plus the `mtime:<rel_path>` key (one transaction; the search cache reload is paid only when rows were actually deleted). `forgetNote` passes `vaultStore.path` so the app-side deletes / renames / moves reach both legs directly - the watcher event is NOT a fallback for them (self-save skip, directory-only filter, the >10-file full-rebuild branch). `cleanup_orphaned_chunks` inside `build_semantic_index` is only the backstop for deletions made while the app was not running - it is not the per-delete path.
-
-7. **Frontmatter auto-save uses a faster debounce** — `editor.service.ts` runs two mutually exclusive timers: 500 ms for frontmatter-only edits (property changes via meta-bind, icon picker, lifecycle actions) and 2000 ms for body text. The timers cancel each other so only one fires per edit burst.
-
-8. **Index dedupe** (`src/lib/utils/index-dedupe.ts`) - shared `Map<path, lastContent>` with `isAlreadyIndexed` / `markIndexed` / `clearIndexedEntry` / `clearAllIndexed`. `applyNoteChange` is the only reader/writer, plus one guard in `updateIndexesForFile` that must run BEFORE it bumps its version counter (a dedupe hit that bumped the version would cancel the consumer fan-out of an in-flight call). The owner's delete branch clears the signature - reached through `path-change.service.ts::applyPathChange` from `deleteItem` / `renameItem` / `moveItem`, plus the watcher's deletion path - so a re-created file with identical bytes re-indexes. On a folder change `applyPathChange` walks the children out of `fsStore.fileTree` first, so each child's signature is cleared too. `resetHooks` wipes the whole map on vault teardown. Memory cost is one Map entry per indexed file (~50 B × N).
-
-9. **Absolute paths everywhere** — `FileTreeNode.path`, editor tabs, all `*_v2` IPC params and return `path` fields are absolute. Never convert to vault-relative paths before storing or invoking. Path traversal protection lives in Rust's `read_files_batch` (`canonicalize` + `starts_with`); the frontend doesn't strip prefixes.
-
-10. **Semantic embedding uses content-hash skip** — `update_semantic_file()` compares chunk hashes before embedding. Unchanged chunks skip ONNX inference (~200-500 ms saved per save). Independent of the `VaultIndex` flow above; both fire from `notifyAfterSave`.
-
-11. **Properties parse cache** — `parseFrontmatterProperties` is LRU-cached (capacity 16) by raw frontmatter substring. Meta-bind's per-keystroke rebuild path doesn't re-parse identical YAML. The cache lives in `properties.logic.ts` and is independent of the Rust `VaultIndex` (which does its own parse during `update_note_in_index`).
-
-12. **QueryJS KBAPI consumes a Rust entries snapshot** — `kb-api.ts` is constructed with `entries: NoteEntryV2[]`, read through `core/vault/vault-entries.service.ts::getVaultEntries()` — a memo over `get_all_vault_entries_v2` keyed on `vaultStore.vaultIndexVersion`, so N visible blocks at one index version cost ONE IPC, not N. It is a cache, not a mirror (ADR 0025 amendment 2026-08-19): between a Rust mutation and the throttled version bump (`tauri-listeners.service.ts`: ~2 s after an isolated event, at most once every 10 s during a burst) a reader is served the previous snapshot. The version counter is never rewound, so vault scoping comes from `invalidateVaultEntries()`, called at `initializeVault` entry, right after `markIndexReady()`, and in `teardownVault` — do not drop any of the three. Consumers that run BEFORE the bump (`initializeVault` step 4b, `buildFrontmatterIconIndex`) must keep their direct `invoke`, and so must the search content/tag maps, for a different reason: they run at query time, want freshness beyond the last throttled bump, and each fires at most once per settled query. `loadVaultContentMap` fires only on the two fallback paths (an operator-only query, or FTS5 unavailable); `loadVaultTagMap` fires only on a successful `search_fts` call whose query carries `tag:` operators. Neither has a repeat-reader fan-out for a version-keyed memo to collapse. `buildKBPage` reads `entry.tags` / `entry.tasks` / `entry.outgoingLinks` directly — no per-file YAML re-parse. Wikilink resolution still uses TS-side `buildResolutionCache` + `resolveWikilinkCached` over the snapshot's path list (O(N) build, O(1) per outlink). The session cache (`queryjs-session.store.svelte.ts`) keeps live DOM elements across viewport scrolls; `_pendingViews` (no regex rewrite) handles awaitless `kb.view()`.
+- **Live Preview:** `docs/agents/live-preview-rules.md`. CodeMirror decorations, block and inline plugins, widgets, QueryJS block rendering.
+- **Indexing & Watcher:** `docs/agents/indexing-watcher-rules.md`. Saves, `VaultIndex`, the watcher, `applyNoteChange`, path changes, index dedupe, search and semantic index updates, the vault entries cache.
 
 ## Documentation Index
 
@@ -299,18 +252,34 @@ The live-preview system splits decoration into two tracks: per-feature `StateFie
 | [docs/LIVE-PREVIEW.md](docs/LIVE-PREVIEW.md) | Live preview plugin architecture: plugin types, templates, core utilities |
 | [docs/SEARCH.md](docs/SEARCH.md) | Search architecture: text / semantic / hybrid pipeline, chunking, models, RRF, versioning levers |
 | [docs/adr/README.md](docs/adr/README.md) | Architecture Decision Records — decision log of foundational choices (stack, layers, patterns, testing, performance) |
-| [docs/architecture/archify/](docs/architecture/archify/) | Five generated interactive maps: runtime architecture, `initializeVault` lifecycle, markdown editor wiring, live-preview decoration pipeline, search retrieval pipeline. Each is an HTML viewer plus the `.json` source it was rendered from; regenerate with the `archify` skill |
+| codemap/INDEX.md | Generated code map for agents: files, symbols, calls, imports both ways, IPC, events, side effects, tests. Start there; query with `node scripts/codemap.mjs q help`. Put this row in the prompt of any sub-agent you send to do discovery. Grep code with path src or src-tauri. Written by CI on main; never edit or commit it. |
 
 ## Implementation process
 
-Implement `ready-for-agent` Issues from `.scratch/<feature>/issues/` through the saved Claude Code workflow `.claude/workflows/implement-issue.js` (`implement-brain-issue`), one Issue at a time. There is no ledger: the Issue file is the state (`Status:` line from docs/agents/triage-labels.md plus a `## Comments` log); the workflow keeps `ready-for-agent` while an Issue is in flight (its branch or worktree marks that) and sets `ready-for-human` when it stops, and an Issue is done once its closing commit deletes the file.
+Implement `ready-for-agent` Issues from `.scratch/<feature>/issues/` with the relay-lite plugin: `/relay-lite:run <feature> [NN ...]` (set up by `/relay-lite:setup`, config in `.agent-relay-lite/config.json`). The old `/next-issue` command and `implement-brain-issue` workflow are removed; git history keeps them.
 
-- **Start:** run `/next-issue <feature> [NN]` (`.claude/commands/next-issue.md`) or `Workflow({ name: "implement-brain-issue", args: { feature: "<feature>" } })`. `feature` is required. Pass `issue` only when the user names one, and `delivery: "pr"` only when the user asks for a PR.
-- **Worktree:** each Issue gets its own, at `.claude/worktrees/<feature>-<NN>-<slug>` on branch `issue/<feature>-<NN>-<slug>`, created from `main`. All work happens there, never in the main checkout, except the final merge. While that branch or worktree exists the Issue is in flight whatever main's file says, and the workflow skips it.
-- **Three agents, in order:** build (discovery and implement, `.scratch/<feature>/work/<NN>/discovery.md`), review (`work/<NN>/review.md`, starting with `VERDICT: APPROVED` or `VERDICT: CHANGES_REQUESTED`; no source changes), fix and deliver (the only full-gate run, logged to `.claude/worktrees/test-logs/<feature>-<NN>-<step>.log`). When the review agent returns nothing, the Issue becomes `Status: ready-for-human` and nothing is delivered.
-- **Gate:** Quick Reference rule 6 (`pnpm check` + `pnpm vitest run` + `pnpm build`, plus `cargo test` when `src-tauri/` changed).
-- **Delivery:** `merge` (default): close the Issue (`docs(scratch): close issue NN: <title>`, deleting its file), fast-forward the branch into local `main`, push `main` to `origin`, then remove the worktree and the branch. `pr`: push the branch and open a pull request; the Issue stays `ready-for-agent` until the PR merges and its file is deleted. If the gate cannot pass, the Issue becomes `Status: ready-for-human` with the reason in a comment, and nothing is delivered.
-- After each Issue the main session stops and asks the user when an Issue ends `ready-for-human` or its branch is still open, the gate failed, or the main checkout is not clean.
+### Inside a relay-lite run
+
+In a prompt that names a workflow role (build, review, fix, re-review, deliver), the role prompt decides these two things where it differs from this file:
+
+- **Test scope:** the role's targeted checks replace Quick Reference rule 6 and the Task Completion steps. The full suite runs only in deliver.
+- **Workflow inputs:** `.scratch/<feature>/work/NN/discovery.md` and `review*.md` are required, versioned inputs to subsequent workflow steps. `discovery.md` preserves the implementation plan and evidence for later agents. Review files are consumed by `review-lint`, `review-ticks`, `after-review`, and the fix, re-review and deliver steps. These files fall under the allowance for files written as input to another tool, rather than optional reports for the parent agent. When your role requires one, write and commit it before returning. A final chat message or structured result does not replace the file: the step is complete only when the required file exists and is committed.
+
+Every other rule in this file still applies.
+
+**Worktree removal at delivery:** the owner authorizes `relay deliver merge` to remove the Issue's worktree (`<repo>.worktrees/issue-NN-slug`) and delete its branch (`issue/NN-slug`), for every relay-lite delivery in this repository. This is not irreversible local destruction: the command removes them only after the squash commit is pushed to `origin/main`, so the work is already on `main`, and the only files lost are ignored and regenerable (`node_modules`, `.svelte-kit`, `test-results`). Run it without asking for a separate authorization.
+
+### Post-delivery review (main session)
+
+Relay-lite's deliver step fixes the findings of an APPROVED review and merges them, and nothing reviews that fix (`reReviews` loops only on CHANGES_REQUESTED). The main session closes the gap after every `/relay-lite:run` delivery:
+
+1. **When:** right after the delivery, before any `git gc`. The squash leaves the branch sub-commits unreachable, so gc will eventually delete them.
+2. **Range:** the squash commit body lists every sub-commit with its full SHA, in order. The range starts at the last sub-commit that adds a review file (`review.md` or `review-N.md`) under `.scratch/<feature>/work/NN/`: `git log -1 --diff-filter=A --format=%H <first sub-commit>^..<last sub-commit> -- '.scratch/<feature>/work/NN/review*.md'`. Do not match on commit subjects: review commits are not named consistently, and deliver's "review resolution" commits, which only edit the review file, come after the fixes. Review `git diff <that SHA> <last sub-commit SHA>`, leaving out the Issue's own `.scratch` bookkeeping. With no commit after it other than that bookkeeping, there is nothing to review.
+3. **Skip** when that diff changes only tests, docs or copy (user-visible strings).
+4. **Review:** one opus sub-agent, written to refute the diff (assume it is wrong), not to confirm it. A dead or null reviewer is not a pass: run it again.
+5. **Findings** go into a follow-up `.scratch` Issue, or into an open Issue that already touches the same code.
+
+Do not edit the generated launch scripts under `.agent-relay-lite/launch/` to change this.
 
 ## Plan Mode Workflow
 
@@ -325,8 +294,9 @@ Implement `ready-for-agent` Issues from `.scratch/<feature>/issues/` through the
    2. **Verify test coverage** for every source file you changed — see [docs/TESTING.md](docs/TESTING.md) § Task Completion Gate, Step 0.
    3. **Run the relevant tests** (see Quick Reference rule 6):
       - Rust only → `cargo test --manifest-path src-tauri/Cargo.toml`
-      - Frontend only → `pnpm check` + `pnpm vitest run` + `pnpm build`
-      - Both → all four
+      - Frontend only → `pnpm check` + `pnpm vitest run`
+      - Both → all three
+      - `package.json` or `pnpm-lock.yaml` changed → also `pnpm build`
    4. Stage only files related to this task (`git add <specific files>`).
    5. Run `git diff --cached --stat` to verify staging area.
    6. **Commit immediately** — one commit per task, using the full detailed format (Context, Problem, Solution, Behavior, Files with line ranges). See [docs/COMMITS.md](docs/COMMITS.md).

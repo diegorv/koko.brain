@@ -33,7 +33,7 @@ vi.mock('#lib/core/editor/editor.service.js', async () => {
 // `renameItem` runs the full path-change owner; a move on the fake disk replaces it.
 vi.mock('#lib/core/filesystem/fs.service.js', async () => {
 	const actual = await vi.importActual<typeof import('#lib/core/filesystem/fs.service.js')>('#lib/core/filesystem/fs.service.js');
-	return { ...actual, renameItem: vi.fn() };
+	return { ...actual, renameItem: vi.fn(), deleteItem: vi.fn(actual.deleteItem), createFile: vi.fn(actual.createFile) };
 });
 
 import { flushSync, mount, tick, unmount } from 'svelte';
@@ -48,7 +48,7 @@ import { settingsStore } from '#lib/core/settings/settings.store.svelte.js';
 import { trashStore } from '#lib/core/trash/trash.store.svelte.js';
 import { invalidateVaultEntries } from '#lib/core/vault/vault-entries.service.js';
 import { vaultStore } from '#lib/core/vault/vault.store.svelte.js';
-import { _resetParseFrontmatterCache } from '#lib/features/properties/properties.logic.js';
+import { _resetParseFrontmatterCache } from '#lib/core/frontmatter/properties.logic.js';
 import { typeDefinitionsStore } from '#lib/features/type-definitions/type-definitions.store.svelte.js';
 import { clearAllIndexed } from '#lib/utils/index-dedupe.js';
 import EventDialog from '#lib/features/event-calendar/EventDialog.svelte';
@@ -142,7 +142,7 @@ beforeEach(async () => {
 	trashStore.clear();
 	typeDefinitionsStore.reset();
 	vi.mocked(invoke).mockImplementation(async (cmd, args) => {
-		// `create_note` writes the note; `scan_vault` feeds `refreshTree` an empty tree.
+		// `create_note` writes the note; `scan_vault` serves an empty tree.
 		if (cmd === 'create_note') {
 			const { path, content } = args as { path: string; content: string };
 			disk.set(path, content);
@@ -180,7 +180,7 @@ beforeEach(async () => {
 	});
 	vi.mocked(renameItem).mockImplementation(async (from, newName) => {
 		const to = `${from.slice(0, from.lastIndexOf('/'))}/${newName}`;
-		if (disk.has(to)) return null;
+		if (disk.has(to)) throw new Error(`"${newName}" already exists in this folder`);
 		disk.set(to, disk.get(from)!);
 		disk.delete(from);
 		return to;
@@ -537,6 +537,56 @@ describe('EventDialog: create', () => {
 		expect(field('open-after-create').checked).toBe(false);
 		expect(dialog()!.querySelector('[data-delete]')).toBeNull();
 		expect(save().disabled).toBe(true);
+	});
+
+	it('opens without a title error, and shows it once the empty title loses focus', async () => {
+		mountView();
+		await openCreate();
+
+		const title = field('title');
+		expect(title.placeholder).toBe('Event title');
+		expect(error('title')).toBeNull();
+		expect(title.hasAttribute('aria-invalid')).toBe(false);
+		expect(title.hasAttribute('aria-describedby')).toBe(false);
+		expect(save().disabled).toBe(true);
+
+		title.focus();
+		title.dispatchEvent(new FocusEvent('blur'));
+		flushSync();
+
+		expect(error('title')?.textContent?.trim()).toBe('Enter a title.');
+		expect(error('title')!.className).toContain('text-meta');
+		expect(title.getAttribute('aria-invalid')).toBe('true');
+		expect(title.getAttribute('aria-describedby')).toBe(error('title')!.id);
+		expect(save().disabled).toBe(true);
+	});
+
+	it('keeps the title message row in place before the error shows, so the footer does not move', async () => {
+		mountView();
+		await openCreate();
+
+		const row = dialog()!.querySelector<HTMLElement>('[data-title-message]');
+		expect(row).not.toBeNull();
+		expect(row!.className).toContain('min-h-4');
+		expect(row!.textContent?.trim()).toBe('');
+		expect(row!.hasAttribute('id')).toBe(false);
+
+		field('title').dispatchEvent(new FocusEvent('blur'));
+		flushSync();
+
+		expect(dialog()!.querySelector('[data-title-message]')).toBe(error('title'));
+	});
+
+	it('shows the title error when the empty, untouched form is submitted', async () => {
+		mountView();
+		await openCreate();
+
+		dialog()!.querySelector<HTMLFormElement>('[data-event-form]')!.requestSubmit();
+		flushSync();
+
+		expect(error('title')?.textContent?.trim()).toBe('Enter a title.');
+		expect(field('title').getAttribute('aria-invalid')).toBe('true');
+		expect(eventCalendarViewStore.dialog).not.toBeNull();
 	});
 
 	it('creates the note with the notes as its body and shows the pending create', async () => {

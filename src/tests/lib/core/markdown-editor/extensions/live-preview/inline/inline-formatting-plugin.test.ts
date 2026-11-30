@@ -1,6 +1,8 @@
-import { describe, it, expect, beforeEach } from 'vitest';
-import { Decoration, type DecorationSet } from '@codemirror/view';
-import { EditorSelection } from '@codemirror/state';
+// @vitest-environment jsdom
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { Decoration, type DecorationSet, EditorView, ViewPlugin, type ViewUpdate } from '@codemirror/view';
+import { EditorSelection, type EditorState, type StateEffect } from '@codemirror/state';
+import { markdown } from '@codemirror/lang-markdown';
 import {
 	buildInlineDecorations,
 	makeInlineFormattingPlugin,
@@ -8,8 +10,14 @@ import {
 	type LineHandler,
 	type InlineFormattingHandlers,
 } from '#lib/core/markdown-editor/extensions/live-preview/inline/inline-formatting-plugin.js';
+import { forceDecorationRebuild } from '#lib/core/markdown-editor/extensions/live-preview/core/effects.js';
 import { settingsStore } from '#lib/core/settings/settings.store.svelte.js';
+import { configureProfiling } from '#lib/core/markdown-editor/extensions/live-preview/core/profiling.js';
 import { createMarkdownState } from '../../../test-helpers';
+
+/** The log port the plugin reports handler failures through. */
+const portLog = vi.fn();
+configureProfiling({ isEnabled: () => false, log: portLog });
 
 const STAR = Decoration.mark({ class: 'test-marker' });
 
@@ -106,22 +114,37 @@ describe('buildInlineDecorations', () => {
 		});
 	});
 
-	describe('isTouched / cursor reveal helper', () => {
-		it('handler receives an isTouched function that respects cursor position', () => {
+	describe('isRevealed / shared reveal rule', () => {
+		it('handler receives an isRevealed function that is true for the whole cursor line', () => {
 			const seen: boolean[] = [];
 			const handler: NodeHandler = {
 				nodeType: 'StrongEmphasis',
-				decorate({ node, isTouched }) {
-					seen.push(isTouched(node.from, node.to));
+				decorate({ node, isRevealed }) {
+					seen.push(isRevealed(node.from, node.to));
 				},
 			};
-			// Cursor away from the bold range
-			build('**bold** outside', { nodeHandlers: [handler], lineHandlers: [] }, 12);
+			const doc = '**bold** outside\nnext line';
+			// Cursor on the next line
+			build(doc, { nodeHandlers: [handler], lineHandlers: [] }, doc.length);
 			expect(seen).toEqual([false]);
 
-			// Cursor inside the bold range
-			build('**bold** outside', { nodeHandlers: [handler], lineHandlers: [] }, 3);
+			// Cursor on the same line but outside the bold range
+			build(doc, { nodeHandlers: [handler], lineHandlers: [] }, 12);
 			expect(seen).toEqual([false, true]);
+
+			// Cursor inside the bold range
+			build(doc, { nodeHandlers: [handler], lineHandlers: [] }, 3);
+			expect(seen).toEqual([false, true, true]);
+		});
+
+		it('line handlers receive the same predicate', () => {
+			const seen: [number, boolean][] = [];
+			const handler: LineHandler = {
+				name: 'reveal',
+				decorate: ({ line, isRevealed }) => seen.push([line.number, isRevealed(line.from, line.to)]),
+			};
+			build('one\ntwo\nthree', { nodeHandlers: [], lineHandlers: [handler] }, 5);
+			expect(seen).toEqual([[1, false], [2, true], [3, false]]);
 		});
 
 	});
@@ -197,6 +220,68 @@ describe('buildInlineDecorations', () => {
 			expect(decos).toEqual([]);
 		});
 	});
+
+	describe('handler failure isolation', () => {
+		const DOC = '**one** **two** **three**';
+
+		beforeEach(() => {
+			portLog.mockClear();
+		});
+
+		/** Marks every StrongEmphasis, but throws on the second one after a partial push. */
+		function throwingOnSecond(): NodeHandler {
+			return {
+				nodeType: 'StrongEmphasis',
+				decorate({ node, decorations }) {
+					decorations.push(STAR.range(node.from, node.from + 2));
+					if (node.from === 8) throw new RangeError('boom');
+					decorations.push(STAR.range(node.to - 2, node.to));
+				},
+			};
+		}
+
+		it('keeps the other nodes\' decorations and drops the throwing node\'s partial pushes', () => {
+			const decos = build(DOC, { nodeHandlers: [throwingOnSecond()], lineHandlers: [] });
+			expect(decos.map((d) => [d.from, d.to])).toEqual([[0, 2], [5, 7], [16, 18], [23, 25]]);
+		});
+
+		it('keeps other handlers running on the node whose handler threw', () => {
+			const other: NodeHandler = {
+				nodeType: 'StrongEmphasis',
+				decorate({ node, decorations }) {
+					decorations.push(Decoration.mark({ class: 'other' }).range(node.from, node.to));
+				},
+			};
+			const decos = build(DOC, { nodeHandlers: [throwingOnSecond(), other], lineHandlers: [] });
+			expect(decos.filter((d) => d.class === 'other').map((d) => d.from)).toEqual([0, 8, 16]);
+		});
+
+		it('skips only the line whose line handler threw', () => {
+			const handler: LineHandler = {
+				name: 'throw-on-two',
+				decorate({ line, decorations }) {
+					decorations.push(STAR.range(line.from, line.from + 1));
+					if (line.number === 2) throw new Error('boom');
+				},
+			};
+			const decos = build('one\ntwo\nthree', { nodeHandlers: [], lineHandlers: [handler] });
+			expect(decos.map((d) => d.from)).toEqual([0, 8]);
+		});
+
+		it('logs a failing handler once, however many times it throws', () => {
+			const handler: NodeHandler = {
+				nodeType: 'StrongEmphasis',
+				decorate() {
+					throw new Error('always');
+				},
+			};
+			build(DOC, { nodeHandlers: [handler], lineHandlers: [] });
+			build(DOC, { nodeHandlers: [handler], lineHandlers: [] });
+			expect(portLog).toHaveBeenCalledTimes(1);
+			expect(portLog.mock.calls[0].join(' ')).toContain('StrongEmphasis');
+			expect(portLog.mock.calls[0].join(' ')).toContain('always');
+		});
+	});
 });
 
 describe('makeInlineFormattingPlugin', () => {
@@ -209,5 +294,108 @@ describe('makeInlineFormattingPlugin', () => {
 		const handler: NodeHandler = { nodeType: 'StrongEmphasis', decorate: () => {} };
 		const ext = makeInlineFormattingPlugin({ nodeHandlers: [handler], lineHandlers: [] });
 		expect(ext).toBeTruthy();
+	});
+
+	describe('update guard', () => {
+		const DOC = 'line one\nline two\nline three';
+
+		afterEach(() => {
+			document.body.replaceChildren();
+		});
+
+		/** Mounts the plugin with a line handler that counts builds (one call on line 1 per build). */
+		function mountPlugin() {
+			const counter = { builds: 0 };
+			const counting: LineHandler = {
+				name: 'count',
+				decorate({ line }) {
+					if (line.number === 1) counter.builds++;
+				},
+			};
+			const ext = makeInlineFormattingPlugin({ nodeHandlers: [], lineHandlers: [counting] });
+			const view = new EditorView({
+				state: createMarkdownState(DOC, {
+					extensions: [markdown(), ext],
+					cursor: 0,
+				}),
+				parent: document.body.appendChild(document.createElement('div')),
+			});
+			const value = view.plugin(
+				ext as unknown as ViewPlugin<{ update(u: ViewUpdate): void }>,
+			);
+			if (!value) throw new Error('inline formatting plugin not found on the view');
+			return { view, value, counter };
+		}
+
+		/** Minimal ViewUpdate stand-in: jsdom never reports a viewport change on its own. */
+		function viewportUpdate(
+			view: EditorView,
+			state: EditorState,
+			selectionSet: boolean,
+			transaction: { reconfigured: boolean; effects: StateEffect<unknown>[] } = {
+				reconfigured: false,
+				effects: [],
+			},
+		): ViewUpdate {
+			return {
+				view,
+				state,
+				startState: view.state,
+				docChanged: false,
+				selectionSet,
+				viewportChanged: true,
+				transactions: [transaction],
+			} as unknown as ViewUpdate;
+		}
+
+		it('rebuilds when the selection moves to another line in a viewport-changing update', () => {
+			const { view, value, counter } = mountPlugin();
+			expect(counter.builds).toBe(1);
+			const moved = view.state.update({
+				selection: EditorSelection.cursor(DOC.indexOf('line two')),
+			}).state;
+
+			value.update(viewportUpdate(view, moved, true));
+
+			expect(counter.builds).toBe(2);
+		});
+
+		it('rebuilds on a viewport-changing update carrying forceDecorationRebuild', () => {
+			const { view, value, counter } = mountPlugin();
+
+			value.update(
+				viewportUpdate(view, view.state, false, {
+					reconfigured: false,
+					effects: [forceDecorationRebuild.of(null)],
+				}),
+			);
+
+			expect(counter.builds).toBe(2);
+		});
+
+		it('rebuilds on a viewport-changing update carrying a reconfigure', () => {
+			const { view, value, counter } = mountPlugin();
+
+			value.update(viewportUpdate(view, view.state, false, { reconfigured: true, effects: [] }));
+
+			expect(counter.builds).toBe(2);
+		});
+
+		it('does not rebuild on a pure viewport change', () => {
+			const { view, value, counter } = mountPlugin();
+
+			value.update(viewportUpdate(view, view.state, false));
+
+			expect(counter.builds).toBe(1);
+		});
+
+		it('does not rebuild when a viewport-changing selection move stays on the same line', () => {
+			const { view, value, counter } = mountPlugin();
+			const moved = view.state.update({ selection: EditorSelection.cursor(4) }).state;
+
+			value.update(viewportUpdate(view, moved, true));
+
+			expect(counter.builds).toBe(1);
+		});
 	});
 });

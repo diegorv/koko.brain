@@ -1,3 +1,8 @@
+// `TEST_LOCK` serializes tests over the process-global database and is held
+// across `.await` on purpose; each `#[tokio::test]` owns its runtime, so the
+// guard cannot block another task on the same executor.
+#![allow(clippy::await_holding_lock)]
+
 use kokobrain_lib::commands::history::*;
 use kokobrain_lib::db;
 use std::sync::Mutex;
@@ -15,12 +20,12 @@ fn setup() -> TempDir {
 
 // --- save_snapshot ---
 
-#[test]
-fn save_snapshot_creates_new_snapshot() {
+#[tokio::test]
+async fn save_snapshot_creates_new_snapshot() {
 	let _guard = TEST_LOCK.lock().unwrap();
 	let _tmp = setup();
 
-	let created = save_snapshot("notes/hello.md".into(), "Hello world".into()).unwrap();
+	let created = save_snapshot("notes/hello.md".into(), "Hello world".into()).await.unwrap();
 	assert!(created, "should create a new snapshot");
 
 	let history = get_file_history("notes/hello.md".into()).unwrap();
@@ -30,13 +35,13 @@ fn save_snapshot_creates_new_snapshot() {
 	db::close_database().unwrap();
 }
 
-#[test]
-fn save_snapshot_deduplicates_identical_content() {
+#[tokio::test]
+async fn save_snapshot_deduplicates_identical_content() {
 	let _guard = TEST_LOCK.lock().unwrap();
 	let _tmp = setup();
 
-	save_snapshot("notes/a.md".into(), "same content".into()).unwrap();
-	let created = save_snapshot("notes/a.md".into(), "same content".into()).unwrap();
+	save_snapshot("notes/a.md".into(), "same content".into()).await.unwrap();
+	let created = save_snapshot("notes/a.md".into(), "same content".into()).await.unwrap();
 	assert!(!created, "should be deduplicated");
 
 	let history = get_file_history("notes/a.md".into()).unwrap();
@@ -45,13 +50,13 @@ fn save_snapshot_deduplicates_identical_content() {
 	db::close_database().unwrap();
 }
 
-#[test]
-fn save_snapshot_creates_new_for_different_content() {
+#[tokio::test]
+async fn save_snapshot_creates_new_for_different_content() {
 	let _guard = TEST_LOCK.lock().unwrap();
 	let _tmp = setup();
 
-	save_snapshot("notes/a.md".into(), "version 1".into()).unwrap();
-	let created = save_snapshot("notes/a.md".into(), "version 2".into()).unwrap();
+	save_snapshot("notes/a.md".into(), "version 1".into()).await.unwrap();
+	let created = save_snapshot("notes/a.md".into(), "version 2".into()).await.unwrap();
 	assert!(created, "different content should create new snapshot");
 
 	let history = get_file_history("notes/a.md".into()).unwrap();
@@ -73,14 +78,14 @@ fn get_file_history_returns_empty_for_unknown_file() {
 	db::close_database().unwrap();
 }
 
-#[test]
-fn get_file_history_returns_newest_first() {
+#[tokio::test]
+async fn get_file_history_returns_newest_first() {
 	let _guard = TEST_LOCK.lock().unwrap();
 	let _tmp = setup();
 
-	save_snapshot("notes/a.md".into(), "v1".into()).unwrap();
-	save_snapshot("notes/a.md".into(), "v2".into()).unwrap();
-	save_snapshot("notes/a.md".into(), "v3".into()).unwrap();
+	save_snapshot("notes/a.md".into(), "v1".into()).await.unwrap();
+	save_snapshot("notes/a.md".into(), "v2".into()).await.unwrap();
+	save_snapshot("notes/a.md".into(), "v3".into()).await.unwrap();
 
 	let history = get_file_history("notes/a.md".into()).unwrap();
 	assert_eq!(history.len(), 3);
@@ -91,13 +96,13 @@ fn get_file_history_returns_newest_first() {
 	db::close_database().unwrap();
 }
 
-#[test]
-fn get_file_history_isolates_by_file_path() {
+#[tokio::test]
+async fn get_file_history_isolates_by_file_path() {
 	let _guard = TEST_LOCK.lock().unwrap();
 	let _tmp = setup();
 
-	save_snapshot("notes/a.md".into(), "content a".into()).unwrap();
-	save_snapshot("notes/b.md".into(), "content b".into()).unwrap();
+	save_snapshot("notes/a.md".into(), "content a".into()).await.unwrap();
+	save_snapshot("notes/b.md".into(), "content b".into()).await.unwrap();
 
 	let history_a = get_file_history("notes/a.md".into()).unwrap();
 	assert_eq!(history_a.len(), 1);
@@ -110,12 +115,12 @@ fn get_file_history_isolates_by_file_path() {
 
 // --- get_snapshot_content ---
 
-#[test]
-fn get_snapshot_content_returns_correct_content() {
+#[tokio::test]
+async fn get_snapshot_content_returns_correct_content() {
 	let _guard = TEST_LOCK.lock().unwrap();
 	let _tmp = setup();
 
-	save_snapshot("notes/a.md".into(), "Hello snapshot".into()).unwrap();
+	save_snapshot("notes/a.md".into(), "Hello snapshot".into()).await.unwrap();
 	let history = get_file_history("notes/a.md".into()).unwrap();
 	let id = history[0].id;
 
@@ -142,7 +147,7 @@ fn get_snapshot_content_returns_error_for_invalid_id() {
 fn compute_diff_identical_content() {
 	let lines = compute_diff("hello\n".into(), "hello\n".into()).unwrap();
 	assert_eq!(lines.len(), 1);
-	assert_eq!(lines[0].line_type, "equal");
+	assert_eq!(lines[0].line_type, DiffLineType::Equal);
 	assert_eq!(lines[0].content, "hello\n");
 }
 
@@ -150,8 +155,8 @@ fn compute_diff_identical_content() {
 fn compute_diff_insertion() {
 	let lines = compute_diff("a\n".into(), "a\nb\n".into()).unwrap();
 	assert_eq!(lines.len(), 2);
-	assert_eq!(lines[0].line_type, "equal");
-	assert_eq!(lines[1].line_type, "insert");
+	assert_eq!(lines[0].line_type, DiffLineType::Equal);
+	assert_eq!(lines[1].line_type, DiffLineType::Insert);
 	assert_eq!(lines[1].content, "b\n");
 	assert!(lines[1].old_line_num.is_none());
 	assert!(lines[1].new_line_num.is_some());
@@ -161,8 +166,8 @@ fn compute_diff_insertion() {
 fn compute_diff_deletion() {
 	let lines = compute_diff("a\nb\n".into(), "a\n".into()).unwrap();
 	assert_eq!(lines.len(), 2);
-	assert_eq!(lines[0].line_type, "equal");
-	assert_eq!(lines[1].line_type, "delete");
+	assert_eq!(lines[0].line_type, DiffLineType::Equal);
+	assert_eq!(lines[1].line_type, DiffLineType::Delete);
 	assert_eq!(lines[1].content, "b\n");
 	assert!(lines[1].old_line_num.is_some());
 	assert!(lines[1].new_line_num.is_none());
@@ -172,8 +177,8 @@ fn compute_diff_deletion() {
 fn compute_diff_replacement() {
 	let lines = compute_diff("old line\n".into(), "new line\n".into()).unwrap();
 	// Should have a delete + insert (or vice versa)
-	let delete_count = lines.iter().filter(|l| l.line_type == "delete").count();
-	let insert_count = lines.iter().filter(|l| l.line_type == "insert").count();
+	let delete_count = lines.iter().filter(|l| l.line_type == DiffLineType::Delete).count();
+	let insert_count = lines.iter().filter(|l| l.line_type == DiffLineType::Insert).count();
 	assert_eq!(delete_count, 1);
 	assert_eq!(insert_count, 1);
 }
@@ -191,7 +196,7 @@ fn compute_diff_line_numbers_are_correct() {
 	// Line 2: delete "b\n" (old=2)
 	// Line 3: insert "X\n" (new=2)
 	// Line 4: equal "c\n" (old=3, new=3)
-	let equal_lines: Vec<_> = lines.iter().filter(|l| l.line_type == "equal").collect();
+	let equal_lines: Vec<_> = lines.iter().filter(|l| l.line_type == DiffLineType::Equal).collect();
 	assert_eq!(equal_lines.len(), 2);
 	assert_eq!(equal_lines[0].old_line_num, Some(1));
 	assert_eq!(equal_lines[0].new_line_num, Some(1));
@@ -199,8 +204,8 @@ fn compute_diff_line_numbers_are_correct() {
 
 // --- cleanup_history ---
 
-#[test]
-fn cleanup_history_deletes_old_snapshots() {
+#[tokio::test]
+async fn cleanup_history_deletes_old_snapshots() {
 	let _guard = TEST_LOCK.lock().unwrap();
 	let _tmp = setup();
 
@@ -216,7 +221,7 @@ fn cleanup_history_deletes_old_snapshots() {
 	.unwrap();
 
 	// Also insert a recent one
-	save_snapshot("recent.md".into(), "recent content".into()).unwrap();
+	save_snapshot("recent.md".into(), "recent content".into()).await.unwrap();
 
 	let deleted = cleanup_history(7).unwrap();
 	assert!(deleted >= 1, "should delete the old snapshot");
@@ -281,17 +286,17 @@ fn cleanup_history_uses_transaction_for_both_delete_phases() {
 
 	// Verify medium file still has at least one snapshot (deduped, not deleted entirely)
 	let medium_history = get_file_history("medium.md".into()).unwrap();
-	assert!(medium_history.len() >= 1, "medium-age file should retain at least one snapshot per day");
+	assert!(!medium_history.is_empty(), "medium-age file should retain at least one snapshot per day");
 
 	db::close_database().unwrap();
 }
 
-#[test]
-fn cleanup_history_returns_zero_when_nothing_to_delete() {
+#[tokio::test]
+async fn cleanup_history_returns_zero_when_nothing_to_delete() {
 	let _guard = TEST_LOCK.lock().unwrap();
 	let _tmp = setup();
 
-	save_snapshot("notes/a.md".into(), "content".into()).unwrap();
+	save_snapshot("notes/a.md".into(), "content".into()).await.unwrap();
 
 	let deleted = cleanup_history(30).unwrap();
 	assert_eq!(deleted, 0);

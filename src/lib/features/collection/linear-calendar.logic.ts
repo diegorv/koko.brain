@@ -1,4 +1,5 @@
-import type { NoteRecord } from './collection.types';
+import { labelColors } from '#lib/utils/color.js';
+import type { PropertyIndexRecord } from './collection.types';
 import { extractDateFromRecord } from './calendar.logic';
 import { getPropertyValue } from './collection.logic';
 
@@ -7,7 +8,7 @@ import { getPropertyValue } from './collection.logic';
 /** A single event positioned in the linear calendar layout */
 export interface LinearCalendarEvent {
 	/** The source note record */
-	record: NoteRecord;
+	record: PropertyIndexRecord;
 	/** Start date clamped to the month being rendered */
 	startDate: Date;
 	/** End date clamped to the month being rendered */
@@ -46,7 +47,7 @@ export interface ColorMapping {
 
 /** Intermediate event before lane assignment */
 interface RawEvent {
-	record: NoteRecord;
+	record: PropertyIndexRecord;
 	startDate: Date;
 	endDate: Date;
 	colorValue: string | null;
@@ -121,7 +122,7 @@ export function clampDateToMonth(date: Date, year: number, month: number): Date 
  * Returns raw events (without lane assignment) that overlap with the year.
  */
 export function extractEventsForYear(
-	records: NoteRecord[],
+	records: PropertyIndexRecord[],
 	year: number,
 	dateProperty: string,
 	endDateProperty?: string,
@@ -243,7 +244,7 @@ export function layoutEventsInMonth(
  * Orchestrates getLinearYearGrid, extractEventsForYear, and layoutEventsInMonth.
  */
 export function buildLinearYearLayout(
-	records: NoteRecord[],
+	records: PropertyIndexRecord[],
 	year: number,
 	dateProperty: string,
 	endDateProperty?: string,
@@ -265,7 +266,7 @@ export function buildLinearYearLayout(
  * Builds a deterministic color mapping from property values to palette colors.
  * Values are sorted alphabetically so the same data always produces the same colors.
  */
-export function buildColorMapping(records: NoteRecord[], colorProperty: string): ColorMapping {
+export function buildColorMapping(records: PropertyIndexRecord[], colorProperty: string): ColorMapping {
 	const valueSet = new Set<string>();
 
 	for (const record of records) {
@@ -291,4 +292,31 @@ export function buildColorMapping(records: NoteRecord[], colorProperty: string):
 export function getColorForValue(value: string | null, mapping: ColorMapping): string | null {
 	if (value === null) return null;
 	return mapping.colors.get(value) ?? null;
+}
+
+/**
+ * Fill and title color for an event bar on a `COLOR_PALETTE` color, from
+ * `labelColors`; the legend swatch uses the same fill. The `var(--primary)`
+ * fallback bar, and any color that is not an `hsl()`, keeps its color with the
+ * theme's `--primary-foreground`.
+ */
+export function barColors(barColor: string): { fill: string; text: string } {
+	const hex = hslToHex(barColor);
+	return (hex && labelColors(hex)) || { fill: barColor, text: 'var(--primary-foreground)' };
+}
+
+/** `hsl(h, s%, l%)` to a 6-digit hex (CSS Color 4 conversion); null for anything else. */
+function hslToHex(color: string): string | null {
+	const match = color.match(/^hsl\(\s*([\d.]+),\s*([\d.]+)%,\s*([\d.]+)%\s*\)$/);
+	if (!match) return null;
+	const h = Number(match[1]);
+	const s = Number(match[2]) / 100;
+	const l = Number(match[3]) / 100;
+	const a = s * Math.min(l, 1 - l);
+	const channel = (n: number) => {
+		const k = (n + h / 30) % 12;
+		const v = l - a * Math.max(-1, Math.min(k - 3, 9 - k, 1));
+		return Math.round(v * 255).toString(16).padStart(2, '0');
+	};
+	return `#${channel(0)}${channel(8)}${channel(4)}`;
 }

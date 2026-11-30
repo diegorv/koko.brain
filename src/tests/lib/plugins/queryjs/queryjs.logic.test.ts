@@ -7,13 +7,13 @@ import {
 	resolveWikiLinkTarget,
 	parseSource,
 } from '#lib/plugins/queryjs/queryjs.logic.js';
-import { buildResolutionCache } from '#lib/features/backlinks/backlinks.logic.js';
+import { buildResolutionCache } from '#lib/core/filesystem/wikilink-resolution.logic.js';
 import { KBDateTime } from '#lib/plugins/queryjs/kb-datetime.js';
-import type { NoteRecord } from '#lib/features/collection/collection.types.js';
+import type { PropertyIndexRecord } from '#lib/features/collection/collection.types.js';
 import type { NoteEntryV2, TaskV2, WikiLinkV2 } from '#lib/types/vault-v2.types.js';
 import { entryV2 } from '../../../fixtures/vault-entries.fixture';
 
-function makeRecord(overrides: Partial<NoteRecord> = {}): NoteRecord {
+function makeRecord(overrides: Partial<PropertyIndexRecord> = {}): PropertyIndexRecord {
 	return {
 		path: '/vault/notes/test.md',
 		name: 'test.md',
@@ -132,6 +132,13 @@ describe('resolveInlinks', () => {
 		expect(inlinks).toHaveLength(0);
 	});
 
+	it('returns empty for a .view, in any case, which is never a link target', () => {
+		const reverse = buildReverseIndex([entryV2('/vault/a.md', { outgoingLinks: [makeLink('Projects')] })]);
+		expect(resolveInlinks('/vault/Projects.view', reverse)).toEqual([]);
+		expect(resolveInlinks('/vault/Views/Projects.VIEW', reverse)).toEqual([]);
+		expect(resolveInlinks('/vault/Projects.md', reverse).map((l) => l.path)).toEqual(['/vault/a.md']);
+	});
+
 	it('returns empty for no inlinks', () => {
 		const entries: NoteEntryV2[] = [
 			entryV2('/vault/a.md', { outgoingLinks: [makeLink('other')] }),
@@ -173,7 +180,7 @@ describe('resolveInlinks', () => {
 describe('buildKBPage', () => {
 	const allPaths = ['/vault/notes/test.md'];
 
-	it('maps NoteRecord correctly', () => {
+	it('maps PropertyIndexRecord correctly', () => {
 		const record = makeRecord();
 		const entry = entryV2('/vault/notes/test.md');
 		const page = buildKBPage(record, entry, allPaths);
@@ -232,6 +239,15 @@ describe('buildKBPage', () => {
 		expect(pageFast.file.outlinks).toHaveLength(2);
 		expect(pageFast.file.outlinks[0].path).toBe('/vault/notes/Alpha.md');
 		expect(pageFast.file.outlinks[1].path).toBe('/vault/other/Gamma.md');
+	});
+
+	it('resolves a path-style outlink to its vault-relative file before an earlier suffix match', () => {
+		const entry = entryV2('/vault/notes/test.md', { outgoingLinks: [makeLink('b/foo.png')] });
+		const paths = ['/vault/notes/test.md', '/vault/x/b/foo.png', '/vault/b/foo.png'];
+
+		const page = buildKBPage(makeRecord(), entry, paths, undefined, buildResolutionCache(paths), '/vault');
+
+		expect(page.file.outlinks.map((l) => l.path)).toEqual(['/vault/b/foo.png']);
 	});
 
 	it('spreads frontmatter properties onto page root', () => {
@@ -307,16 +323,16 @@ describe('buildKBPage', () => {
 
 describe('parseSource', () => {
 	it('returns null for undefined', () => {
-		expect(parseSource(undefined)).toBeNull();
+		expect(parseSource(undefined, '/vault')).toBeNull();
 	});
 
 	it('returns null for empty string', () => {
-		expect(parseSource('')).toBeNull();
-		expect(parseSource('  ')).toBeNull();
+		expect(parseSource('', '/vault')).toBeNull();
+		expect(parseSource('  ', '/vault')).toBeNull();
 	});
 
 	it('filters by tag', () => {
-		const filter = parseSource('#journal')!;
+		const filter = parseSource('#journal', '/vault')!;
 		expect(filter).not.toBeNull();
 
 		const page = { file: { tags: ['journal'] } } as any;
@@ -327,19 +343,19 @@ describe('parseSource', () => {
 	});
 
 	it('filters by tag with subtag hierarchy', () => {
-		const filter = parseSource('#type')!;
+		const filter = parseSource('#type', '/vault')!;
 		const page = { file: { tags: ['type/meeting'] } } as any;
 		expect(filter(page)).toBe(true);
 	});
 
 	it('tag filter is case-insensitive', () => {
-		const filter = parseSource('#Journal')!;
+		const filter = parseSource('#Journal', '/vault')!;
 		const page = { file: { tags: ['journal'] } } as any;
 		expect(filter(page)).toBe(true);
 	});
 
 	it('filters by folder', () => {
-		const filter = parseSource('"notes"')!;
+		const filter = parseSource('"notes"', '/vault')!;
 		expect(filter).not.toBeNull();
 
 		const page = { file: { folder: '/vault/notes' } } as any;
@@ -350,17 +366,61 @@ describe('parseSource', () => {
 	});
 
 	it('folder filter with single quotes', () => {
-		const filter = parseSource("'archive'")!;
+		const filter = parseSource("'archive'", '/vault')!;
 		const page = { file: { folder: '/vault/archive/2024' } } as any;
 		expect(filter(page)).toBe(true);
 	});
 
+	const inFolder = (filter: (page: any) => boolean, folder: string) => filter({ file: { folder } });
+
+	it('matches a vault-relative folder and its subfolders only, by path segment', () => {
+		const filter = parseSource('"Projects"', '/vault')!;
+		expect(inFolder(filter, '/vault/Archive/Projects')).toBe(false);
+		expect(inFolder(filter, '/vault/Projects Archive')).toBe(false);
+		expect(inFolder(filter, '/vault/Projects')).toBe(true);
+		expect(inFolder(filter, '/vault/Projects/2026')).toBe(true);
+	});
+
+	it('does not match every page when the source is part of the vault root path', () => {
+		const filter = parseSource('"Notes"', '/Users/me/Notes')!;
+		expect(inFolder(filter, '/Users/me/Notes')).toBe(false);
+		expect(inFolder(filter, '/Users/me/Notes/daily')).toBe(false);
+		expect(inFolder(filter, '/Users/me/Notes/Notes')).toBe(true);
+	});
+
+	it('matches an absolute folder source and its subfolders only', () => {
+		const filter = parseSource('"/vault/Projects"', '/vault')!;
+		expect(inFolder(filter, '/vault/Projects')).toBe(true);
+		expect(inFolder(filter, '/vault/Projects/2026')).toBe(true);
+		expect(inFolder(filter, '/vault/Projects Archive')).toBe(false);
+		expect(inFolder(filter, '/vault/Archive/Projects')).toBe(false);
+	});
+
+	it('reads a leading-slash folder outside the vault root as vault-relative', () => {
+		const filter = parseSource('"/Projects"', '/vault')!;
+		expect(inFolder(filter, '/vault/Projects')).toBe(true);
+		expect(inFolder(filter, '/vault/Projects/2026')).toBe(true);
+		expect(inFolder(filter, '/vault/Archive/Projects')).toBe(false);
+	});
+
+	it('matches every page in the vault for the "/" source', () => {
+		const filter = parseSource('"/"', '/vault')!;
+		expect(inFolder(filter, '/vault')).toBe(true);
+		expect(inFolder(filter, '/vault/Projects/2026')).toBe(true);
+	});
+
+	it('matches folders case-insensitively and ignores a trailing slash', () => {
+		const filter = parseSource('"projects/"', '/vault/')!;
+		expect(inFolder(filter, '/vault/Projects/2026')).toBe(true);
+		expect(inFolder(filter, '/vault/projects-old')).toBe(false);
+	});
+
 	it('rejects mismatched quotes', () => {
-		expect(parseSource('"folder\'')).toBeNull();
-		expect(parseSource('\'folder"')).toBeNull();
+		expect(parseSource('"folder\'', '/vault')).toBeNull();
+		expect(parseSource('\'folder"', '/vault')).toBeNull();
 	});
 
 	it('returns null for unrecognized source', () => {
-		expect(parseSource('no-quotes')).toBeNull();
+		expect(parseSource('no-quotes', '/vault')).toBeNull();
 	});
 });

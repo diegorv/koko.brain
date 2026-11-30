@@ -3,13 +3,13 @@
 // at config-load time without needing a TS transpile step. checkJs + allowJs
 // in tsconfig.json type-check this file alongside the rest of the codebase.
 
-/** @typedef {'stable' | 'nightly'} ReleaseChannel */
+/** @typedef {'stable' | 'nightly' | 'preview'} ReleaseChannel */
 
 /**
  * @typedef {Object} VersionInputs
  * @property {string} pkgVersion - Version field from package.json (e.g. "2.8.0").
  * @property {string} gitHash - Short git sha for the build (e.g. "34158e03").
- * @property {string} commitCount - Commits since the stable tag `pkgVersion`. Only used for nightly builds.
+ * @property {string} commitCount - Commits since the stable tag `pkgVersion`. Only used for nightly and preview builds.
  * @property {ReleaseChannel} channel - Active release channel.
  * @property {string} [versionOverride] - Full version computed by CI (e.g. the
  *   Tauri 3 alpha workflow's `X.Y.Z-tauri3-alpha.<count>.<sha>`). Wins over the
@@ -32,6 +32,18 @@
  * semver: numeric prerelease identifiers compare numerically, while raw
  * shas would compare lexically.
  *
+ * Prerelease base (e.g. "4.0.0-beta.1"): appends ".nightly.<count>.<sha>"
+ * with no patch bump, giving "4.0.0-beta.1.nightly.12.34158e03". The count
+ * restarts at every tag, so the base has to stay in the version: a later
+ * prerelease (beta.2, rc.1) and the final 4.0.0 then outrank every nightly
+ * built on an earlier one. A patch bump here would put every nightly above
+ * 4.0.0 and order them by the restarting count alone.
+ *
+ * Preview: the nightly rules with `preview` as the identifier, e.g.
+ * "2.8.1-preview.12.34158e03". Semver compares the identifier as a string
+ * before the count, so every preview sorts above every nightly of the same
+ * base and below the next stable (ADR-0039).
+ *
  * @param {VersionInputs} inputs
  * @returns {string}
  */
@@ -40,11 +52,14 @@ export function resolveVersion(inputs) {
 	if (versionOverride) {
 		return versionOverride;
 	}
-	if (channel === 'nightly') {
+	if (channel === 'nightly' || channel === 'preview') {
+		if (pkgVersion.includes('-')) {
+			return `${pkgVersion}.${channel}.${commitCount}.${gitHash}`;
+		}
 		const match = pkgVersion.match(/^(\d+)\.(\d+)\.(\d+)/);
 		const [, major, minor, patch] = match || ['', '0', '0', '0'];
-		const nightlyBase = `${major}.${minor}.${Number(patch) + 1}`;
-		return `${nightlyBase}-nightly.${commitCount}.${gitHash}`;
+		const prereleaseBase = `${major}.${minor}.${Number(patch) + 1}`;
+		return `${prereleaseBase}-${channel}.${commitCount}.${gitHash}`;
 	}
 	return pkgVersion;
 }
@@ -57,14 +72,14 @@ export function resolveVersion(inputs) {
  *   dropped because the nightly version string already ends with the
  *   git hash as its semver tiebreaker, and repeating it would render
  *   "2.8.1-nightly.12.fc788c2d (fc788c2d) (...)" with a
- *   duplicate hash.
+ *   duplicate hash. Preview follows the same pattern for the same reason.
  *
  * @param {VersionInputs & { buildTime: string }} inputs
  * @returns {string}
  */
 export function formatBuildInfo(inputs) {
 	const version = resolveVersion(inputs);
-	const hashInVersion = inputs.channel === 'nightly' || !!inputs.versionOverride;
+	const hashInVersion = inputs.channel !== 'stable' || !!inputs.versionOverride;
 	const shaSegment = hashInVersion ? '' : `(${inputs.gitHash}) `;
 	return `${version} ${shaSegment}(${inputs.buildTime})`;
 }
@@ -74,14 +89,15 @@ export function formatBuildInfo(inputs) {
  *
  * Unknown / missing values default to "stable". Treats the env var as
  * case-insensitive so `KOKO_RELEASE_CHANNEL=Nightly` works the same as
- * `nightly`.
+ * `nightly` (and `Preview` as `preview`).
  *
  * @param {string | undefined} value
  * @returns {ReleaseChannel}
  */
 export function parseReleaseChannel(value) {
-	if (value && value.toLowerCase() === 'nightly') {
-		return 'nightly';
+	const normalized = value?.toLowerCase();
+	if (normalized === 'nightly' || normalized === 'preview') {
+		return normalized;
 	}
 	return 'stable';
 }
@@ -92,11 +108,69 @@ export function parseReleaseChannel(value) {
  * Uppercased so it reads as a tag/pill rather than prose, matching the
  * convention used in GitHub release titles (e.g. "Latest", "Pre-release").
  *
- * @param {ReleaseChannel} channel
+ * `dev` is not a release channel: it marks a run from the Vite dev server, which
+ * the updater never targets, so it stays out of `ReleaseChannel`.
+ *
+ * @param {ReleaseChannel | 'alpha' | 'dev'} channel
  * @returns {string}
  */
 export function channelLabel(channel) {
-	return channel === 'nightly' ? 'NIGHTLY' : 'STABLE';
+	return channel.toUpperCase();
+}
+
+/**
+ * @typedef {Object} ChangelogEntry
+ * @property {string} sha - Short commit sha.
+ * @property {string} subject - First line of the commit message.
+ */
+
+/** Conventional Commit types that never change the shipped app. */
+const HIDDEN_CHANGELOG_TYPES = new Set(['docs', 'test', 'ci', 'style', 'build']);
+
+/**
+ * Parse `git log --format=%h%x09%s` output into the commits worth showing
+ * in Settings > Update. Drops `docs`, `test`, `ci`, `style`, `build` and
+ * every `chore` except `chore(deps)`, since a runtime dependency bump can
+ * change behaviour and `chore(deps-dev)` cannot. Subjects without a
+ * Conventional Commit prefix are kept. Order is preserved (git log is
+ * newest first).
+ *
+ * @param {string} gitLogOutput
+ * @returns {ChangelogEntry[]}
+ */
+export function parseChangelog(gitLogOutput) {
+	/** @type {ChangelogEntry[]} */
+	const entries = [];
+	for (const line of gitLogOutput.split('\n')) {
+		const tab = line.indexOf('\t');
+		if (tab === -1) continue;
+		const sha = line.slice(0, tab);
+		const subject = line.slice(tab + 1);
+		const match = subject.match(/^([a-z]+)(?:\(([^)]*)\))?!?:/);
+		if (match) {
+			const [, type, scope] = match;
+			if (HIDDEN_CHANGELOG_TYPES.has(type)) continue;
+			if (type === 'chore' && scope !== 'deps') continue;
+		}
+		entries.push({ sha, subject });
+	}
+	return entries;
+}
+
+/**
+ * The git command that prints the tag the Settings > Update changelog
+ * starts from. Mirrors the release notes in release.yml: a stable version
+ * lists everything since the previous stable (its prereleases included),
+ * while a prerelease, and every nightly built on one, starts from the
+ * nearest tag. Describing HEAD^ makes a release built on its own tag
+ * start from the tag before it. `[0-9]*` keeps the moving `nightly` tag out.
+ *
+ * @param {string} pkgVersion - Version field from package.json.
+ * @returns {string}
+ */
+export function changelogBaseCommand(pkgVersion) {
+	const exclude = pkgVersion.includes('-') ? '' : " --exclude '*-*'";
+	return `git describe --tags --abbrev=0 --match '[0-9]*'${exclude} HEAD^`;
 }
 
 /**

@@ -15,6 +15,8 @@ import { invoke } from '@tauri-apps/api/core';
 import { error as debugError } from '#lib/utils/debug.js';
 import {
 	applyNoteChange,
+	notifyContentInvalidated,
+	registerContentInvalidationListener,
 	registerNoteChangeConsumer,
 	type NoteChangeSource,
 } from '#lib/core/filesystem/note-change.service.js';
@@ -22,12 +24,10 @@ import { registerCollectionNoteChangeConsumer } from '#lib/features/collection/c
 import { collectionStore } from '#lib/features/collection/collection.store.svelte.js';
 import { registerFileIconsNoteChangeConsumer } from '#lib/features/file-icons/file-icons.service.js';
 import { fileIconsStore } from '#lib/features/file-icons/file-icons.store.svelte.js';
-import { registerCalendarNoteChangeConsumer, resetCalendar } from '#lib/plugins/calendar/calendar.service.js';
-import { calendarStore } from '#lib/plugins/calendar/calendar.store.svelte.js';
 import { clearAllIndexed, isAlreadyIndexed, markIndexed } from '#lib/utils/index-dedupe.js';
 
-/** Frontmatter that lights up all three registered consumers at once. */
-const CONTENT = '---\n_icon: lucide:star\ncreated: 2026-01-02\nstatus: done\n---\n';
+/** Frontmatter that lights up both registered consumers at once. */
+const CONTENT = '---\n_icon: lucide:star\nstatus: done\n---\n';
 
 /** Names of the commands the invoke mock was called with. */
 function invokedCommands(): string[] {
@@ -50,11 +50,9 @@ describe('applyNoteChange', () => {
 		clearAllIndexed();
 		collectionStore.reset();
 		fileIconsStore.reset();
-		resetCalendar();
 		unregister = [
 			registerCollectionNoteChangeConsumer(),
 			registerFileIconsNoteChangeConsumer(),
-			registerCalendarNoteChangeConsumer(),
 		];
 	});
 
@@ -63,16 +61,14 @@ describe('applyNoteChange', () => {
 		unregister = [];
 		collectionStore.reset();
 		fileIconsStore.reset();
-		resetCalendar();
 	});
 
-	/** Asserts that all three registered consumers indexed `path` from `CONTENT`. */
+	/** Asserts that both registered consumers indexed `path` from `CONTENT`. */
 	function expectAllConsumersIndexed(path: string): void {
 		expect(collectionStore.propertyIndex.get(path)?.properties.get('status')).toBe('done');
 		expect(fileIconsStore.getFrontmatterIcon(path)).toEqual({
 			iconPack: 'lucide', iconName: 'star', color: undefined, titleColor: undefined,
 		});
-		expect(calendarStore.dayPaths.get('2026-01-02')).toEqual([path]);
 	}
 
 	describe('upsert - per-source policy', () => {
@@ -84,6 +80,7 @@ describe('applyNoteChange', () => {
 			['create', false, false],
 			['fs', false, false],
 			['restore', true, true],
+			['task', false, true],
 		])('source %s: rust=%s mark=%s', async (source, firesRust, marks) => {
 			await applyNoteChange({ kind: 'upsert', source, path: '/vault/a.md', content: CONTENT });
 
@@ -123,6 +120,15 @@ describe('applyNoteChange', () => {
 			await applyNoteChange({ kind: 'upsert', source: 'watcher', path: '/vault/a.md', content: CONTENT });
 
 			expectAllConsumersIndexed('/vault/a.md');
+		});
+
+		it('task runs the consumers even on an already-indexed signature', async () => {
+			markIndexed('/vault/a.md', CONTENT);
+
+			await applyNoteChange({ kind: 'upsert', source: 'task', path: '/vault/a.md', content: CONTENT });
+
+			expectAllConsumersIndexed('/vault/a.md');
+			expect(invokedCommands()).not.toContain('update_note_in_index');
 		});
 
 		it('runs the consumers SYNCHRONOUSLY for the save source', () => {
@@ -217,7 +223,7 @@ describe('applyNoteChange', () => {
 		});
 
 		it('never touches FTS when no vaultPath is supplied', async () => {
-			for (const source of ['save', 'edit', 'create', 'fs'] as const) {
+			for (const source of ['save', 'edit', 'create', 'fs', 'task'] as const) {
 				await applyNoteChange({ kind: 'upsert', source, path: '/vault/a.md', content: `${source}` });
 			}
 
@@ -235,8 +241,6 @@ describe('applyNoteChange', () => {
 
 			expect(collectionStore.propertyIndex.has('/vault/a.md')).toBe(false);
 			expect(fileIconsStore.getFrontmatterIcon('/vault/a.md')).toBeUndefined();
-			expect(calendarStore.dayPaths.get('2026-01-02')).toBeUndefined();
-			expect(calendarStore.dayFileCounts.get('2026-01-02')).toBeUndefined();
 			expect(isAlreadyIndexed('/vault/a.md', CONTENT)).toBe(false);
 			expect(invoke).toHaveBeenCalledWith('remove_note_from_index', { path: '/vault/a.md' });
 		});
@@ -341,5 +345,68 @@ describe('applyNoteChange', () => {
 
 			expect(seen).toEqual(['upsert:/vault/a.md']);
 		});
+	});
+});
+
+describe('content-invalidation signal', () => {
+	let unregister: (() => void)[] = [];
+
+	beforeEach(() => {
+		vi.clearAllMocks();
+	});
+
+	afterEach(() => {
+		for (const u of unregister) u();
+		unregister = [];
+	});
+
+	it('fires every registered listener once per notify, in registration order', () => {
+		const fired: string[] = [];
+		unregister = [
+			registerContentInvalidationListener('a', () => fired.push('a')),
+			registerContentInvalidationListener('b', () => fired.push('b')),
+		];
+
+		notifyContentInvalidated();
+
+		expect(fired).toEqual(['a', 'b']);
+	});
+
+	it('does nothing with no listener registered', () => {
+		expect(() => notifyContentInvalidated()).not.toThrow();
+	});
+
+	it('isolates a failing listener and logs it by name', () => {
+		const fired: string[] = [];
+		unregister = [
+			registerContentInvalidationListener('broken', () => { throw new Error('boom'); }),
+			registerContentInvalidationListener('after', () => fired.push('after')),
+		];
+
+		notifyContentInvalidated();
+
+		expect(fired).toEqual(['after']);
+		expect(debugError).toHaveBeenCalledWith('NOTE-CHANGE', 'broken content invalidation failed:', expect.any(Error));
+	});
+
+	it('stops firing a listener once it is unregistered', () => {
+		const fired: string[] = [];
+		const off = registerContentInvalidationListener('a', () => fired.push('a'));
+
+		off();
+		notifyContentInvalidated();
+
+		expect(fired).toEqual([]);
+	});
+
+	it('is not fired by applyNoteChange: only the writers that settle a change fire it', async () => {
+		vi.mocked(invoke).mockResolvedValue(undefined);
+		const fired: string[] = [];
+		unregister = [registerContentInvalidationListener('a', () => fired.push('a'))];
+
+		await applyNoteChange({ kind: 'upsert', source: 'edit', path: '/vault/typed.md', content: 'x' });
+		await applyNoteChange({ kind: 'delete', source: 'fs', path: '/vault/typed.md' });
+
+		expect(fired).toEqual([]);
 	});
 });

@@ -6,36 +6,40 @@
 	import { relaunch } from '@tauri-apps/plugin-process';
 	import { openUrl } from '@tauri-apps/plugin-opener';
 	import { ask } from '@tauri-apps/plugin-dialog';
+	import type { UpdateMetadata } from '#lib/contracts/index.js';
+	import { call } from '#lib/contracts/ipc.js';
+	import { prepareForExit } from '#lib/core/vault/exit.service.js';
 	import { settingsStore } from '../settings.store.svelte';
 	import type { ReleaseChannel } from '../settings.types';
 	import BuildInfo from '../BuildInfo.svelte';
 	import SettingItem from './SettingItem.svelte';
 
 	/**
-	 * Canonical GitHub Releases page for the stable channel. Used as a
-	 * manual fallback link in the downgrade UI — the primary path is the
-	 * in-app downgrade flow below, but if the in-app download fails (CDN
-	 * lag, signature mismatch, …) the user still needs a way to reach
-	 * the official DMG.
+	 * GitHub Releases page of each channel. Used as a manual fallback link
+	 * in the downgrade UI. The primary path is the in-app downgrade flow
+	 * below, but if the in-app download fails (CDN lag, signature mismatch,
+	 * …) the user still needs a way to reach the official DMG.
 	 */
-	const STABLE_DOWNLOAD_URL = 'https://github.com/diegorv/koko.brain/releases/latest';
-
-	type Status = 'idle' | 'checking' | 'downloading' | 'ready' | 'up-to-date' | 'error';
+	const RELEASES_URL: Record<ReleaseChannel, string> = {
+		stable: 'https://github.com/diegorv/koko.brain/releases/latest',
+		nightly: 'https://github.com/diegorv/koko.brain/releases/tag/nightly',
+		preview: 'https://github.com/diegorv/koko.brain/releases/tag/preview',
+	};
 
 	/**
-	 * Metadata returned by the channel-aware Rust command. Matches the
-	 * `UpdateMetadata` struct in src-tauri/src/commands/update_channel.rs.
-	 * The `rid` is opaque to JS — it's only handed back to the plugin's
-	 * built-in `download_and_install` command, which uses the webview's
-	 * resource table to find the cached `Update` (and its channel-specific
-	 * bundle URL).
+	 * Version order of the channels for the same base: semver ranks the
+	 * prerelease identifiers `nightly` < `preview`, both below the next
+	 * stable and above the stable they build on (ADR-0039).
 	 */
-	interface UpdateMetadata {
-		rid: number;
-		currentVersion: string;
-		version: string;
-		body: string | null;
-	}
+	const CHANNEL_RANK: Record<ReleaseChannel, number> = { stable: 0, nightly: 1, preview: 2 };
+
+	/** Base URL of a commit page; the changelog appends the short sha. */
+	const COMMIT_URL = 'https://github.com/diegorv/koko.brain/commit';
+
+	/** Read once: Vite inlines the whole object at every `__CHANGELOG__` reference. */
+	const changelog = __CHANGELOG__;
+
+	type Status = 'idle' | 'checking' | 'downloading' | 'ready' | 'up-to-date' | 'error';
 
 	/**
 	 * Download progress event emitted by the plugin's `download_and_install`
@@ -56,6 +60,11 @@
 			value: 'nightly',
 			label: 'Nightly',
 			description: 'Built from the latest commit on main. May be unstable.',
+		},
+		{
+			value: 'preview',
+			label: 'Preview',
+			description: 'Built from main plus features under test. May be unstable.',
 		},
 	];
 
@@ -89,9 +98,9 @@
 	 * second to stay accurate.
 	 */
 	function formatLastChecked(ts: number | null): string {
-		if (ts === null) return 'Never';
+		if (ts === null) return 'never';
 		const diff = Date.now() - ts;
-		if (diff < 60_000) return 'Just now';
+		if (diff < 60_000) return 'just now';
 		if (diff < 3_600_000) return `${Math.floor(diff / 60_000)} min ago`;
 		if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)} h ago`;
 		return `${Math.floor(diff / 86_400_000)} d ago`;
@@ -111,39 +120,48 @@
 	 * a tiny delta installer.
 	 */
 	function formatBytes(bytes: number): string {
-		if (bytes <= 0) return '?';
 		if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
 		return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 	}
 
 	/**
-	 * True when the installed build is nightly but the user has picked
-	 * the stable channel for updates. This is the only state where the
-	 * in-app updater can't help — the installed version is already
-	 * semver-greater than any stable release of the same base version,
-	 * so "Check for updates" will always report "up to date" against
-	 * stable. The "Reinstall Stable" button below opens the GitHub
-	 * Releases page so the user can download the canonical stable DMG.
+	 * The chosen channel when it ranks below the installed build's channel,
+	 * else null. In that state the regular check always reports "up to
+	 * date": the installed version is semver-greater than any release of
+	 * the chosen channel on the same base. The "Install <channel>
+	 * (downgrade)" button below installs it in-app instead.
 	 */
-	const needsManualReinstall = $derived(
-		__APP_CHANNEL__ === 'nightly' && settingsStore.updates.channel === 'stable',
+	const downgradeTarget = $derived(
+		CHANNEL_RANK[__APP_CHANNEL__] > CHANNEL_RANK[settingsStore.updates.channel]
+			? settingsStore.updates.channel
+			: null,
 	);
+
+	/**
+	 * What a downgrade to `target` takes away: a preview build loses the
+	 * features under test, and going to Stable loses what main gained
+	 * since the last Stable tag.
+	 */
+	function downgradeLosses(target: ReleaseChannel): string {
+		const losses: string[] = [];
+		if (__APP_CHANNEL__ === 'preview') losses.push('the features under test that are not on main yet');
+		if (target === 'stable') losses.push('any changes that landed on main since the last Stable tag');
+		return losses.join(' and ');
+	}
 
 	/**
 	 * Run the channel-aware check + download flow.
 	 *
-	 * `allowDowngrades` is only used by the "Install Stable" path on
-	 * a nightly build (where the installed nightly version sorts
-	 * semver-greater than any same-base stable release and the default
-	 * comparator would report "up to date" instead of installing). For
-	 * the regular "Check for updates" path it stays false so an
-	 * accidental rollback can't happen.
+	 * `allowDowngrades` is only used by the downgrade path (where the
+	 * installed version sorts semver-greater than any same-base release of
+	 * the lower-ranked channel and the default comparator would report "up
+	 * to date" instead of installing). For the regular "Check for updates"
+	 * path it stays false so an accidental rollback can't happen.
 	 *
-	 * `forceChannel` lets the downgrade path target the stable channel
-	 * regardless of the user's current setting — the button only shows
-	 * when `settings.updates.channel === 'stable'` anyway, but passing
-	 * it explicitly makes the intent obvious at the call site and
-	 * decouples the flow from the setting's state at click time.
+	 * `forceChannel` lets the downgrade path name its target channel
+	 * explicitly: it equals the chosen channel anyway, but passing it
+	 * makes the intent obvious at the call site and decouples the flow
+	 * from the setting's state at click time.
 	 */
 	async function checkForUpdates(
 		opts: { allowDowngrades?: boolean; forceChannel?: ReleaseChannel } = {},
@@ -153,7 +171,7 @@
 		status = 'checking';
 		errorMessage = '';
 		try {
-			const update = await invoke<UpdateMetadata | null>('check_for_update_on_channel', {
+			const update = await call('check_for_update_on_channel', {
 				channel,
 				allowDowngrades,
 			});
@@ -180,6 +198,7 @@
 						downloadProgress = 100;
 					}
 				};
+				// Plugin command, outside CommandMap: stays a raw invoke (see `call()`).
 				await invoke('plugin:updater|download_and_install', {
 					rid: update.rid,
 					onEvent,
@@ -195,35 +214,107 @@
 	}
 
 	/**
-	 * Confirm + run the nightly → stable in-app downgrade.
+	 * Confirm + run the in-app downgrade to `target`.
 	 *
 	 * Uses the native `ask` dialog so the destructive intent is gated
 	 * by an OS-level prompt — the user has to explicitly click OK
 	 * before any network call or install happens. On confirm, runs the
 	 * same `checkForUpdates` flow with `allowDowngrades: true` so the
 	 * default semver comparator's "newer-only" rule is overridden.
+	 *
+	 * A preview build warns about settings: `saveSettings` writes only the
+	 * keys the running build knows, so the older build drops preview-only
+	 * keys (ADR-0039).
 	 */
-	async function confirmInstallStable() {
+	async function confirmDowngrade(target: ReleaseChannel) {
+		const installed = channelOptionLabel(__APP_CHANNEL__);
+		const label = channelOptionLabel(target);
+		const until = target === 'stable' ? ', until the next Stable release ships' : '';
+		const settingsNote =
+			__APP_CHANNEL__ === 'preview'
+				? `Your vault is unaffected, but settings that only Preview builds know are dropped when the ${label} build saves your settings.`
+				: 'Your vault and settings are unaffected.';
 		const ok = await ask(
-			`This will replace your Nightly build (${__BUILD_INFO__}) with the latest Stable release. You will lose any changes that landed on main since the last Stable tag, until the next Stable release ships. Your vault and settings are unaffected.\n\nContinue?`,
+			`This will replace your ${installed} build (${__BUILD_INFO__}) with the latest ${label} ${target === 'stable' ? 'release' : 'build'}. You will lose ${downgradeLosses(target)}${until}. ${settingsNote}\n\nContinue?`,
 			{
-				title: 'Install Stable (downgrade)',
+				title: `Install ${label} (downgrade)`,
 				kind: 'warning',
-				okLabel: 'Install Stable',
+				okLabel: `Install ${label}`,
 				cancelLabel: 'Cancel',
 			},
 		);
 		if (!ok) return;
-		await checkForUpdates({ allowDowngrades: true, forceChannel: 'stable' });
+		await checkForUpdates({ allowDowngrades: true, forceChannel: target });
 	}
 
+	/**
+	 * Relaunches into the installed update. `relaunch()` exits through a
+	 * restart that cannot be prevented and runs no close handler, so the
+	 * exit flush runs here first; a cancel at its discard prompt keeps the app open.
+	 */
 	async function restartApp() {
+		if (!(await prepareForExit())) return;
 		await relaunch();
 	}
 </script>
 
 <div class="flex flex-col gap-2">
 	<h2 class="mb-4 text-lg font-semibold">Update</h2>
+
+	<h3 class="section-label mb-2">Version</h3>
+
+	<SettingItem label="Current version" description="Release channel, version, commit and build time" layout="stacked">
+		<BuildInfo />
+	</SettingItem>
+
+	<SettingItem
+		label="Check for updates"
+		description={`${channelOptionLabel(settingsStore.updates.channel)} channel. Last checked: ${formatLastChecked(settingsStore.updates.lastCheckedAt)}.`}
+	>
+		{#if status === 'idle'}
+			<Button variant="outline" size="sm" onclick={() => checkForUpdates()}>
+				Check and download
+			</Button>
+		{:else if status === 'checking'}
+			<span class="text-meta text-muted-foreground">Checking...</span>
+		{:else if status === 'downloading'}
+			<!-- The size and percent show only once `Started` reports a content length; without one the bar pulses. -->
+			<div class="flex w-48 flex-col gap-1.5">
+				<span class="text-meta text-muted-foreground">
+					{#if totalBytes > 0}
+						Downloading v{pendingUpdate?.version} ({formatBytes(totalBytes)})... {downloadProgress}%
+					{:else}
+						Downloading v{pendingUpdate?.version}...
+					{/if}
+				</span>
+				<div
+					class="h-1.5 w-full overflow-hidden rounded-full ring-1 ring-input ring-inset {totalBytes > 0 ? '' : 'animate-pulse'}"
+					role="progressbar"
+					aria-label="Download of update v{pendingUpdate?.version}"
+					aria-valuemin={0}
+					aria-valuemax={100}
+					aria-valuenow={totalBytes > 0 ? downloadProgress : undefined}
+				>
+					<div class="h-full bg-primary transition-[width]" style:width="{totalBytes > 0 ? downloadProgress : 0}%"></div>
+				</div>
+			</div>
+		{:else if status === 'ready'}
+			<Button variant="default" size="sm" onclick={restartApp}>
+				Restart to update
+			</Button>
+		{:else if status === 'up-to-date'}
+			<span class="text-meta text-success">You're up to date</span>
+		{:else if status === 'error'}
+			<div class="flex items-center gap-2">
+				<span class="select-text text-meta text-destructive">{errorMessage}</span>
+				<Button variant="outline" size="sm" onclick={() => checkForUpdates()}>
+					Retry
+				</Button>
+			</div>
+		{/if}
+	</SettingItem>
+
+	<h3 class="section-label mt-6 mb-2">Preferences</h3>
 
 	<SettingItem
 		label="Release channel"
@@ -234,7 +325,7 @@
 			value={settingsStore.updates.channel}
 			onValueChange={handleChannelChange}
 		>
-			<Select.Trigger size="sm" class="w-44">
+			<Select.Trigger class="w-44">
 				<span data-slot="select-value">{channelOptionLabel(settingsStore.updates.channel)}</span>
 			</Select.Trigger>
 			<Select.Content>
@@ -245,36 +336,27 @@
 		</Select.Root>
 	</SettingItem>
 
-	<p class="-mt-1 mb-2 text-xs text-muted-foreground">
-		Nightly versions use the format <code>X.Y.Z-nightly.&lt;count&gt;.&lt;sha&gt;</code> and sort
-		semver-greater than the same-base stable release. Switching from <strong>Nightly</strong> back
-		to <strong>Stable</strong> will not automatically downgrade — the auto-updater never moves to a
-		lower version. Reinstall the stable DMG manually if you want a clean switch.
-	</p>
-
-	{#if needsManualReinstall}
+	{#if downgradeTarget}
+		{@const target = downgradeTarget}
+		{@const label = channelOptionLabel(target)}
 		<SettingItem
-			label="Install Stable"
-			description="You're on a Nightly build but the updater is set to Stable. Auto-update normally won't downgrade — click below to install the latest Stable in-app. You'll lose any changes that landed on main since the last Stable tag."
+			label={`Install ${label}`}
+			description={`You're on a ${channelOptionLabel(__APP_CHANNEL__)} build but the updater is set to ${label}. Auto-update normally won't downgrade, so click below to install the latest ${label} in-app. You'll lose ${downgradeLosses(target)}.`}
 		>
 			<div class="flex items-center gap-2">
-				<Button variant="outline" size="sm" onclick={confirmInstallStable}>
-					Install Stable (downgrade)
+				<Button variant="outline" size="sm" onclick={() => confirmDowngrade(target)}>
+					Install {label} (downgrade)
 				</Button>
-				<Button variant="ghost" size="sm" onclick={() => openUrl(STABLE_DOWNLOAD_URL)} title="Open the GitHub Releases page if the in-app install fails">
+				<Button variant="ghost" size="sm" onclick={() => openUrl(RELEASES_URL[target])} title="Open the GitHub Releases page if the in-app install fails">
 					Releases page
 				</Button>
 			</div>
 		</SettingItem>
 	{/if}
 
-	<SettingItem label="Current version" description="The version currently installed">
-		<BuildInfo />
-	</SettingItem>
-
 	<SettingItem
 		label="Auto-check on launch"
-		description="Silently check for an update when the app opens. Fires once per vault open, with no throttle."
+		description="Silently check for an update when the app opens."
 	>
 		<Switch
 			checked={settingsStore.updates.autoCheck}
@@ -282,38 +364,31 @@
 		/>
 	</SettingItem>
 
-	<SettingItem
-		label="Last checked"
-		description="When the app most recently asked GitHub for a newer version"
-	>
-		<span class="text-sm text-muted-foreground">{formatLastChecked(settingsStore.updates.lastCheckedAt)}</span>
-	</SettingItem>
+	{#if changelog}
+		<h3 class="section-label mt-6 mb-2">Changes in this build</h3>
 
-	<SettingItem
-		label="Check for updates"
-		description={`Check the ${channelOptionLabel(settingsStore.updates.channel).toLowerCase()} channel for a newer version`}
-	>
-		{#if status === 'idle'}
-			<Button variant="outline" size="sm" onclick={checkForUpdates}>
-				Check
-			</Button>
-		{:else if status === 'checking'}
-			<span class="text-sm text-muted-foreground">Checking...</span>
-		{:else if status === 'downloading'}
-			<span class="text-sm text-muted-foreground">Downloading v{pendingUpdate?.version} ({formatBytes(totalBytes)})... {downloadProgress}%</span>
-		{:else if status === 'ready'}
-			<Button variant="default" size="sm" onclick={restartApp}>
-				Restart to update
-			</Button>
-		{:else if status === 'up-to-date'}
-			<span class="text-sm text-green-500">You're up to date!</span>
-		{:else if status === 'error'}
-			<div class="flex items-center gap-2">
-				<span class="text-sm text-destructive">{errorMessage}</span>
-				<Button variant="outline" size="sm" onclick={checkForUpdates}>
-					Retry
-				</Button>
-			</div>
-		{/if}
-	</SettingItem>
+		<div class="flex flex-col gap-2 rounded-lg bg-setting-item-bg px-4 py-3">
+			<span class="select-text text-meta text-muted-foreground">
+				Since {changelog.since}. Docs, tests, CI and tooling commits are hidden.
+			</span>
+			{#if changelog.commits.length === 0}
+				<span class="text-meta text-muted-foreground">No app changes since {changelog.since}</span>
+			{:else}
+				<ul class="flex max-h-64 flex-col gap-1 overflow-y-auto text-meta">
+					{#each changelog.commits as commit}
+						<li data-testid="changelog-entry">
+							<button
+								type="button"
+								class="text-left hover:underline focus-visible:underline focus-visible:outline-none"
+								title="Open the commit on GitHub"
+								onclick={() => openUrl(`${COMMIT_URL}/${commit.sha}`)}
+							>
+								{commit.subject}
+							</button>
+						</li>
+					{/each}
+				</ul>
+			{/if}
+		</div>
+	{/if}
 </div>

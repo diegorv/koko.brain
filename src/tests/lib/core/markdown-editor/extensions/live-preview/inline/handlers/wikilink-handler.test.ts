@@ -19,7 +19,10 @@ function build(doc: string, cursor?: number): DecoSpec[] {
 	const result: DecoSpec[] = [];
 	const iter = set.iter();
 	while (iter.value) {
-		result.push({ from: iter.from, to: iter.to, class: (iter.value.spec as { class: string }).class });
+		// A point decoration spanning text is a `Decoration.replace`: the syntax is
+		// removed from the DOM, reported here as the `replace` sentinel class.
+		const cls = iter.value.point && iter.from < iter.to ? 'replace' : (iter.value.spec as { class: string }).class;
+		result.push({ from: iter.from, to: iter.to, class: cls });
 		iter.next();
 	}
 	return result;
@@ -28,11 +31,11 @@ function build(doc: string, cursor?: number): DecoSpec[] {
 describe('wikilinkHandler', () => {
 	beforeEach(() => settingsStore.reset());
 
-	it('decorates `[[Target]]` with cm-lp-wikilink + cm-formatting-inline brackets', () => {
+	it('decorates `[[Target]]` with cm-lp-wikilink + replaced brackets', () => {
 		const doc = 'See [[Target]] note\n\nplain';
 		const decos = build(doc, doc.length);
 		const wikilink = decos.find((d) => d.class === 'cm-lp-wikilink');
-		const formatting = decos.filter((d) => d.class === 'cm-formatting-inline');
+		const formatting = decos.filter((d) => d.class === 'replace');
 		expect(wikilink).toBeDefined();
 		expect(formatting).toHaveLength(2);
 	});
@@ -48,7 +51,7 @@ describe('wikilinkHandler', () => {
 	});
 
 	it('decorates `[[Target#Heading]]` covering target + heading', () => {
-		const doc = 'See [[Target#Section]] here';
+		const doc = 'See [[Target#Section]] here\nplain';
 		const decos = build(doc, doc.length);
 		const wikilink = decos.find((d) => d.class === 'cm-lp-wikilink');
 		expect(wikilink).toBeDefined();
@@ -57,7 +60,7 @@ describe('wikilinkHandler', () => {
 	});
 
 	it('decorates `[[Target#^block-id]]` covering target + block-id', () => {
-		const doc = 'See [[Target#^abc-123]] here';
+		const doc = 'See [[Target#^abc-123]] here\nplain';
 		const decos = build(doc, doc.length);
 		const wikilink = decos.find((d) => d.class === 'cm-lp-wikilink');
 		expect(wikilink).toBeDefined();
@@ -69,6 +72,13 @@ describe('wikilinkHandler', () => {
 		const doc = 'See [[Target]] note';
 		const decos = build(doc, 8); // cursor inside Target
 		expect(decos.find((d) => d.class === 'cm-lp-wikilink')).toBeUndefined();
+	});
+
+	it('shows source for every wikilink on the line when the cursor is elsewhere on it', () => {
+		const doc = 'See [[One]] and [[Two]]\nplain';
+		expect(build(doc, 1)).toEqual([]);
+		// Cursor on the next line decorates both
+		expect(build(doc, doc.length).filter((d) => d.class === 'cm-lp-wikilink')).toHaveLength(2);
 	});
 
 	it('emits no decoration for plain text', () => {

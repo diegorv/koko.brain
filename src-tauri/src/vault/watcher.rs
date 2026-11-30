@@ -14,8 +14,10 @@
 //!   buffer is non-empty, it filters ancestor paths and emits a single
 //!   `vault-files-changed` event with the deduplicated path list. This
 //!   matches the TS 500 ms debounce shape exactly.
-//! - The Tauri command wraps the inner `start_watcher_inner` (which
-//!   takes a callback) so tests can substitute the emit with a channel.
+//! - `replace_watcher` / `stop_watcher` own the `VaultWatcherState`
+//!   lifecycle and take the emit as a callback, so tests can substitute it
+//!   with a channel. The app's IPC commands (`commands/watcher.rs`) are thin
+//!   wrappers that pass a callback emitting `vault-files-changed`.
 
 use crate::utils::logger::debug_log;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
@@ -24,14 +26,8 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::mpsc;
 use std::sync::Mutex;
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use tauri::Emitter;
-
-/// Frontend event emitted on every debounced burst of vault file
-/// changes. Payload is the deduplicated, hidden-dir-filtered,
-/// ancestor-filtered list of paths.
-pub const VAULT_FILES_CHANGED_EVENT: &str = "vault-files-changed";
 
 /// Debounce window — must match the TS watcher's 500 ms behaviour to
 /// preserve the existing batch-rebuild semantics.
@@ -39,7 +35,8 @@ const DEBOUNCE_MS: u64 = 500;
 
 /// Payload emitted with `vault-files-changed`. Mirrors the TS-side
 /// `WatcherChangedPayload` introduced in the FE-migration commit.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
+#[ts(export)]
 #[serde(rename_all = "camelCase")]
 pub struct VaultFilesChangedPayload {
 	pub paths: Vec<String>,
@@ -81,6 +78,22 @@ pub fn is_inside_hidden_dir(path: &str, vault_prefix: &str) -> bool {
 		.any(|segment| segment.starts_with('.'))
 }
 
+/// Returns `true` when the last segment of `path` is a `write_atomic` temp
+/// file: `<name>.tmp-<pid>-<seq>` (see `utils::fs::write_atomic`). Those
+/// files live for one write and are renamed over `<name>`, so the rename's
+/// target path already carries the change.
+pub fn is_write_atomic_temp(path: &str) -> bool {
+	let name = path.rsplit('/').next().unwrap_or(path);
+	let Some((stem, suffix)) = name.rsplit_once(".tmp-") else {
+		return false;
+	};
+	let Some((pid, seq)) = suffix.split_once('-') else {
+		return false;
+	};
+	let all_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+	!stem.is_empty() && all_digits(pid) && all_digits(seq)
+}
+
 /// Returns the input minus paths that are ancestors of other paths in
 /// the same set. macOS FSEvents reports parent directories on child
 /// changes (metadata propagation); keeping only the deepest paths
@@ -105,19 +118,44 @@ pub fn filter_ancestor_paths(paths: &[String]) -> Vec<String> {
 // Watcher state + lifecycle
 // ============================================================================
 
-/// Inner watcher handle. Holds the `notify` watcher (drop = stop watching)
-/// and a stop signal for the bridge thread. The bridge thread also exits
-/// when the `mpsc::Sender` (held inside the watcher closure) is dropped,
-/// so the explicit stop signal is mostly defensive belt-and-braces.
+/// Inner watcher handle. Holds the `notify` watcher (drop = stop watching),
+/// a stop signal for the bridge thread and the bridge thread's handle. The
+/// bridge thread also exits when the `mpsc::Sender` (held inside the watcher
+/// closure) is dropped, so the explicit stop signal is a backstop for a
+/// notify backend that keeps its closure alive after the drop.
+///
+/// Dropping a `VaultWatcher` does not wait for the bridge thread; use
+/// `shutdown` (via `replace_watcher` / `stop_watcher`) when no emit may
+/// arrive after the call returns.
 pub struct VaultWatcher {
-	_watcher: RecommendedWatcher,
-	stop_tx: Option<mpsc::Sender<()>>,
+	watcher: RecommendedWatcher,
+	stop_tx: mpsc::Sender<()>,
+	bridge: JoinHandle<()>,
 }
 
-/// Tauri-managed state — wraps `Option<VaultWatcher>` in a `Mutex`. The
-/// `start_vault_watcher` command stops any existing watcher before
-/// installing a new one (mirrors `fs.watcher.ts::startWatching`'s
-/// `await stopWatching()` precondition).
+impl VaultWatcher {
+	/// Stops watching and blocks until the bridge thread has exited, so
+	/// its final flush (if any) has already run when this returns. Can
+	/// block up to one debounce window when the notify closure outlives
+	/// the drop and the thread only sees the stop signal on its next wakeup.
+	fn shutdown(self) {
+		let VaultWatcher {
+			watcher,
+			stop_tx,
+			bridge,
+		} = self;
+		let _ = stop_tx.send(());
+		drop(watcher);
+		// The bridge body runs under `catch_unwind`, so `join` only errs on
+		// a panic in the panic logging itself; nothing to recover there.
+		let _ = bridge.join();
+	}
+}
+
+/// App-managed watcher state: `Option<VaultWatcher>` behind a `Mutex`.
+/// `replace_watcher` stops any existing watcher before installing a new one
+/// (mirrors `fs.watcher.ts::startWatching`'s `await stopWatching()`
+/// precondition).
 pub type VaultWatcherState = Mutex<Option<VaultWatcher>>;
 
 /// Pure-logic version of the bridge thread's event loop, exposed for
@@ -125,8 +163,9 @@ pub type VaultWatcherState = Mutex<Option<VaultWatcher>>;
 /// `stop_rx`. Calls `on_emit` once per debounced burst with the filtered
 /// path list. Returns when `event_rx` disconnects OR `stop_rx` fires.
 ///
-/// `vault_prefix` MUST end with `/`. The hidden-dir filter is applied
-/// before paths enter the buffer.
+/// `vault_prefix` MUST end with `/`. Paths not strictly inside the vault
+/// (the vault root itself included) and the hidden-dir and `write_atomic`
+/// temp-file filters are applied before paths enter the buffer.
 pub fn run_debounce_loop<F>(
 	event_rx: mpsc::Receiver<String>,
 	stop_rx: mpsc::Receiver<()>,
@@ -170,7 +209,16 @@ pub fn run_debounce_loop<F>(
 
 		match event_rx.recv_timeout(wait) {
 			Ok(path) => {
-				if !is_inside_hidden_dir(&path, &vault_prefix) {
+				// Only paths strictly inside the vault. macOS FSEvents reports
+				// the vault root alone when only hidden content under it
+				// changed (mod data in `.kokobrain/`), and notify 9 reports it
+				// when the root is renamed or removed; the root never starts
+				// with `vault_prefix`, so it would otherwise reach the
+				// frontend and force a full rebuild.
+				if path.starts_with(&vault_prefix)
+					&& !is_inside_hidden_dir(&path, &vault_prefix)
+					&& !is_write_atomic_temp(&path)
+				{
 					buffer.insert(path);
 					last_event = Instant::now();
 				}
@@ -246,7 +294,7 @@ where
 		.watch(Path::new(vault_path), RecursiveMode::Recursive)
 		.map_err(|e| format!("watch start: {}", e))?;
 
-	thread::spawn(move || {
+	let bridge = thread::spawn(move || {
 		if let Err(e) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
 			run_debounce_loop(event_rx, stop_rx, vault_prefix, on_change);
 		})) {
@@ -255,78 +303,53 @@ where
 	});
 
 	Ok(VaultWatcher {
-		_watcher: watcher,
-		stop_tx: Some(stop_tx),
+		watcher,
+		stop_tx,
+		bridge,
 	})
 }
 
 // ============================================================================
-// Tauri commands
+// State lifecycle
 // ============================================================================
 
-/// Tauri command: starts (or replaces) the vault watcher. Stops any
-/// existing watcher before installing a new one — mirrors the TS
-/// `fs.watcher.ts::startWatching`'s `await stopWatching()` precondition.
+/// Starts (or replaces) the watcher held in `state`, rooted at `path`.
 ///
-/// Audit Tier 2 #7 (2026-04-29): the previous implementation built the
-/// new watcher BEFORE acquiring the state lock and dropping the old one.
-/// That left a narrow window where the old bridge thread's "final flush"
-/// (triggered by Drop closing the notify channel) could emit a
-/// `vault-files-changed` event AFTER the new watcher was installed, with
-/// paths from the OLD vault. The TS handler has no way to attribute the
-/// event to the old vault, so it would queue stale paths through the
-/// new vault's update pipeline. Fix: drop the old watcher inside the
-/// lock guard scope BEFORE building the new one.
-#[tauri::command]
-pub fn start_vault_watcher(
-	app: tauri::AppHandle,
-	state: tauri::State<'_, VaultWatcherState>,
-	path: String,
-) -> Result<(), String> {
-	let app_clone = app.clone();
-	let on_change = move |paths: Vec<String>| {
-		let payload = VaultFilesChangedPayload { paths };
-		if let Err(e) = app_clone.emit(VAULT_FILES_CHANGED_EVENT, &payload) {
-			debug_log("WATCHER", format!("emit failed: {}", e));
-		}
-	};
-
-	// Take + drop the old watcher WHILE holding the lock so its bridge
-	// thread's final flush completes before any new watcher can be
-	// installed. The drop chain: `take()` returns Some(VaultWatcher) →
-	// the temporary is dropped at the end of the `if let` body →
-	// notify::Watcher dropped → channel sender dropped → bridge thread
-	// sees Disconnected → final flush emit fires (with old vault's paths)
-	// → bridge thread exits. The `drop(old)` is explicit to make the
-	// timing intent clear.
+/// Audit Tier 2 #7 (2026-04-29): the old watcher must be gone before the
+/// new one is installed, or the old bridge thread's final flush (the
+/// `Disconnected` arm, triggered by dropping the notify watcher) can emit
+/// paths from the OLD vault after the new watcher is live. The TS handler
+/// cannot attribute such an event to the old vault and would queue stale
+/// paths through the new vault's update pipeline. So the old watcher is
+/// shut down inside the lock and its bridge thread JOINED before the new
+/// watcher is built: when this returns, no old-vault emit can follow.
+///
+/// When starting the new watcher fails, `state` is left empty.
+pub fn replace_watcher<F>(state: &VaultWatcherState, path: &str, on_change: F) -> Result<(), String>
+where
+	F: Fn(Vec<String>) + Send + 'static,
+{
 	let mut guard = state
 		.lock()
 		.map_err(|e| format!("watcher state lock poisoned: {}", e))?;
-	if let Some(mut old) = guard.take() {
-		if let Some(stop_tx) = old.stop_tx.take() {
-			let _ = stop_tx.send(());
-		}
-		drop(old);
+	if let Some(old) = guard.take() {
+		old.shutdown();
 	}
 
-	let watcher = start_watcher_inner(&path, on_change)?;
+	let watcher = start_watcher_inner(path, on_change)?;
 	*guard = Some(watcher);
 	Ok(())
 }
 
-/// Tauri command: stops the vault watcher (if any). No-op when no
+/// Stops the watcher held in `state` (if any) and joins its bridge thread,
+/// so no emit reaches the callback after this returns. No-op when no
 /// watcher is running.
-#[tauri::command]
-pub fn stop_vault_watcher(state: tauri::State<'_, VaultWatcherState>) -> Result<(), String> {
+pub fn stop_watcher(state: &VaultWatcherState) -> Result<(), String> {
 	let mut guard = state
 		.lock()
 		.map_err(|e| format!("watcher state lock poisoned: {}", e))?;
-	if let Some(mut existing) = guard.take() {
-		// Belt-and-braces: signal the bridge thread to stop, even though
-		// dropping the watcher will close the event channel.
-		if let Some(tx) = existing.stop_tx.take() {
-			let _ = tx.send(());
-		}
+	if let Some(existing) = guard.take() {
+		existing.shutdown();
 	}
 	Ok(())
 }
@@ -434,6 +457,26 @@ mod tests {
 		assert!(is_inside_hidden_dir("/vault/.dotfile", "/vault/"));
 	}
 
+	// ---------- is_write_atomic_temp ----------
+
+	#[test]
+	fn temp_filter_drops_write_atomic_temp() {
+		assert!(is_write_atomic_temp("/vault/note.md.tmp-123-4"));
+		assert!(is_write_atomic_temp("/vault/dir/board.kanban.tmp-98765-0"));
+	}
+
+	#[test]
+	fn temp_filter_keeps_regular_and_lookalike_names() {
+		assert!(!is_write_atomic_temp("/vault/note.md"));
+		assert!(!is_write_atomic_temp("/vault/note.tmp"));
+		assert!(!is_write_atomic_temp("/vault/a.tmp-x"));
+		assert!(!is_write_atomic_temp("/vault/a.tmp-1"));
+		assert!(!is_write_atomic_temp("/vault/a.tmp-1-"));
+		assert!(!is_write_atomic_temp("/vault/a.tmp--2"));
+		assert!(!is_write_atomic_temp("/vault/.tmp-1-2"));
+		assert!(!is_write_atomic_temp("/vault/a.tmp-1-2/child.md"));
+	}
+
 	// ---------- filter_ancestor_paths ----------
 
 	#[test]
@@ -525,6 +568,56 @@ mod tests {
 		});
 
 		event_tx.send("/v/.git/HEAD".to_string()).unwrap();
+		event_tx.send("/v/note.md".to_string()).unwrap();
+		drop(event_tx);
+
+		let emitted = emit_rx
+			.recv_timeout(Duration::from_secs(2))
+			.expect("expected emit");
+		assert_eq!(emitted, vec!["/v/note.md".to_string()]);
+		handle.join().unwrap();
+	}
+
+	#[test]
+	fn debounce_drops_vault_root_and_outside_paths() {
+		// FSEvents reports the vault root itself when only hidden content
+		// under it changed, and notify 9 reports it again when the root is
+		// renamed or removed. Neither names a vault file.
+		let (event_tx, event_rx) = mpsc::channel::<String>();
+		let (_stop_tx, stop_rx) = mpsc::channel::<()>();
+		let (emit_tx, emit_rx) = mpsc::channel::<Vec<String>>();
+
+		let handle = thread::spawn(move || {
+			run_debounce_loop(event_rx, stop_rx, "/v/".to_string(), move |paths| {
+				let _ = emit_tx.send(paths);
+			});
+		});
+
+		event_tx.send("/v".to_string()).unwrap();
+		event_tx.send("/v/.kokobrain/mods/habits/data.json".to_string()).unwrap();
+		event_tx.send("/elsewhere/note.md".to_string()).unwrap();
+		drop(event_tx);
+
+		handle.join().unwrap();
+		assert!(
+			emit_rx.try_recv().is_err(),
+			"vault root or outside path reached the emit"
+		);
+	}
+
+	#[test]
+	fn debounce_filters_write_atomic_temp() {
+		let (event_tx, event_rx) = mpsc::channel::<String>();
+		let (_stop_tx, stop_rx) = mpsc::channel::<()>();
+		let (emit_tx, emit_rx) = mpsc::channel::<Vec<String>>();
+
+		let handle = thread::spawn(move || {
+			run_debounce_loop(event_rx, stop_rx, "/v/".to_string(), move |paths| {
+				let _ = emit_tx.send(paths);
+			});
+		});
+
+		event_tx.send("/v/note.md.tmp-123-4".to_string()).unwrap();
 		event_tx.send("/v/note.md".to_string()).unwrap();
 		drop(event_tx);
 

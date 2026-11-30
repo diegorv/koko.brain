@@ -2,7 +2,7 @@
 // Aggregates #type/journal/daily notes for the week of the current note,
 // mapping each day Mon..Sun positionally.
 //
-// Called via: kb.view('_system/queryjs/_shared-weekly-radar', { ... })
+// Called via: kb.view('__system/queryjs/_shared-weekly-radar', { ... })
 //
 // Expected `input`:
 //   fields:       Array<{ key: string, label: string }>
@@ -38,7 +38,8 @@ const dayColors = [
 ];
 const dayNames = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 
-const noteByDay = kb.pages('#type/journal/daily')
+const noteByDay = kb.pages(`"${current.file.folder}"`)
+  .whereTag('type/journal/daily')
   .whereDate('created', weekStart, weekEnd)
   .byDate('created', daysArr);
 

@@ -1,11 +1,17 @@
 @import "tailwindcss";
+@import "tw-animate-css";
 @import "katex/dist/katex.min.css";
+
+/* Planning notes under .scratch/ quote class names with placeholders (`@max-[Npx]:hidden`) that compile to invalid CSS and fail the minifier. */
+@source not "../.scratch";
+
+/* `dark:` follows `html.dark`, which theme.service.ts sets from the applied theme, not the OS appearance. */
+@custom-variant dark (&:where(.dark, .dark *));
 
 @theme inline {
 	--color-background: var(--background);
 	--color-foreground: var(--foreground);
 	--color-card: var(--card);
-	--color-card-foreground: var(--card-foreground);
 	--color-popover: var(--popover);
 	--color-popover-foreground: var(--popover-foreground);
 	--color-primary: var(--primary);
@@ -26,6 +32,10 @@
 
 	/* Component-specific theme colors */
 	--color-file-explorer-bg: var(--file-explorer-bg);
+	--color-rail-bg: var(--rail-bg);
+	--color-rail-muted-fg: var(--rail-muted-fg);
+	--color-nav-bg: var(--nav-bg);
+	--color-list-bg: var(--list-bg);
 	--color-file-explorer-fg: var(--file-explorer-fg);
 	--color-file-explorer-muted-fg: var(--file-explorer-muted-fg);
 	--color-file-explorer-accent: var(--file-explorer-accent);
@@ -39,7 +49,6 @@
 	--color-right-sidebar-muted-fg: var(--right-sidebar-muted-fg);
 	--color-right-sidebar-accent: var(--right-sidebar-accent);
 	--color-right-sidebar-primary: var(--right-sidebar-primary);
-	--color-right-sidebar-border: var(--right-sidebar-border);
 	--color-editor-bg: var(--editor-bg);
 	--color-editor-fg: var(--editor-fg);
 	--color-editor-empty-bg: var(--editor-empty-bg);
@@ -53,13 +62,104 @@
 	--color-status-bar-bg: var(--status-bar-bg);
 	--color-status-bar-fg: var(--status-bar-fg);
 	--color-input-bg: var(--input-bg);
-	--color-input-text: var(--input-text);
 	--color-switch-unchecked-bg: var(--switch-unchecked-bg);
+	--color-type-red: var(--type-red);
+	--color-type-orange: var(--type-orange);
+	--color-type-yellow: var(--type-yellow);
+	--color-type-green: var(--type-green);
+	--color-type-teal: var(--type-teal);
+	--color-type-blue: var(--type-blue);
+	--color-type-purple: var(--type-purple);
+	--color-type-pink: var(--type-pink);
+	--color-type-gray: var(--type-gray);
+	--color-warning: var(--warning);
+	--color-success: var(--success);
+	--color-primary-tint-fg: var(--primary-tint-fg);
+	--color-file-explorer-primary-tint-fg: var(--file-explorer-primary-tint-fg);
+	--color-search-semantic-tint-fg: var(--search-semantic-tint-fg);
+	--color-destructive-tint-fg: var(--destructive-tint-fg);
+	--color-success-tint-fg: var(--success-tint-fg);
+	--color-warning-tint-fg: var(--warning-tint-fg);
+	--color-type-purple-tint-fg: var(--type-purple-tint-fg);
+	--color-type-orange-tint-fg: var(--type-orange-tint-fg);
+	--color-type-blue-tint-fg: var(--type-blue-tint-fg);
+	--color-muted-tint-fg: var(--muted-tint-fg);
+	--color-scrim: var(--elev-scrim);
 
+	/*
+	 * Chrome type scale: the text roles of panels, rails and settings (not the
+	 * editor). Use these instead of `text-[Npx]`; `cn()` knows them through
+	 * `utils/text-roles.ts`, which must list the same names.
+	 * - label: 11px, the smallest readable step. Section labels (via the
+	 *   `section-label` utility below), chips and badges.
+	 * - meta: 12px. Counts, subtitles, timestamps, snippets, empty and status
+	 *   messages.
+	 * - rail: 13px. Row titles in the labeled and captioned rail.
+	 * - row: 14px. List rows and the right sidebar's base size.
+	 * - title: 15px semibold, sentence case. Panel titles; 1px above a row, so
+	 *   the weight carries the difference.
+	 */
+	--text-label: 11px;
+	--text-label--line-height: calc(16 / 11);
+	--text-meta: 12px;
+	--text-meta--line-height: calc(16 / 12);
+	--text-rail: 13px;
+	--text-rail--line-height: calc(18 / 13);
+	--text-row: 14px;
+	--text-row--line-height: calc(20 / 14);
+	--text-title: 15px;
+	--text-title--line-height: calc(22 / 15);
+	--text-title--font-weight: 600;
+}
+
+/*
+ * Radius ladder, derived from `--radius`. `static` (not `inline`) emits each
+ * rung on `:root` and points the `rounded-*` utilities at it, so scoped CSS,
+ * CodeMirror themes and DOM builders can write `var(--radius-md)`.
+ */
+@theme static {
+	--radius-xs: calc(var(--radius) - 6px);
 	--radius-sm: calc(var(--radius) - 4px);
 	--radius-md: calc(var(--radius) - 2px);
 	--radius-lg: var(--radius);
 	--radius-xl: calc(var(--radius) + 4px);
+}
+
+/*
+ * Elevation: the shadow levels read the theme's `--elev-*` variables
+ * (`themeColorsToCssVars`), so they show on dark surfaces and tint on light
+ * ones. md and xl, the floating levels, add a 1px ring as the surface's
+ * edge. `static` emits them on :root even when no utility uses them, so
+ * CodeMirror themes can read `var(--shadow-md)`.
+ */
+@theme static {
+	--shadow-xs: 0 1px 2px 0 var(--elev-shadow-1);
+	--shadow-sm: 0 1px 3px 0 var(--elev-shadow-1), 0 1px 2px -1px var(--elev-shadow-1);
+	--shadow-md: 0 0 0 1px var(--elev-ring), 0 4px 12px -2px var(--elev-shadow-2), 0 2px 4px -2px var(--elev-shadow-1);
+	--shadow-xl: 0 0 0 1px var(--elev-ring), 0 16px 40px -8px var(--elev-shadow-3), 0 4px 12px -4px var(--elev-shadow-2);
+}
+
+/*
+ * The one uppercase section label inside a panel. Badges and table column
+ * headers are not section labels. In an area with its own muted color, add
+ * that color class (`text-file-explorer-muted-fg`): it overrides this one.
+ * The override relies on Tailwind emitting color utilities after this one in
+ * the generated CSS (same specificity, later rule wins); no test holds that
+ * order, so check the built CSS if the override stops working.
+ */
+@utility section-label {
+	@apply text-label font-semibold tracking-wide uppercase text-muted-foreground;
+}
+
+/*
+ * The second row under a pane's top band (note action bar, view toolbars,
+ * the right sidebar's section headers): one height, gutter and divider, so the bottom
+ * edges of neighbouring panes line up. A site adds no height, padding, gap or
+ * border color of its own: Tailwind does not promise which of two utilities
+ * setting the same property wins.
+ */
+@utility pane-toolbar {
+	@apply flex h-10 shrink-0 items-center gap-1 px-3 border-b border-divider;
 }
 
 :root {
@@ -97,12 +197,29 @@
 	--right-sidebar-muted-fg: oklch(0.529 0.07 265);
 	--right-sidebar-accent: oklch(0.92 0.008 100);
 	--right-sidebar-primary: oklch(0.734 0.16 300);
-	--right-sidebar-border: oklch(0.88 0.01 100);
 	--editor-bg: oklch(1 0 0);
 	--editor-fg: oklch(0.243 0.015 280);
 	--status-bar-bg: oklch(0.978 0.005 100);
 	--status-bar-fg: oklch(0.529 0.07 265);
+	--type-red: #a72e3b;
+	--type-orange: #b66737;
+	--type-yellow: #907900;
+	--type-green: #408868;
+	--type-teal: #397a8e;
+	--type-blue: #3868B0;
+	--type-purple: #7848B8;
+	--type-pink: #90437d;
+	--type-gray: #5d556c;
+	--warning: #695a10;
+	--success: #2d644b;
+	--elev-shadow-1: #3028400f;
+	--elev-shadow-2: #3028401a;
+	--elev-shadow-3: #30284029;
+	--elev-ring: #30284014;
+	--elev-scrim: #30284040;
 	--radius: 0.625rem;
+	/* Height of the bottom status bar; overlays that must not cover it end this far above the viewport bottom. */
+	--status-bar-height: 1.5rem;
 }
 
 .dark {
@@ -126,7 +243,7 @@
 	--border: oklch(0.28 0.025 272);
 	--input: oklch(0.28 0.025 272);
 	--ring: oklch(0.73 0.08 278);
-	--tab-bar: #5a5c79;
+	--tab-bar: #21222e;
 	--divider: #383a4f;
 
 	/* Component-specific */
@@ -144,7 +261,6 @@
 	--right-sidebar-muted-fg: oklch(0.55 0.06 268);
 	--right-sidebar-accent: oklch(0.28 0.025 272);
 	--right-sidebar-primary: oklch(0.73 0.08 278);
-	--right-sidebar-border: oklch(0.28 0.025 272);
 	--editor-bg: #2a2e3d;
 	--editor-fg: #F8F8F2;
 	--editor-empty-bg: #2b2f40;
@@ -158,21 +274,36 @@
 	--settings-hover-bg: #393e50;
 	--setting-item-bg: #20212d;
 	--input-bg: #3d4058;
-	--input-text: #F8F8F2;
 	--switch-unchecked-bg: #444660;
+	--type-red: #fe7a73;
+	--type-orange: #fe9e59;
+	--type-yellow: #fbbf24;
+	--type-green: #4ade80;
+	--type-teal: #52c4c4;
+	--type-blue: #60a5fa;
+	--type-purple: #a78bfa;
+	--type-pink: #d488bb;
+	--type-gray: #9fa9c1;
+	--warning: #fbbf24;
+	--success: #4ade80;
+	--elev-shadow-1: #00000040;
+	--elev-shadow-2: #00000073;
+	--elev-shadow-3: #00000099;
+	--elev-ring: #ffffff0f;
+	--elev-scrim: #0000008c;
 
 	/* Syntax highlighting */
 	--syntax-heading1: #E8A5FF;
-	--syntax-heading2: #5DCCFF;
-	--syntax-heading3: #42E8A8;
-	--syntax-heading4: #FFD93D;
-	--syntax-heading5: #FF8C69;
-	--syntax-heading6: #B19CD9;
-	--syntax-emphasis: #93c5fd;
-	--syntax-strong: #93c5fd;
+	--syntax-heading2: #daa7f3;
+	--syntax-heading3: #cca8e6;
+	--syntax-heading4: #bda8da;
+	--syntax-heading5: #aea9cd;
+	--syntax-heading6: #9fa9c1;
+	--syntax-emphasis: #f5d0a9;
+	--syntax-strong: #f5d0a9;
 	--syntax-strikethrough: #94a3b8;
 	--syntax-link: #60a5fa;
-	--syntax-url: #818cf8;
+	--syntax-url: #8a96f9;
 	--syntax-code: #86efac;
 	--syntax-code-bg: rgba(255,255,255,0.06);
 	--syntax-quote: #94a3b8;
@@ -185,13 +316,13 @@
 	/* Live preview */
 	--lp-link: #60a5fa;
 	--lp-link-decoration: #60a5fa44;
-	--lp-wikilink: #a78bfa;
+	--lp-wikilink: #a98dfa;
 	--lp-wikilink-decoration: #a78bfa44;
 	--lp-hr-border: #4b5563;
 	--lp-blockquote-border: #6b7280;
 	--lp-blockquote-bg: #6b728011;
-	--lp-blockquote-bg-2: #6b728018;
-	--lp-blockquote-bg-3: #6b728022;
+	--lp-blockquote-bg2: #6b728018;
+	--lp-blockquote-bg3: #6b728022;
 	--lp-task-border: #585b70;
 	--lp-task-hover: #a78bfa;
 	--lp-task-checked: #a78bfa;
@@ -200,31 +331,9 @@
 	--lp-ol-marker: #f9a825;
 	--lp-code-bg: #3b3b4f;
 	--lp-codeblock-bg: #1e1e2e;
-	--lp-codeblock-border: #313244;
-	--lp-codeblock-header-bg: #181825;
-	--lp-codeblock-lang: #6c7086;
-	--lp-codeblock-copy: #6c7086;
-	--lp-codeblock-copy-hover: #31324488;
-	--lp-codeblock-text: #cdd6f4;
-	--lp-syntax-keyword: #cba6f7;
-	--lp-syntax-builtin: #f9e2af;
-	--lp-syntax-type: #f9e2af;
-	--lp-syntax-literal: #fab387;
-	--lp-syntax-number: #fab387;
-	--lp-syntax-string: #a6e3a1;
-	--lp-syntax-function: #89b4fa;
-	--lp-syntax-variable: #cdd6f4;
-	--lp-syntax-comment: #6c7086;
-	--lp-syntax-meta: #f38ba8;
-	--lp-syntax-attr: #89dceb;
-	--lp-syntax-property: #89dceb;
-	--lp-syntax-tag: #f38ba8;
-	--lp-syntax-punctuation: #9399b2;
-	--lp-syntax-operator: #89dceb;
 	--lp-table-border: #313244;
 	--lp-table-header-bg: #1e1e2e;
 	--lp-table-alt: #1e1e2e44;
-	--lp-table-hover: #31324488;
 	--lp-footnote: #60a5fa;
 	--lp-collection-bg: #1e1e2e;
 	--lp-collection-border: #313244;
@@ -244,30 +353,10 @@
 	--lp-embed-border: #313244;
 	--lp-embed-content: #cdd6f4;
 	--lp-embed-error: #f38ba8;
-	--lp-meta-bind-select-bg: #2a2e3d;
-	--lp-meta-bind-select-text: #bac5ee;
-	--lp-meta-bind-select-border: #383a4f;
-	--lp-meta-bind-select-arrow: #9ca3c7;
-	--lp-meta-bind-select-hover: #5a5c79;
-	--lp-meta-bind-btn-default-bg: #313244;
-	--lp-meta-bind-btn-default-text: #cdd6f4;
-	--lp-meta-bind-btn-default-border: #45475a;
-	--lp-meta-bind-btn-default-hover: #45475a;
-	--lp-meta-bind-btn-primary-bg: #a78bfa;
-	--lp-meta-bind-btn-primary-text: #1e1e2e;
-	--lp-meta-bind-btn-primary-hover: #b9a0fc;
-	--lp-meta-bind-btn-destructive-bg: #f38ba8;
-	--lp-meta-bind-btn-destructive-text: #1e1e2e;
-	--lp-meta-bind-btn-destructive-hover: #f5a0b8;
-	--lp-meta-bind-btn-plain-text: #cdd6f4;
-	--lp-meta-bind-btn-plain-hover: #31324488;
-	--lp-meta-bind-error-text: #f38ba8;
-	--lp-meta-bind-error-bg: #31324488;
-	--lp-meta-bind-error-border: #f38ba833;
 
 	/* Wikilink decorations */
 	--wikilink-bracket: #64748b;
-	--wikilink-target: #a78bfa;
+	--wikilink-target: #a98dfa;
 	--wikilink-target-decoration: #a78bfa44;
 	--wikilink-heading: #c4b5fd;
 	--wikilink-display: #60a5fa;
@@ -282,28 +371,136 @@
 }
 
 /*
+ * Column tones, derived so every theme gets them without new tokens, with the
+ * rail the darkest. buildTheme only holds muted text to 4.5:1 on
+ * --file-explorer-bg, so the rail's labels mix in some of the foreground to
+ * keep that on the darker surface. .dark follows the editor background, not
+ * these panels: a theme with dark panels and a light editor takes the light
+ * rules, and its list mixes toward the editor into a mid tone.
+ *
+ * Dark themes step lightness by a fixed amount: a percentage of black scales
+ * lightness, so it barely moves a surface that is already dark, and the editor
+ * is often too close for a mix toward it to show. The list keeps
+ * --file-explorer-bg and the other columns only go darker.
+ *
+ * .column-tones and .column-tones-dark re-derive the tones under an element
+ * that sets those colors itself, such as a preview of a theme that is not the
+ * active one. A value declared on :root resolves there and inherits as is.
+ */
+:root,
+.column-tones {
+	--rail-bg: color-mix(in oklch, var(--file-explorer-bg) 96%, black);
+	--rail-muted-fg: color-mix(in oklch, var(--file-explorer-muted-fg) 70%, var(--file-explorer-fg));
+	--nav-bg: var(--file-explorer-bg);
+	--list-bg: color-mix(in oklch, var(--file-explorer-bg) 50%, var(--editor-bg));
+}
+
+.dark,
+.column-tones-dark {
+	--rail-bg: oklch(from var(--file-explorer-bg) calc(l - 0.06) c h);
+	--nav-bg: oklch(from var(--file-explorer-bg) calc(l - 0.03) c h);
+	--list-bg: var(--file-explorer-bg);
+}
+
+/*
  * Event calendar colors. Declared once, outside .dark: themes (light ones
  * included) only set inline variables on the root, so the hues are mixed
  * with the active --editor-bg / --editor-fg and follow every preset.
- * 25% bg / 30% fg keeps every pair at 4.5:1 or more on KokoBrain Default
- * and Sakura.
+ * 20% bg / 20% fg keeps every pair at 4.5:1 and |Lc| 45 on the light
+ * Zettlr editors, the hardest (editor-surface-mixes.test.ts).
  */
 :root {
-	--event-green-bg: color-mix(in oklab, #10b981 25%, var(--editor-bg));
-	--event-green-fg: color-mix(in oklab, #10b981 30%, var(--editor-fg));
-	--event-purple-bg: color-mix(in oklab, #8b5cf6 25%, var(--editor-bg));
-	--event-purple-fg: color-mix(in oklab, #8b5cf6 30%, var(--editor-fg));
-	--event-cyan-bg: color-mix(in oklab, #06b6d4 25%, var(--editor-bg));
-	--event-cyan-fg: color-mix(in oklab, #06b6d4 30%, var(--editor-fg));
-	--event-orange-bg: color-mix(in oklab, #f97316 25%, var(--editor-bg));
-	--event-orange-fg: color-mix(in oklab, #f97316 30%, var(--editor-fg));
-	--event-pink-bg: color-mix(in oklab, #ec4899 25%, var(--editor-bg));
-	--event-pink-fg: color-mix(in oklab, #ec4899 30%, var(--editor-fg));
-	--event-blue-bg: color-mix(in oklab, #3b82f6 25%, var(--editor-bg));
-	--event-blue-fg: color-mix(in oklab, #3b82f6 30%, var(--editor-fg));
+	--event-green-bg: color-mix(in oklab, #10b981 20%, var(--editor-bg));
+	--event-green-fg: color-mix(in oklab, #10b981 20%, var(--editor-fg));
+	--event-purple-bg: color-mix(in oklab, #8b5cf6 20%, var(--editor-bg));
+	--event-purple-fg: color-mix(in oklab, #8b5cf6 20%, var(--editor-fg));
+	--event-cyan-bg: color-mix(in oklab, #06b6d4 20%, var(--editor-bg));
+	--event-cyan-fg: color-mix(in oklab, #06b6d4 20%, var(--editor-fg));
+	--event-orange-bg: color-mix(in oklab, #f97316 20%, var(--editor-bg));
+	--event-orange-fg: color-mix(in oklab, #f97316 20%, var(--editor-fg));
+	--event-pink-bg: color-mix(in oklab, #ec4899 20%, var(--editor-bg));
+	--event-pink-fg: color-mix(in oklab, #ec4899 20%, var(--editor-fg));
+	--event-blue-bg: color-mix(in oklab, #3b82f6 20%, var(--editor-bg));
+	--event-blue-fg: color-mix(in oklab, #3b82f6 20%, var(--editor-fg));
 }
 
-/* Force date input text color (WebKit pseudo-elements ignore normal color inheritance) */
+/*
+ * Text drawn on a tint of its own color (a selected row on bg-primary/25, a
+ * badge on bg-success/20, a highlighted Delete on bg-destructive/10): the raw
+ * color fails 4.5:1 there on many themes, so the text is that color moved
+ * toward the theme text. Each share is the largest that keeps 4.5:1 on every
+ * surface the token is used on; tint-text-tokens.test.ts holds the surfaces.
+ */
+:root {
+	--primary-tint-fg: color-mix(in oklab, var(--primary) 7%, var(--foreground));
+	--file-explorer-primary-tint-fg: color-mix(in oklab, var(--file-explorer-primary) 20%, var(--file-explorer-fg));
+	--search-semantic-tint-fg: color-mix(in oklab, var(--search-semantic-fg) 45%, var(--file-explorer-fg));
+	--destructive-tint-fg: color-mix(in oklab, var(--destructive) 40%, var(--foreground));
+	--success-tint-fg: color-mix(in oklab, var(--success) 45%, var(--foreground));
+	--warning-tint-fg: color-mix(in oklab, var(--warning) 45%, var(--foreground));
+	--type-purple-tint-fg: color-mix(in oklab, var(--type-purple) 30%, var(--foreground));
+	--type-orange-tint-fg: color-mix(in oklab, var(--type-orange) 35%, var(--foreground));
+	--type-blue-tint-fg: color-mix(in oklab, var(--type-blue) 35%, var(--foreground));
+	--muted-tint-fg: color-mix(in oklab, var(--muted-foreground) 55%, var(--foreground));
+}
+
+/*
+ * Code blocks, highlight.js tokens and meta-bind controls follow the theme
+ * through the variables they reference. Declared outside .dark for the same
+ * reason as the event colors: a light theme removes html.dark.
+ * Token hues are mixed 45/55 with the text color: callout hues are accents
+ * (3:1), code tokens are text.
+ */
+:root {
+	--lp-codeblock-border: var(--lp-table-border);
+	--lp-codeblock-header-bg: color-mix(in oklab, var(--lp-codeblock-bg) 92%, var(--editor-fg));
+	/* Muted text is measured on the plain surfaces, not on the tinted header: moved toward the text color */
+	--lp-codeblock-lang: color-mix(in oklab, var(--muted-foreground) 70%, var(--editor-fg));
+	--lp-codeblock-copy: color-mix(in oklab, var(--muted-foreground) 70%, var(--editor-fg));
+	--lp-codeblock-copy-hover: var(--lp-collection-table-hover);
+	--lp-codeblock-text: var(--editor-fg);
+	--lp-syntax-keyword: color-mix(in oklab, var(--callout-important) 45%, var(--editor-fg));
+	--lp-syntax-builtin: color-mix(in oklab, var(--callout-warning) 45%, var(--editor-fg));
+	--lp-syntax-type: color-mix(in oklab, var(--callout-warning) 45%, var(--editor-fg));
+	--lp-syntax-literal: color-mix(in oklab, var(--syntax-processing) 45%, var(--editor-fg));
+	--lp-syntax-number: color-mix(in oklab, var(--syntax-processing) 45%, var(--editor-fg));
+	--lp-syntax-string: color-mix(in oklab, var(--callout-tip) 45%, var(--editor-fg));
+	--lp-syntax-function: color-mix(in oklab, var(--callout-note) 45%, var(--editor-fg));
+	--lp-syntax-variable: var(--editor-fg);
+	--lp-syntax-comment: color-mix(in oklab, var(--syntax-meta) 55%, var(--editor-fg));
+	--lp-syntax-meta: color-mix(in oklab, var(--callout-caution) 45%, var(--editor-fg));
+	--lp-syntax-attr: color-mix(in oklab, var(--lp-link) 45%, var(--editor-fg));
+	--lp-syntax-property: color-mix(in oklab, var(--lp-link) 45%, var(--editor-fg));
+	--lp-syntax-tag: color-mix(in oklab, var(--callout-caution) 45%, var(--editor-fg));
+	--lp-syntax-punctuation: color-mix(in oklab, var(--editor-fg) 80%, var(--lp-codeblock-bg));
+	--lp-syntax-operator: color-mix(in oklab, var(--lp-link) 45%, var(--editor-fg));
+	--lp-meta-bind-select-bg: var(--input-bg);
+	--lp-meta-bind-select-text: var(--editor-fg);
+	--lp-meta-bind-select-border: var(--input);
+	--lp-meta-bind-select-arrow: var(--muted-foreground);
+	--lp-meta-bind-select-hover: color-mix(in oklab, var(--editor-fg) 20%, var(--input-bg));
+	--lp-meta-bind-btn-default-bg: color-mix(in oklab, var(--editor-fg) 10%, var(--editor-bg));
+	--lp-meta-bind-btn-default-text: var(--editor-fg);
+	--lp-meta-bind-btn-default-border: color-mix(in oklab, var(--editor-fg) 22%, var(--editor-bg));
+	--lp-meta-bind-btn-default-hover: color-mix(in oklab, var(--editor-fg) 18%, var(--editor-bg));
+	--lp-meta-bind-btn-primary-bg: var(--primary);
+	--lp-meta-bind-btn-primary-text: var(--primary-foreground);
+	--lp-meta-bind-btn-primary-hover: color-mix(in oklab, var(--primary) 85%, var(--editor-fg));
+	--lp-meta-bind-btn-destructive-bg: var(--destructive);
+	--lp-meta-bind-btn-destructive-text: var(--destructive-foreground);
+	--lp-meta-bind-btn-destructive-hover: color-mix(in oklab, var(--destructive) 85%, var(--editor-fg));
+	--lp-meta-bind-btn-plain-text: var(--editor-fg);
+	--lp-meta-bind-btn-plain-hover: var(--lp-collection-table-hover);
+	--lp-meta-bind-error-text: var(--destructive);
+	--lp-meta-bind-error-bg: color-mix(in oklab, var(--destructive) 10%, transparent);
+	--lp-meta-bind-error-border: color-mix(in oklab, var(--destructive) 20%, transparent);
+}
+
+/*
+ * Force date input text color (WebKit pseudo-elements ignore normal color
+ * inheritance). An area with its own text color sets `--date-input-fg` on the
+ * input, which the pseudo-elements inherit like any custom property.
+ */
 input[type="date"],
 input[type="date"]::-webkit-datetime-edit,
 input[type="date"]::-webkit-datetime-edit-fields-wrapper,
@@ -311,13 +508,24 @@ input[type="date"]::-webkit-datetime-edit-text,
 input[type="date"]::-webkit-datetime-edit-month-field,
 input[type="date"]::-webkit-datetime-edit-day-field,
 input[type="date"]::-webkit-datetime-edit-year-field {
-	color: color-mix(in srgb, var(--foreground) 70%, transparent) !important;
-	-webkit-text-fill-color: color-mix(in srgb, var(--foreground) 70%, transparent) !important;
+	color: var(--date-input-fg, var(--foreground)) !important;
+	-webkit-text-fill-color: var(--date-input-fg, var(--foreground)) !important;
+}
+
+/*
+ * Search snippet match highlight. Tailwind preflight does not reset `mark`,
+ * so without this WebKit paints it yellow with black text in every theme.
+ * The match takes the sidebar text color, which the theme builder keeps
+ * readable on the highlight; the snippet's muted text is not.
+ */
+[data-search-result] mark {
+	background-color: var(--lp-highlight-bg);
+	color: var(--file-explorer-fg);
 }
 
 @layer base {
 	* {
-		@apply border-border;
+		@apply border-border outline-ring;
 	}
 
 	html {
@@ -330,5 +538,21 @@ input[type="date"]::-webkit-datetime-edit-year-field {
 		height: 100%;
 		overflow: hidden;
 		user-select: none;
+	}
+}
+
+/*
+ * Reduce motion. Unlayered on purpose: Tailwind's `animate-*` utilities sit in
+ * `@layer utilities`, and only an unlayered rule beats them whatever their
+ * specificity. Pulses stop; spinners slow down instead of stopping, because
+ * many carry no label and must still read as busy.
+ */
+@media (prefers-reduced-motion: reduce) {
+	.animate-pulse {
+		animation: none;
+	}
+
+	.animate-spin {
+		animation-duration: 1.5s;
 	}
 }

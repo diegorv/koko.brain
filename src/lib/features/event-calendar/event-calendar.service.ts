@@ -10,14 +10,14 @@
  */
 
 import dayjs from 'dayjs';
-import { invoke } from '@tauri-apps/api/core';
 import { exists, readDir, readTextFile } from '@tauri-apps/plugin-fs';
 import { tick as svelteTick } from 'svelte';
 import { toast } from 'svelte-sonner';
+import { call } from '#lib/contracts/ipc.js';
 import { EVENT_CALENDAR_VIRTUAL_PATH, findTabIndex } from '#lib/core/editor/editor.logic.js';
 import { openFileInEditor, saveFileByPath } from '#lib/core/editor/editor.service.js';
 import { editorStore } from '#lib/core/editor/editor.store.svelte.js';
-import { generateUniqueName, getFileName, getParentPath, getRelativePath } from '#lib/core/filesystem/fs.logic.js';
+import { generateUniqueName, getFileName, getParentPath, getRelativePath, renamedPath } from '#lib/core/filesystem/fs.logic.js';
 import { createFile, deleteItem, renameItem } from '#lib/core/filesystem/fs.service.js';
 import { registerPathChangeConsumer } from '#lib/core/filesystem/path-change.service.js';
 import { settingsStore } from '#lib/core/settings/settings.store.svelte.js';
@@ -26,11 +26,11 @@ import { trashStore } from '#lib/core/trash/trash.store.svelte.js';
 import type { TrashItem } from '#lib/core/trash/trash.types.js';
 import { getVaultEntries } from '#lib/core/vault/vault-entries.service.js';
 import { vaultStore } from '#lib/core/vault/vault.store.svelte.js';
-import { FrontmatterWriteError, updateNoteFrontmatter, type FrontmatterWriteReason } from '#lib/features/properties/frontmatter-write.service.js';
-import { detectLossyFrontmatter, extractBody, parseFrontmatterProperties, rebuildContent } from '#lib/features/properties/properties.logic.js';
+import { FrontmatterWriteError, updateNoteFrontmatter, type FrontmatterWriteReason } from '#lib/core/frontmatter/frontmatter-write.service.js';
+import { detectLossyFrontmatter, extractBody, parseFrontmatterProperties, rebuildContent } from '#lib/core/frontmatter/properties.logic.js';
 import { createTypedNote } from '#lib/features/type-definitions/type-definitions.service.js';
 import { typeDefinitionsStore } from '#lib/features/type-definitions/type-definitions.store.svelte.js';
-import type { FileTaskGroupV2, NoteEntryV2 } from '#lib/types/vault-v2.types.js';
+import type { NoteEntryV2 } from '#lib/types/vault-v2.types.js';
 import { error } from '#lib/utils/debug.js';
 import { applyEventDraft, applyEventFields, eventFileBase, eventState, eventsFromEntries, prunePending, resolveEventTypeName, sameEventState } from './event-calendar-event.logic';
 import type { EventTiming } from './event-calendar-drag.logic';
@@ -40,7 +40,7 @@ import { dropPath, pushOp, refuseOp, removeOp, takeRedo, takeUndo } from './even
 import { eventCalendarStore } from './event-calendar.store.svelte';
 import { defaultCreateSlot, focusViewFor } from './event-calendar-view.logic';
 import { eventCalendarViewStore } from './event-calendar-view.store.svelte';
-import type { CalendarViewMode, EventDraft, EventNote, EventPatch, EventState, HistoryOp } from './event-calendar.types';
+import type { CalendarViewMode, EventDraft, EventNote, EventPatch, EventState, HistoryOp, PendingWrite } from './event-calendar.types';
 
 /** How often the mounted view's clock re-reads the system time. */
 const CLOCK_INTERVAL_MS = 30_000;
@@ -103,8 +103,8 @@ export async function loadEvents(): Promise<void> {
 }
 
 /**
- * Reads the Rust task index (`get_all_tasks_v2`, the IPC the Tasks view
- * uses, without its section-tag filter) and stores its dated tasks in
+ * Reads the Rust task index (`get_all_tasks_v2`, every task of the vault)
+ * and stores its dated tasks in
  * `eventCalendarStore.tasks`. Latest wins: a result or a failure that lands
  * after a newer task load, a reset or a vault switch is discarded (the
  * failure is still logged), so only the current load reaches the caller.
@@ -116,7 +116,7 @@ export async function loadCalendarTasks(): Promise<void> {
 	const vaultPath = vaultStore.path;
 	const isCurrent = () => token === taskLoadToken && vaultStore.path === vaultPath;
 	try {
-		const groups = await invoke<FileTaskGroupV2[]>('get_all_tasks_v2');
+		const groups = await call('get_all_tasks_v2');
 		if (!isCurrent()) return;
 		eventCalendarStore.setTasks(tasksFromGroups(groups));
 	} catch (err) {
@@ -175,7 +175,11 @@ export function toggleEventCalendarTab(): void {
 /** Projection behind `findCalendarEvent`, kept while the snapshot and the projection inputs are unchanged. */
 let lookupMemo: { entries: NoteEntryV2[]; key: string; events: EventNote[]; byPath: Map<string, EventNote> } | null = null;
 
-/** Inputs of `eventsFromEntries` for the current vault and settings. */
+/**
+ * Inputs of `eventsFromEntries` for the current vault, settings and archived
+ * toggle. The toggle is part of the key that tells whether the store is
+ * current, so a lookup sees the archived events exactly when the view does.
+ */
 function projectionOptions() {
 	const settings = settingsStore.eventCalendar;
 	return {
@@ -183,6 +187,7 @@ function projectionOptions() {
 		typeName: settings.eventTypeName,
 		vaultPath: vaultStore.path,
 		systemFolder: settingsStore.templates.systemFolder,
+		includeArchived: eventCalendarViewStore.showArchived,
 	};
 }
 
@@ -239,7 +244,8 @@ async function lookupCalendarEvent(path: string): Promise<{ event: EventNote | n
  * entries snapshot is projected once per index version and settings.
  * @param path - absolute note path
  * @returns the event, or null when the note is not a renderable event
- *   (not event-typed, archived, invalid or dateless)
+ *   (not event-typed, invalid or dateless, or archived while the calendar
+ *   hides archived events)
  * @throws the IPC error of the snapshot read
  */
 export async function findCalendarEvent(path: string): Promise<EventNote | null> {
@@ -271,7 +277,8 @@ export async function openEventInCalendar(path: string): Promise<boolean> {
 /**
  * Opens the Calendar tab and the create dialog at the default slot: now,
  * rounded, on today; `dayStartHour` on any other focused day. The clock
- * only ticks while the view is mounted, so "now" is read fresh first.
+ * only ticks while a consumer holds it (the mounted Calendar view or the
+ * sidebar calendar panel), so "now" is read fresh first.
  */
 export function openNewEventDialog(): void {
 	openEventCalendarTab();
@@ -296,7 +303,8 @@ function tick(): void {
  * Holds the calendar clock, which keeps `eventCalendarViewStore.nowMs`
  * current across midnight and sleep: a tick on first acquire, every 30 s,
  * and on window `focus` and document `visibilitychange`. Ref-counted; the
- * last release stops it. The mounted view owns it and no reset touches it.
+ * last release stops it. Each mounted consumer (the Calendar view, the
+ * sidebar calendar panel) holds a reference, and no reset touches it.
  * @returns an idempotent release
  */
 export function acquireCalendarClock(): () => void {
@@ -355,12 +363,32 @@ const writeTails = new Map<string, Promise<void>>();
  */
 const CREATE_QUEUE_KEY = '\0create';
 
+/** A rename or delete the calendar itself runs: the path it leaves, and where it lands (`null` for a delete). */
+interface OwnPathChange {
+	/** Absolute path the note leaves. */
+	from: string;
+	/** Absolute path it lands on, or `null` for a delete. */
+	to: string | null;
+}
+
 /**
- * `from` paths of the renames and deletes the calendar itself is running. The
- * path-change consumer skips them: the write that runs a rename remaps the
- * stores itself, and a delete keeps the ops its undo restores.
+ * The renames and deletes the calendar itself is running. The path-change
+ * consumer skips the one call that matches a change's `from` and `to` and
+ * consumes the mark (`applyPathChange` reports each change once), so an
+ * outside change on the same path while the calendar's change is still in
+ * its tail is followed. The write that runs a rename remaps the stores
+ * itself, and a delete keeps the ops its undo restores.
  */
-const ownPathChanges = new Set<string>();
+const ownPathChanges = new Set<OwnPathChange>();
+
+/**
+ * One set per calendar restore that has not yet decided whether its note is
+ * gone: the paths deleted outside the calendar since it began. The restored path is
+ * known only once `restoreItem` returns, and the consumer call for a delete
+ * of it landing in the restore's tail finds no event there to hide, so the
+ * restore reads the set instead of overlaying a note that is gone.
+ */
+const restoresInFlight = new Set<Set<string>>();
 
 /** Bumped by `resetEventCalendar`; a write applies its store changes only while it holds the latest value. */
 let writeGeneration = 0;
@@ -425,7 +453,10 @@ function holdPath(path: string, promise: Promise<unknown>): void {
 /**
  * Joins `path`'s queue from inside a task queued on another path: resolves
  * once every write already queued on `path` has settled, and holds the
- * writes queued there later until the returned release runs.
+ * writes queued there later until the returned release runs. Two tasks that
+ * join each other's path (a rename X -> Y and an earlier rename Y -> X, both
+ * notes gone from disk) wait on each other forever and hang
+ * `drainEventCalendarWrites`.
  */
 async function joinPath(path: string): Promise<() => void> {
 	const previous = writeTails.get(path);
@@ -548,14 +579,25 @@ function patchBetween(from: EventState, to: EventState): EventPatch {
 /** The patch keys that change when an event happens; a read-only span refuses them. */
 const TIMING_KEYS = ['date', 'start', 'end', 'allDay'] as const satisfies readonly (keyof EventPatch)[];
 
-/** Runs `change`, a rename or delete of `path`, marked as the calendar's own (`ownPathChanges`). */
-async function asOwnPathChange<T>(path: string, change: () => Promise<T>): Promise<T> {
-	ownPathChanges.add(path);
+/** Runs `change`, a rename of `from` to `to` or a delete (`to` null), marked as the calendar's own (`ownPathChanges`). */
+async function asOwnPathChange<T>(from: string, to: string | null, change: () => Promise<T>): Promise<T> {
+	const mark: OwnPathChange = { from, to };
+	ownPathChanges.add(mark);
 	try {
 		return await change();
 	} finally {
-		ownPathChanges.delete(path);
+		ownPathChanges.delete(mark);
 	}
+}
+
+/** Consumes the mark of the calendar's own change from `from` to `to`; false when there is none. */
+function takeOwnPathChange(from: string, to: string | null): boolean {
+	for (const mark of ownPathChanges) {
+		if (mark.from !== from || mark.to !== to) continue;
+		ownPathChanges.delete(mark);
+		return true;
+	}
+	return false;
 }
 
 /**
@@ -568,14 +610,27 @@ async function asOwnPathChange<T>(path: string, change: () => Promise<T>): Promi
  * its event behind a settled `delete` tombstone until the index drops it or
  * two bumps pass, so a note restored before the index drops it shows again.
  *
- * Known limitations: a calendar write still in flight on `from` when the
- * change lands settles and records its op at `from`, not at the new path.
- * The window is one frontmatter write. A rename's `from` tombstone is clocked
+ * A calendar field write whose disk write lands after the change is refused
+ * (`missing`, the writer never recreates the note at `from`): it leaves the
+ * tombstone in place and records no op.
+ *
+ * Known limitations: a calendar write whose disk write landed before the
+ * change but had not returned yet settles and records its op at `from`, not
+ * at the new path. The window is one frontmatter write. A rename's `from` tombstone is clocked
  * before the link rewrite and `rename_note` run, so a link rewrite spanning
  * two bumps briefly shows the old event at `from` until the next bump.
+ * If the calendar's `deleteItem` throws after an outside rename has landed
+ * on the path being deleted, `deleteNow`'s rollback drops the moved `create`
+ * there, so the deleted event from the snapshot shows at that path, instead
+ * of the note renamed in, until the next bump.
+ * A field write refused after an outside rename leaves the moved `create` at
+ * `to` carrying the refused write's state, so the calendar shows the renamed
+ * note at a position that was never written until its version clock prunes
+ * it (up to two bumps).
  */
 function followPathChange(from: string, to: string | null): void {
-	if (ownPathChanges.has(from)) return;
+	if (takeOwnPathChange(from, to)) return;
+	if (to === null) for (const deleted of restoresInFlight) deleted.add(from);
 	const prefix = `${from}/`;
 	const { undo, redo } = eventCalendarStore.history;
 	const paths = new Set<string>();
@@ -633,39 +688,75 @@ async function writeEvent(
 	const before = eventState(current);
 	if (current.readOnly && TIMING_KEYS.some((key) => patch[key] !== undefined)) throw new EventCalendarError('read-only');
 	const fields: EventPatch = { ...patch };
-	let target = path;
+	let renameTo: string | null = null;
 	if (options.planTitle && after.title !== before.title) {
 		const siblings = (await readDir(getParentPath(path))).map((entry) => entry.name);
 		const plan = planTitleChange(fileBase(path), after.title, siblings);
 		fields.eventTitle = plan.eventTitle;
-		if (plan.renameTo !== null) {
-			if (!isCurrent()) throw new FrontmatterWriteError('vault-changed', path);
-			const renameTo = plan.renameTo;
-			const renamed = await asOwnPathChange(path, () => renameItem(path, renameTo));
-			if (renamed === null) {
-				throw new Error(`Could not rename the note to "${plan.renameTo}": a note with that name may already exist`);
-			}
-			target = renamed;
-			if (isCurrent()) {
-				eventCalendarStore.remapPath(path, target, vaultStore.vaultIndexVersion);
-				eventCalendarViewStore.remapPath(path, target);
-			}
+		renameTo = plan.renameTo;
+	}
+	if (renameTo === null) return renameAndWrite(path, null, current, before, after, fields, options, isCurrent);
+	// The note is on the new path once the disk move lands, before `renameItem`
+	// returns (link rewrite, tree update, `rename_note`), and an index bump
+	// there shows it. Joining the new path's queue makes the rename and the
+	// field write one unit there: writes still queued for a note that left the
+	// path run first, and a write queued on it later waits for both. The title
+	// was planned before the join, so a write queued there that puts a note on
+	// the new path first (a restore) makes the rename fail with its error.
+	const target = renamedPath(path, renameTo);
+	const release = await joinPath(target);
+	try {
+		if (!isCurrent()) throw new FrontmatterWriteError('vault-changed', path);
+		return await renameAndWrite(path, { name: renameTo, path: target }, current, before, after, fields, options, isCurrent);
+	} finally {
+		release();
+	}
+}
+
+/**
+ * The rest of `writeEvent` once the title is planned: renames the note to
+ * `rename.name`, landing on `rename.path` (when not null), and remaps both stores, then overlays `after`,
+ * writes `fields`, settles the overlay and records the op.
+ */
+async function renameAndWrite(
+	path: string,
+	rename: { name: string; path: string } | null,
+	current: EventNote,
+	before: EventState,
+	after: EventState,
+	fields: EventPatch,
+	options: { label: EventUpdateLabel; record: boolean },
+	isCurrent: () => boolean,
+): Promise<string> {
+	let target = path;
+	if (rename !== null) {
+		try {
+			target = await asOwnPathChange(path, rename.path, () => renameItem(path, rename.name));
+		} catch {
+			throw new Error(`Could not rename the note to "${rename.name}": a note with that name may already exist`);
+		}
+		if (isCurrent()) {
+			eventCalendarStore.remapPath(path, target, vaultStore.vaultIndexVersion);
+			eventCalendarViewStore.remapPath(path, target);
 		}
 	}
 
 	// A renamed note is not in the snapshot yet: a `create` keeps its snippet
 	// and readOnly flag, which a bare `update` overlay would render as '' and false.
-	const renamedEvent: EventNote = { ...current, ...after, path: target };
-	if (isCurrent()) {
-		eventCalendarStore.putPending(
-			target === path
-				? { kind: 'update', path: target, state: after, settled: false }
-				: { kind: 'create', path: target, event: renamedEvent, settled: false },
-		);
-	}
+	// A rename comes only from a planned title, so `fields.eventTitle` says
+	// whether the new title is written.
+	const { titled: _titled, ...source } = current;
+	const titled = typeof fields.eventTitle === 'string' && fields.eventTitle !== '';
+	const renamedEvent: EventNote = { ...source, ...after, path: target, ...(titled ? { titled: true } : {}) };
+	// A failed write restores this overlay: an earlier settled write on the
+	// path may still be what shows the disk while the index lags.
+	const prior = target === path ? eventCalendarStore.pendingWrite(target) : undefined;
+	const overlay: PendingWrite =
+		target === path
+			? { kind: 'update', path: target, state: after, settled: false }
+			: { kind: 'create', path: target, event: renamedEvent, settled: false };
+	if (isCurrent()) eventCalendarStore.putPending(overlay);
 	const write = updateNoteFrontmatter(target, (props) => applyEventFields(props, fields));
-	// A later write queued on the new path must wait for this one.
-	if (target !== path) holdPath(target, write);
 	try {
 		await write;
 	} catch (caught) {
@@ -676,12 +767,19 @@ async function writeEvent(
 			err = new FrontmatterWriteError('missing', target);
 		}
 		error('EVENT-CALENDAR', 'event write failed:', target, caught);
-		if (isCurrent()) {
+		// An outside delete during the write replaced the overlay with its
+		// tombstone and dropped the path's ops: the note stays hidden and no op
+		// is recorded for it (the writer refuses to recreate it, `missing`).
+		if (isCurrent() && eventCalendarStore.pendingWrite(target) === overlay) {
 			if (target === path) {
-				eventCalendarStore.dropPending(target);
+				if (prior) eventCalendarStore.putPending(prior);
+				else eventCalendarStore.dropPending(target);
 			} else {
-				// The rename landed: keep it visible and undoable on its own.
-				const renamedOnly: EventState = { ...before, title: before.title === fileBase(path) ? fileBase(target) : before.title };
+				// The rename landed: keep it visible, and undoable when its shown
+				// title changed (an op with an unchanged state is dropped by
+				// `pushOp`). The disk keeps its old `event_title`, so
+				// `current.titled` still holds.
+				const renamedOnly: EventState = { ...before, title: !current.titled && before.title === fileBase(path) ? fileBase(target) : before.title };
 				eventCalendarStore.putPending({
 					kind: 'create',
 					path: target,
@@ -824,10 +922,17 @@ export function createEvent(draft: EventDraft): Promise<string> {
 	return enqueue(CREATE_QUEUE_KEY, (isCurrent) => createNow(draft, isCurrent));
 }
 
-/** Body of `createEvent`, run at its turn on the create queue. */
+/**
+ * Body of `createEvent`, run at its turn on the create queue. The note is on
+ * disk before `createTypedNote` returns, and an index bump there shows it, so
+ * the planned path's queue is held from the write until the create is shown:
+ * a write on the new note (a drag) waits for the create overlay and lands
+ * after it, and its op is recorded after the 'Create event' op.
+ */
 async function createNow(draft: EventDraft, isCurrent: () => boolean): Promise<string> {
 	const typeName = resolveEventTypeName([...typeDefinitionsStore.typeMetadataMap.keys()], settingsStore.eventCalendar.eventTypeName);
 	let plannedBase = '';
+	let release = () => {};
 	let path: string;
 	try {
 		path = await createTypedNote({
@@ -837,33 +942,40 @@ async function createNow(draft: EventDraft, isCurrent: () => boolean): Promise<s
 			buildContent: (base, target) => {
 				if (detectLossyFrontmatter(base) !== null) throw new EventCalendarError('template-lossy');
 				plannedBase = target.title;
+				holdPath(target.path, new Promise<void>((resolve) => (release = resolve)));
 				return applyEventDraft(base, draft, target.title, typeName);
 			},
 		});
 	} catch (err) {
+		release();
 		error('EVENT-CALENDAR', 'createEvent failed:', err);
 		if (err instanceof Error && err.message === 'create-failed') throw new EventCalendarError('create-failed');
 		throw err;
 	}
-	if (isCurrent()) {
-		// `event_title` is written whenever the title differs from the planned
-		// base; only a same-instant name race moves the note off that base.
-		const title = draft.title === plannedBase ? fileBase(path) : draft.title;
-		showCreated(
-			{
-				path,
-				title,
-				date: draft.date,
-				start: draft.allDay ? 0 : draft.start,
-				end: draft.allDay ? DAY_MINUTES : draft.end,
-				allDay: draft.allDay,
-				color: draft.color,
-				location: draft.location.trim() === '' ? '' : draft.location,
-				snippet: '',
-				readOnly: false,
-			},
-			'Create event',
-		);
+	try {
+		if (isCurrent()) {
+			// `event_title` is written whenever the title differs from the planned
+			// base; only a same-instant name race moves the note off that base.
+			const title = draft.title === plannedBase ? fileBase(path) : draft.title;
+			showCreated(
+				{
+					path,
+					title,
+					...(draft.title === plannedBase ? {} : { titled: true }),
+					date: draft.date,
+					start: draft.allDay ? 0 : draft.start,
+					end: draft.allDay ? DAY_MINUTES : draft.end,
+					allDay: draft.allDay,
+					color: draft.color,
+					location: draft.location.trim() === '' ? '' : draft.location,
+					snippet: '',
+					readOnly: false,
+				},
+				'Create event',
+			);
+		}
+	} finally {
+		release();
 	}
 	return path;
 }
@@ -889,7 +1001,7 @@ export function duplicateEvent(path: string): Promise<string> {
 		const properties = parseFrontmatterProperties(base);
 		const hasEventTitle = properties.some((p) => p.key === 'event_title');
 		const rewrite = hasEventTitle && detectLossyFrontmatter(base) === null;
-		const content = rewrite ? rebuildContent(applyEventFields(properties, { eventTitle: copyTitle }), extractBody(base)) : base;
+		const content = rewrite ? rebuildContent(applyEventFields(properties, { eventTitle: copyTitle }), extractBody(base), base) : base;
 		const parent = getParentPath(path);
 		const fileName = `${eventFileBase(current.title)} (copy)${NOTE_EXT}`;
 		// `createFile` picks its name from the same listing; joining that path's
@@ -897,12 +1009,19 @@ export function duplicateEvent(path: string): Promise<string> {
 		const planned = generateUniqueName(fileName, false, (await readDir(parent)).map((entry) => entry.name));
 		const release = await joinPath(`${parent}/${planned}`);
 		try {
-			const copy = await createFile(parent, fileName, content);
-			if (copy === null) throw new EventCalendarError('create-failed');
+			let copy: string;
+			try {
+				copy = await createFile(parent, fileName, content);
+			} catch {
+				throw new EventCalendarError('create-failed');
+			}
 			if (isCurrent()) {
 				// A lossy base keeps its `event_title`, so the copy shows the original title.
 				const title = rewrite ? copyTitle : hasEventTitle ? current.title : fileBase(copy);
-				showCreated({ ...current, path: copy, title }, 'Duplicate event');
+				// The lossy copy's flag comes from `current`, not its bytes; harmless,
+				// since its shown title never equals its "(copy)" filename base.
+				const { titled: _titled, ...source } = current;
+				showCreated({ ...source, path: copy, title, ...(rewrite || current.titled ? { titled: true } : {}) }, 'Duplicate event');
 			}
 			return copy;
 		} finally {
@@ -919,12 +1038,21 @@ export function duplicateEvent(path: string): Promise<string> {
  *   delete error (the overlay rolled back)
  */
 async function deleteNow(path: string, isCurrent: () => boolean): Promise<string | undefined> {
-	// `deleteItem` closes tabs without a dirty check and the Trash keeps only
-	// the disk bytes, so an unsaved edit is saved first.
+	// `deleteItem` also saves dirty tabs first, but its failed save would land
+	// in the catch below as a Trash error. Saving here keeps the typed
+	// `save-failed` error the calendar's error mapping skips (no second toast).
 	if (!(await saveFileByPath(path))) throw new FrontmatterWriteError('save-failed', path);
+	// A failed delete restores this overlay: an earlier settled write on the
+	// path may still be what shows the disk while the index lags.
+	const prior = eventCalendarStore.pendingWrite(path);
 	if (isCurrent()) eventCalendarStore.putPending({ kind: 'delete', path, settled: false });
-	if (!(await asOwnPathChange(path, () => deleteItem(path)))) {
-		if (isCurrent()) eventCalendarStore.dropPending(path);
+	try {
+		await asOwnPathChange(path, null, () => deleteItem(path));
+	} catch {
+		if (isCurrent()) {
+			if (prior) eventCalendarStore.putPending(prior);
+			else eventCalendarStore.dropPending(path);
+		}
 		throw new Error('Could not move the note to the Trash');
 	}
 	if (isCurrent()) eventCalendarStore.settlePending(path, vaultStore.vaultIndexVersion);
@@ -1018,7 +1146,10 @@ function followFilename(state: EventState, from: string, to: string): EventState
  * store stay on `path`: they belong to the note that now holds it, so a
  * delete tombstone at `path` is dropped. With a known `state`, the note
  * shows through a `create` overlay until the snapshot has its path; without
- * one, a same-path restore drops the delete tombstone at `path`.
+ * one, a same-path restore drops the delete tombstone at `path`. A note
+ * deleted outside the calendar before `restoreItem` returns (`restoresInFlight`),
+ * and no longer on disk, gets no overlay and no ops: a settled `delete`
+ * tombstone hides it until the index drops it.
  * @param anchor - the op that deleted the note, which the restore undoes
  * @param retire - op removed from the history once the restore succeeds,
  *   after its owned ops are known
@@ -1039,28 +1170,46 @@ async function restoreNow(
 	const vaultPath = vaultStore.path;
 	if (!item || !vaultPath) throw new EventCalendarError('not-in-trash');
 	let restored: string;
+	let gone = false;
+	const deletedOutside = new Set<string>();
+	restoresInFlight.add(deletedOutside);
 	try {
-		restored = await restoreItem(vaultPath, item);
-	} catch {
-		// `restoreItem` logged the cause; the toast only needs to say the restore failed.
-		throw new EventCalendarError('restore-failed');
+		try {
+			restored = await restoreItem(vaultPath, item);
+		} catch {
+			// `restoreItem` logged the cause; the toast only needs to say the restore failed.
+			throw new EventCalendarError('restore-failed');
+		}
+		// An outside delete of the restored path (or a folder above it) recorded
+		// since the restore began. It may be of another note that held the path
+		// before the move back, so only the disk tells whether this note is gone.
+		const hit = (deleted: string) => restored === deleted || restored.startsWith(`${deleted}/`);
+		if ([...deletedOutside].some(hit)) gone = !(await exists(restored).catch(() => true));
+	} finally {
+		restoresInFlight.delete(deletedOutside);
 	}
 	if (!isCurrent()) return restored;
 	const owned = restored === path ? new Set<HistoryOp>() : opsUpTo(path, anchor);
 	if (retire) eventCalendarStore.setHistory(refuseOp(eventCalendarStore.history, retire));
 	if (owned.size > 0) {
+		// A gone note loses its ops, as `followPathChange` drops them for a delete
+		// (it already did for a same-path restore: the ops were on `path`).
 		const move = (op: HistoryOp): HistoryOp => {
 			if (!owned.has(op)) return op;
 			return op.kind === 'update' ? { ...op, path: restored } : { ...op, path: restored, state: followFilename(op.state, path, restored) };
 		};
 		const { history } = eventCalendarStore;
-		eventCalendarStore.setHistory({ ...history, undo: history.undo.map(move), redo: history.redo.map(move) });
+		const kept = (ops: HistoryOp[]) => (gone ? ops.filter((op) => !owned.has(op)) : ops.map(move));
+		eventCalendarStore.setHistory({ ...history, undo: kept(history.undo), redo: kept(history.redo) });
 	}
 	// The note is back at `path`, or another note holds it: either way a delete
 	// tombstone there is stale. A same-path restore with a state replaces it below.
 	const tombstone = eventCalendarStore.isPending(path) && !eventCalendarStore.eventByPath(path);
 	if (tombstone && (restored !== path || !state)) eventCalendarStore.dropPending(path);
-	if (state) {
+	if (gone) {
+		// Hidden until the index drops it, like the event of an outside delete.
+		eventCalendarStore.putPending({ kind: 'delete', path: restored, settled: true, settledAtVersion: vaultStore.vaultIndexVersion });
+	} else if (state) {
 		const { title } = followFilename(state, path, restored);
 		eventCalendarStore.putPending({
 			kind: 'create',
@@ -1147,15 +1296,23 @@ function applyNoteOp(op: Exclude<HistoryOp, { kind: 'update' }>, direction: 'und
 
 /**
  * Runs one undo or redo after the previous one has settled, whatever its
- * outcome, at its turn on the intake: a write started after it waits until it
- * has claimed its path. One that starts after `resetEventCalendar` returns
- * `empty`.
+ * outcome, and after every write started before it has settled, at its turn
+ * on the intake: a write started after it waits until it has claimed its
+ * path. A drag in flight records its op only when its write lands, so taking
+ * the op earlier would take the one below it and refuse it against the
+ * drag's state. When that drag's write fails it records no op, so the undo
+ * takes the newest op recorded before it. One that starts after
+ * `resetEventCalendar` returns `empty`.
  */
 function applyHistory(direction: 'undo' | 'redo'): Promise<EventChangeResult> {
 	const isCurrent = generationCheck();
+	// Writes waiting on an earlier intake turn claim their path at that turn,
+	// so the queues are read once the intake as it stands now has run. Writes
+	// started after this call wait on its turn and are not in the snapshot.
+	const earlierWrites = intake.then(() => Promise.allSettled([...writeTails.values()]));
 	const run = takeTurn(
 		() => (isCurrent() ? applyHistoryNow(direction) : Promise.resolve({ status: 'empty' as const, label: null })),
-		historyTail,
+		Promise.all([historyTail, earlierWrites]),
 	);
 	historyTail = run.catch(() => {});
 	return run;

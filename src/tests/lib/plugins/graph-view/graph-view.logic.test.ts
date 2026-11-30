@@ -5,10 +5,17 @@ import {
 	getLocalGraph,
 	getNodeRadius,
 	getFolderFromPath,
+	formatGraphStats,
 	getUniqueFolders,
 	getUniqueTags,
+	graphPalette,
+	FALLBACK_GRAPH_PALETTE,
+	selectLabels,
+	type LabelCandidate,
 } from '#lib/plugins/graph-view/graph-view.logic.js';
 import type { GraphData, GraphNode } from '#lib/plugins/graph-view/graph-view.types.js';
+import { KOKOBRAIN_DEFAULT_THEME, LAVENDER_HAZE_THEME } from '#lib/core/settings/theme.logic.js';
+import { contrastRatio } from '#lib/utils/color.js';
 import { entryV2, entryV2WithContent } from '../../../fixtures/vault-entries.fixture';
 
 describe('getFolderFromPath', () => {
@@ -160,6 +167,52 @@ describe('buildGraphData', () => {
 
 		expect(nodeA.folder).toBe('/vault');
 		expect(nodeC.folder).toBe('/vault/folder');
+	});
+
+	it('links a path-style target to its vault-relative file before an earlier suffix match', () => {
+		const entries = [
+			entryV2('/vault/note.md', { outgoingLinks: [{ target: 'b/foo.png', alias: null, heading: null, position: 0 }] }),
+			entryV2('/vault/x/b/foo.png'),
+			entryV2('/vault/b/foo.png'),
+		];
+
+		const data = buildGraphData(entries, '/vault');
+
+		expect(data.links.map((l) => [l.source, l.target])).toEqual([['/vault/note.md', '/vault/b/foo.png']]);
+	});
+});
+
+describe('buildGraphData with views in the entries', () => {
+	const NOTE = '/vault/Note.md';
+	const OTHER = '/vault/Other.md';
+	const VIEW = '/vault/Board.view';
+
+	it('gives a view no node and no edge, including when a note links it', () => {
+		const data = buildGraphData([
+			entryV2WithContent(NOTE, '[[Board.view]] [[Other]]'),
+			entryV2(OTHER),
+			entryV2WithContent(VIEW, '[[Note]]'),
+		]);
+
+		expect(data.nodes.map((n) => n.id)).toEqual([NOTE, OTHER]);
+		expect(data.links).toEqual([{ source: NOTE, target: OTHER, bidirectional: false }]);
+		expect(data.nodes.find((n) => n.id === NOTE)?.linkCount).toBe(1);
+	});
+
+	it('does not let a view take the name a note link resolves to', () => {
+		const data = buildGraphData([
+			entryV2WithContent(NOTE, '[[Other]]'),
+			entryV2('/vault/a/Other.view'),
+			entryV2(OTHER),
+		]);
+
+		expect(data.links).toEqual([{ source: NOTE, target: OTHER, bidirectional: false }]);
+	});
+
+	it('skips an upper-case view extension', () => {
+		const data = buildGraphData([entryV2(NOTE), entryV2('/vault/Board.VIEW')]);
+
+		expect(data.nodes.map((n) => n.id)).toEqual([NOTE]);
 	});
 });
 
@@ -383,5 +436,152 @@ describe('getUniqueTags', () => {
 			{ id: '1', name: 'A', folder: '/vault', tags: [], linkCount: 0 },
 		];
 		expect(getUniqueTags(nodes)).toEqual([]);
+	});
+});
+
+describe('graphPalette', () => {
+	for (const theme of [LAVENDER_HAZE_THEME, KOKOBRAIN_DEFAULT_THEME]) {
+		const { editorBg, foreground, mutedForeground, primary } = theme.colors.ui;
+		const tokens = { editorBg, foreground, mutedForeground, primary };
+
+		it(`paints ${theme.name} with its editor background, muted nodes and primary active node`, () => {
+			const palette = graphPalette(tokens);
+
+			expect(palette.background).toBe(editorBg);
+			expect(palette.node).toBe(mutedForeground);
+			expect(palette.nodeActive).toBe(primary);
+		});
+
+		it(`keeps ${theme.name} nodes at 3:1 and labels at 4.5:1 on the background`, () => {
+			const palette = graphPalette(tokens);
+
+			expect(contrastRatio(palette.node, palette.background)).toBeGreaterThanOrEqual(3);
+			expect(contrastRatio(palette.label, palette.background)).toBeGreaterThanOrEqual(4.5);
+		});
+	}
+
+	const valid = { editorBg: '#ffffff', foreground: '#000000', mutedForeground: '#666666', primary: '#6848a8' };
+
+	it('returns the fallback palette when a token is empty', () => {
+		expect(graphPalette({ ...valid, foreground: '' })).toEqual(FALLBACK_GRAPH_PALETTE);
+	});
+
+	it('returns the fallback palette when a token is unparseable', () => {
+		expect(graphPalette({ ...valid, editorBg: 'var(--x)' })).toEqual(FALLBACK_GRAPH_PALETTE);
+	});
+
+	it('mixes the dimmed and edge colors toward the background', () => {
+		const palette = graphPalette(valid);
+
+		expect(palette.nodeDimmed).not.toBe(palette.node);
+		expect(contrastRatio(palette.nodeDimmed, valid.editorBg)!).toBeLessThan(contrastRatio(palette.node, valid.editorBg)!);
+		expect(contrastRatio(palette.labelDimmed, valid.editorBg)!).toBeLessThan(contrastRatio(palette.label, valid.editorBg)!);
+		expect(contrastRatio(palette.edge, valid.editorBg)!).toBeLessThan(contrastRatio(palette.node, valid.editorBg)!);
+	});
+});
+
+describe('selectLabels', () => {
+	/** A 100x10 label at (x, y), unforced, with degree 0 unless overridden. */
+	const label = (id: string, x: number, y: number, overrides: Partial<LabelCandidate> = {}): LabelCandidate => ({
+		id,
+		x,
+		y,
+		width: 100,
+		height: 10,
+		degree: 0,
+		forced: false,
+		...overrides,
+	});
+
+	it('keeps only the higher-degree one of two overlapping labels', () => {
+		const selected = selectLabels([label('a', 0, 0, { degree: 1 }), label('b', 50, 5, { degree: 3 })]);
+
+		expect([...selected]).toEqual(['b']);
+	});
+
+	it('breaks a degree tie by id', () => {
+		const selected = selectLabels([label('b', 0, 0, { degree: 2 }), label('a', 50, 5, { degree: 2 })]);
+
+		expect([...selected]).toEqual(['a']);
+	});
+
+	it('keeps a forced label that overlaps a higher-degree one', () => {
+		const selected = selectLabels([label('hub', 0, 0, { degree: 9 }), label('hovered', 50, 5, { forced: true })]);
+
+		expect([...selected]).toEqual(['hovered']);
+	});
+
+	it('keeps every forced label even when they overlap each other', () => {
+		const selected = selectLabels([
+			label('a', 0, 0, { forced: true }),
+			label('b', 10, 2, { forced: true }),
+			label('c', 20, 4, { forced: true }),
+		]);
+
+		expect(selected).toEqual(new Set(['a', 'b', 'c']));
+	});
+
+	it('keeps every label when none overlap', () => {
+		// d touches a's corner, which is not an overlap.
+		const selected = selectLabels([label('a', 0, 0), label('b', 0, 20), label('c', 200, 0), label('d', 100, 10)]);
+
+		expect(selected).toEqual(new Set(['a', 'b', 'c', 'd']));
+	});
+
+	it('keeps a label drawn over another node position when it overlaps no other label', () => {
+		// a's rectangle covers (50, 5), where b's node sits; b's label is below its node.
+		const selected = selectLabels([label('a', 0, 0, { degree: 5 }), label('b', 0, 20)]);
+
+		expect(selected).toEqual(new Set(['a', 'b']));
+	});
+
+	it('returns an empty set for no candidates', () => {
+		expect(selectLabels([])).toEqual(new Set());
+	});
+
+	it('matches a brute-force all-pairs greedy pass on random labels, including negative coordinates', () => {
+		// Seeded LCG so a failure reproduces.
+		let seed = 42;
+		const rand = () => {
+			seed = (seed * 1664525 + 1013904223) >>> 0;
+			return seed / 2 ** 32;
+		};
+		const overlap = (a: LabelCandidate, b: LabelCandidate) =>
+			a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
+		const bruteForce = (candidates: LabelCandidate[]) => {
+			const placed = candidates.filter((c) => c.forced);
+			const rest = candidates
+				.filter((c) => !c.forced)
+				.sort((a, b) => b.degree - a.degree || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+			for (const c of rest) if (!placed.some((p) => overlap(c, p))) placed.push(c);
+			return new Set(placed.map((c) => c.id));
+		};
+
+		for (let round = 0; round < 50; round++) {
+			const candidates = Array.from({ length: 80 }, (_, i) =>
+				label(`n${String(i).padStart(2, '0')}`, rand() * 1000 - 500, rand() * 600 - 300, {
+					width: 5 + rand() * 200,
+					height: 5 + rand() * 20,
+					degree: Math.floor(rand() * 5),
+					forced: rand() < 0.05,
+				}),
+			);
+
+			expect(selectLabels(candidates)).toEqual(bruteForce(candidates));
+		}
+	});
+});
+
+describe('formatGraphStats', () => {
+	it('reads zero notes and zero links in the plural', () => {
+		expect(formatGraphStats(0, 0)).toBe('0 notes · 0 links');
+	});
+
+	it('reads one note and one link in the singular', () => {
+		expect(formatGraphStats(1, 1)).toBe('1 note · 1 link');
+	});
+
+	it('reads several notes and links in the plural', () => {
+		expect(formatGraphStats(2, 3)).toBe('2 notes · 3 links');
 	});
 });

@@ -1,25 +1,22 @@
-import { Decoration } from '@codemirror/view';
+import { hiddenSyntaxDeco } from '../../styles';
 import type { NodeHandler } from '../inline-formatting-plugin';
-
-const HIDDEN_CLS = 'cm-formatting-inline';
-const VISIBLE_CLS = 'cm-formatting-inline cm-formatting-inline-visible';
 
 /**
  * Builds a mark handler for an inline formatting delimiter — `**` (EmphasisMark),
  * `` ` `` (CodeMark), `~~` (StrikethroughMark), `==` (HighlightMark). Each fires
- * twice per element (open + close); the parent range is what cursor-reveal
- * tests against, so the open mark is shown when the cursor sits inside the
+ * twice per element (open + close); the parent range is what the reveal rule
+ * tests against, so both marks are replaced (hidden) unless a line of the
  * matching `StrongEmphasis` / `Emphasis` / `InlineCode` / `Strikethrough` /
- * `Highlight` parent.
+ * `Highlight` parent is touched by the selection.
  */
 function makeMarkHandler(nodeType: string): NodeHandler {
 	return {
 		nodeType,
-		decorate({ node, isTouched, decorations }) {
+		decorate({ node, isRevealed, decorations }) {
 			const parent = node.node.parent;
 			if (!parent) return;
-			const cls = isTouched(parent.from, parent.to) ? VISIBLE_CLS : HIDDEN_CLS;
-			decorations.push(Decoration.mark({ class: cls }).range(node.from, node.to));
+			if (isRevealed(parent.from, parent.to)) return;
+			decorations.push(hiddenSyntaxDeco.range(node.from, node.to));
 		},
 	};
 }
@@ -41,14 +38,14 @@ export const markHandlers: readonly NodeHandler[] = [
 
 /**
  * Backslash escape sequences (`\*`, `\#`, …) — the `Escape` Lezer node spans
- * `\` plus the escaped character. The `\` is hidden when the cursor is
- * outside the node and shown when inside.
+ * `\` plus the escaped character. The `\` is hidden unless its line is
+ * touched by the selection.
  */
 export const escapeHandler: NodeHandler = {
 	nodeType: 'Escape',
-	decorate({ node, isTouched, decorations }) {
-		const cls = isTouched(node.from, node.to) ? VISIBLE_CLS : HIDDEN_CLS;
+	decorate({ node, isRevealed, decorations }) {
+		if (isRevealed(node.from, node.to)) return;
 		// The Escape node covers `\` + the escaped character. Only hide the `\`.
-		decorations.push(Decoration.mark({ class: cls }).range(node.from, node.from + 1));
+		decorations.push(hiddenSyntaxDeco.range(node.from, node.from + 1));
 	},
 };

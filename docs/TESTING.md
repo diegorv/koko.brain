@@ -22,7 +22,7 @@
 
 ### Blocklist — NEVER mock these:
 
-- **`.store.svelte.ts` files** — `$state` + getters work natively in vitest. Use real stores, verify real state. **Do NOT use `$derived`** — it doesn't update synchronously in vitest.
+- **`.store.svelte.ts` files** — `$state`, getters, and getters over a module-level `$derived` all work natively in vitest: a read right after a write is fresh (ADR-0034, `src/tests/lib/svelte-derived-sync*.test.ts`). Use real stores, verify real state. A test that asserts a derived is cached between writes must run under `// @vitest-environment jsdom`: the default node environment runs the Svelte server runtime, which re-runs the derived on every read.
 - **`.logic.ts` files** — pure functions are the whole point of testing. Import the real function.
 - **Other feature stores** used as data sources (e.g., `noteIndexStore` in tags service).
 
@@ -69,13 +69,13 @@ Place BEFORE imports and AFTER `vi.mock()` calls.
 2. **Assert on computed getters** — components consume these, not raw state:
    ```typescript
    // BAD — only tests the setter
-   bookmarksStore.setBookmarks([{ path: '/a.md', type: 'file' }]);
-   expect(bookmarksStore.bookmarks).toHaveLength(1);
+   fileIconsStore.setFrontmatterIcons(new Map([['/a.md', icon]]));
+   expect(fileIconsStore.frontmatterIcons.size).toBe(1);
 
    // GOOD — tests what components actually consume
-   bookmarksStore.setBookmarks([{ path: '/a.md', type: 'file' }]);
-   expect(bookmarksStore.isBookmarked('/a.md')).toBe(true);
-   expect(bookmarksStore.isBookmarked('/other.md')).toBe(false);
+   fileIconsStore.setFrontmatterIcons(new Map([['/a.md', icon]]));
+   expect(fileIconsStore.getFrontmatterIcon('/a.md')).toEqual(icon);
+   expect(fileIconsStore.getFrontmatterIcon('/other.md')).toBeUndefined();
    ```
 
 3. **Verify behavior, not mechanism:**
@@ -139,7 +139,7 @@ Validate reactive state: setters, getters, and especially computed getters.
 ## E2E Tests (Playwright)
 
 - Tests live in `e2e/specs/`, run with `./scripts/e2e.sh` (or `pnpm test:e2e`)
-- The `scripts/e2e.sh` wrapper manages the full lifecycle: starts the E2E Vite server on port 1421, waits for it, runs Playwright, and cleans up zombie processes on exit
+- The `scripts/e2e.sh` wrapper manages the full lifecycle: starts the E2E Vite server on port 1421 (in a linked git worktree, a per-checkout port from 1422-1499; `E2E_PORT` overrides both), waits for it, runs Playwright, and cleans up zombie processes on exit
 - **ALWAYS use `./scripts/e2e.sh`** — never start the E2E server manually or use `PLAYWRIGHT=true pnpm dev` directly
 - Pass extra args to Playwright via the script: `./scripts/e2e.sh e2e/specs/editor.spec.ts` or `./scripts/e2e.sh --ui`
 
@@ -149,13 +149,14 @@ Validate reactive state: setters, getters, and especially computed getters.
 
 | Area modified | Run only this |
 |---------------|---------------|
-| `core/file-explorer/` | `./scripts/e2e.sh e2e/specs/file-explorer.spec.ts e2e/specs/file-operations.spec.ts` |
+| `features/rail-shell/` (Files navigator, note list) | `./scripts/e2e.sh e2e/specs/file-explorer.spec.ts e2e/specs/file-operations.spec.ts e2e/specs/rail-shell.spec.ts` |
 | `core/markdown-editor/` (editor, tabs) | `./scripts/e2e.sh e2e/specs/editor.spec.ts` |
 | `core/markdown-editor/` (live preview) | `./scripts/e2e.sh e2e/specs/live-preview/<relevant>.spec.ts` |
 | `core/editor/` (tab/file logic) | `./scripts/e2e.sh e2e/specs/editor.spec.ts` |
 | `core/filesystem/` | `./scripts/e2e.sh e2e/specs/file-operations.spec.ts` |
 | `core/vault/` | `./scripts/e2e.sh e2e/specs/vault-picker.spec.ts` |
-| `core/app-lifecycle/` | `./scripts/e2e.sh e2e/specs/editor.spec.ts` |
+| `app/` (lifecycle, shell, editor view) | `./scripts/e2e.sh e2e/specs/editor.spec.ts` |
+| `plugins/mods/` (vault mods, Settings > Labs) | `./scripts/e2e.sh e2e/specs/vault-mods.spec.ts` |
 | `src-tauri/src/` (Rust commands) | The spec(s) that exercise the affected command |
 
 For `features/` and `plugins/`: run the matching spec only if one already exists. Otherwise unit tests are the gate.
@@ -186,7 +187,7 @@ Before declaring any task complete, ALL of the following must pass — **in this
 1. **Find the corresponding test file** in `src/tests/` (mirrors `src/lib/` structure) or `src-tauri/tests/` (mirrors `src-tauri/src/`).
 2. **If the test file exists** → read it and update it to cover your changes (new branches, changed behavior, new getters, etc.).
 3. **If no test file exists** and the source is a `.logic.ts`, `.store.svelte.ts`, or `.service.ts` → **create a test file** following the project conventions.
-4. **Only `.svelte` components and `utils/` with trivial code** may skip tests — everything else MUST have test coverage.
+4. **Only `utils/` with trivial code** may skip tests. `.svelte` components count as code like everything else: a component fix gets a test (component test or E2E spec). When a fix cannot carry a test (a CSS-only change, for example), say why in a `Test-Exempt: <reason>` commit trailer; see [docs/COMMITS.md](COMMITS.md) § fix: commits need a test.
 
 **NEVER commit a source change without checking its test file.** A commit that touches `backlinks.service.ts` but not `backlinks.service.test.ts` is almost certainly wrong.
 

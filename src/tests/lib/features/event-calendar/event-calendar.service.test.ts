@@ -26,17 +26,14 @@ vi.mock('svelte-sonner', () => ({
 // Rust re-key); the write tests replace it with a move on the fake disk.
 vi.mock('#lib/core/filesystem/fs.service.js', async () => {
 	const actual = await vi.importActual<typeof import('#lib/core/filesystem/fs.service.js')>('#lib/core/filesystem/fs.service.js');
-	return { ...actual, renameItem: vi.fn() };
+	return { ...actual, renameItem: vi.fn(), deleteItem: vi.fn(actual.deleteItem), createFile: vi.fn(actual.createFile) };
 });
 
 import { invoke } from '@tauri-apps/api/core';
-import { exists, mkdir, readDir, readTextFile, remove, rename, writeTextFile } from '@tauri-apps/plugin-fs';
+import { exists, readDir, rename, writeTextFile } from '@tauri-apps/plugin-fs';
 import { toast } from 'svelte-sonner';
 import { deleteItem, moveItem, renameItem } from '#lib/core/filesystem/fs.service.js';
-import { resetHooks } from '#lib/core/editor/editor.hooks.js';
-import { clearAllIndexed } from '#lib/utils/index-dedupe.js';
-import { _resetParseFrontmatterCache } from '#lib/features/properties/properties.logic.js';
-import { FrontmatterWriteError } from '#lib/features/properties/frontmatter-write.service.js';
+import { FrontmatterWriteError } from '#lib/core/frontmatter/frontmatter-write.service.js';
 import { EVENT_CALENDAR_VIRTUAL_PATH } from '#lib/core/editor/editor.logic.js';
 import { getFileName } from '#lib/core/filesystem/fs.logic.js';
 import { editorStore } from '#lib/core/editor/editor.store.svelte.js';
@@ -84,23 +81,17 @@ import { eventCalendarStore } from '#lib/features/event-calendar/event-calendar.
 import { eventCalendarViewStore } from '#lib/features/event-calendar/event-calendar-view.store.svelte.js';
 import type { EventDraft } from '#lib/features/event-calendar/event-calendar.types.js';
 import type { FileTaskGroupV2, NoteEntryV2 } from '#lib/types/vault-v2.types.js';
-import { eventEntry, eventEntryFromContent, eventNote } from '../../../fixtures/event-notes.fixture';
+import { createCalendarVault, deferred, eventFile } from '../../../fixtures/calendar-vault.fixture';
+import { eventEntry, eventNote } from '../../../fixtures/event-notes.fixture';
 import { entryV2 } from '../../../fixtures/vault-entries.fixture';
+import { registerAppPorts } from '#lib/app/boot.js';
+
+// The app shell registers the calendar write barrier switchVault drains.
+registerAppPorts();
 
 const VAULT = '/vault';
 const P = (name: string) => `${VAULT}/${name}.md`;
 const RECT = { x: 1, y: 2, width: 3, height: 4 };
-
-/** A promise whose resolution the test controls. */
-function deferred<T>() {
-	let resolve!: (value: T) => void;
-	let reject!: (reason: unknown) => void;
-	const promise = new Promise<T>((res, rej) => {
-		resolve = res;
-		reject = rej;
-	});
-	return { promise, resolve, reject };
-}
 
 /** Adds an unrelated markdown tab so the Calendar tab is not alone. */
 function addNoteTab(path = P('note')) {
@@ -877,37 +868,8 @@ describe('resetEventCalendar', () => {
 });
 
 describe('calendar writes', () => {
-	/** In-memory disk behind the mocked `@tauri-apps/plugin-fs`. */
-	const disk = new Map<string, string>();
-	/** Index version the next `refresh` bumps to. */
-	let version = 0;
-
-	/** Event note content with the given raw frontmatter fields. */
-	function eventFile(fields: Record<string, string> = {}): string {
-		return eventNote({ _type: 'Event', date: '2026-11-10', start: '09:30', end: '10:00', ...fields }, 'Body\n');
-	}
-
-	/** Bumps the index version and re-projects the fake disk (one index refresh). */
-	async function refresh(times = 1): Promise<void> {
-		for (let i = 0; i < times; i++) {
-			version += 1;
-			vaultStore.bumpVaultIndexVersion(version);
-			await loadEvents();
-		}
-	}
-
-	/** One index refresh that serves `files` instead of the fake disk (an index that has not caught up). */
-	async function refreshWith(files: Record<string, string>, overrides: Partial<NoteEntryV2> = {}): Promise<void> {
-		const real = vi.mocked(invoke).getMockImplementation()!;
-		vi.mocked(invoke).mockImplementation(async (cmd) =>
-			cmd === 'get_all_vault_entries_v2' ? Object.entries(files).map(([path, content]) => eventEntryFromContent(path, content, overrides)) : undefined,
-		);
-		try {
-			await refresh();
-		} finally {
-			vi.mocked(invoke).mockImplementation(real);
-		}
-	}
+	const vault = createCalendarVault();
+	const { disk, refresh, refreshWith, holdNextWrite } = vault;
 
 	/** Lets every queued microtask run. */
 	async function flush(): Promise<void> {
@@ -925,79 +887,14 @@ describe('calendar writes', () => {
 		throw new Error('expected a FrontmatterWriteError');
 	}
 
-	/** Holds the next `writeTextFile` open until the returned settlers run. */
-	function holdNextWrite() {
-		const gate = deferred<void>();
-		vi.mocked(writeTextFile).mockImplementationOnce(async (p, data) => {
-			await gate.promise;
-			disk.set(String(p), String(data));
-		});
-		return gate;
-	}
-
 	beforeEach(async () => {
-		disk.clear();
-		version = 0;
-		resetHooks();
-		clearAllIndexed();
-		_resetParseFrontmatterCache();
-		trashStore.clear();
-		typeDefinitionsStore.reset();
-		vi.mocked(invoke).mockImplementation(async (cmd, args) => {
-			// `create_note` writes the note; `scan_vault` feeds `refreshTree` an empty tree.
-			if (cmd === 'create_note') {
-				const { path, content } = args as { path: string; content: string };
-				disk.set(path, content);
-				return undefined;
-			}
-			if (cmd === 'scan_vault') return [];
-			if (cmd !== 'get_all_vault_entries_v2') return undefined;
-			// Rust skips dot-folders, so the Trash under `.kokobrain/` is never indexed.
-			return [...disk.entries()].filter(([path]) => !path.includes('/.')).map(([path, content]) => eventEntryFromContent(path, content));
-		});
-		vi.mocked(readTextFile).mockImplementation(async (p) => {
-			const path = String(p);
-			if (!disk.has(path)) throw new Error(`No such file: ${path}`);
-			return disk.get(path)!;
-		});
-		vi.mocked(writeTextFile).mockImplementation(async (p, data) => {
-			disk.set(String(p), String(data));
-		});
-		vi.mocked(exists).mockImplementation(async (p) => disk.has(String(p)));
-		vi.mocked(mkdir).mockResolvedValue(undefined);
-		vi.mocked(rename).mockImplementation(async (from, to) => {
-			if (!disk.has(String(from))) throw new Error(`No such file: ${String(from)}`);
-			disk.set(String(to), disk.get(String(from))!);
-			disk.delete(String(from));
-		});
-		vi.mocked(remove).mockImplementation(async (p) => {
-			const prefix = `${String(p)}/`;
-			for (const key of [...disk.keys()]) if (key === String(p) || key.startsWith(prefix)) disk.delete(key);
-		});
-		vi.mocked(readDir).mockImplementation(async (dir) => {
-			const prefix = `${String(dir)}/`;
-			return [...disk.keys()]
-				.filter((p) => p.startsWith(prefix) && !p.slice(prefix.length).includes('/'))
-				.map((p) => ({ name: p.slice(prefix.length), isFile: true, isDirectory: false, isSymlink: false }));
-		});
-		vi.mocked(renameItem).mockImplementation(async (from, newName) => {
-			const to = `${from.slice(0, from.lastIndexOf('/'))}/${newName}`;
-			if (disk.has(to)) return null;
-			disk.set(to, disk.get(from)!);
-			disk.delete(from);
-			return to;
-		});
+		vault.install();
 		disk.set(P('Standup'), eventFile());
 		await refresh();
 	});
 
 	afterEach(async () => {
-		await drainEventCalendarWrites();
-		vi.mocked(invoke).mockReset();
-		vi.mocked(writeTextFile).mockReset();
-		vi.mocked(exists).mockReset();
-		vi.mocked(renameItem).mockReset();
-		vi.mocked(rename).mockReset();
+		await vault.teardown();
 	});
 
 	describe('updateEventFields, moveEvent and resizeEvent', () => {
@@ -1111,6 +1008,22 @@ describe('calendar writes', () => {
 			expect(disk.get(P('Standup'))).toContain('event_color: green');
 			expect(eventCalendarStore.eventByPath(P('Standup'))?.color).toBe('green');
 			expect(eventCalendarStore.history.undo).toEqual([]);
+		});
+
+		it('a failed write keeps the settled overlay an earlier move left, so that move stays undoable', async () => {
+			await moveEvent(P('Standup'), { date: '2026-11-11', start: 600, end: 660 });
+			vi.mocked(writeTextFile).mockRejectedValueOnce(new Error('disk full'));
+
+			await expect(moveEvent(P('Standup'), { date: '2026-11-12', start: 720, end: 780 })).rejects.toThrow('disk full');
+
+			expect(disk.get(P('Standup'))).toContain('date: 2026-11-11');
+			expect(eventCalendarStore.eventByPath(P('Standup'))).toMatchObject({ date: '2026-11-11', start: 600, end: 660, pending: true });
+			expect(eventCalendarStore.history.undo.map((op) => op.label)).toEqual(['Move event']);
+
+			expect(await undoEventChange()).toEqual({ status: 'done', label: 'Move event' });
+			expect(disk.get(P('Standup'))).toContain('date: 2026-11-10');
+			expect(disk.get(P('Standup'))).toContain('start: 09:30');
+			expect(eventCalendarStore.eventByPath(P('Standup'))).toMatchObject({ date: '2026-11-10', start: 570, end: 600 });
 		});
 
 		it('rejects with missing when the note was deleted on disk before the index caught up', async () => {
@@ -1351,6 +1264,24 @@ describe('calendar writes', () => {
 			expect(eventCalendarStore.eventByPath(P('Standup 1'))?.title).toBe('Standup');
 		});
 
+		it('marks the renamed overlay titled only when the rename writes event_title', async () => {
+			disk.set(P('Retro 1'), eventFile({ date: '2026-11-12', event_title: 'Retro' }));
+			await refresh();
+			expect(eventCalendarStore.eventByPath(P('Retro 1'))?.titled).toBe(true);
+
+			const untitled = await editEvent(P('Retro 1'), { title: 'Planning' });
+
+			expect(untitled).toBe(P('Planning'));
+			expect(disk.get(P('Planning'))).not.toContain('event_title');
+			expect(eventCalendarStore.eventByPath(P('Planning'))).toMatchObject({ title: 'Planning', pending: true });
+			expect(eventCalendarStore.eventByPath(P('Planning'))?.titled).toBeUndefined();
+
+			const titled = await editEvent(P('Planning'), { title: 'Standup' });
+
+			expect(titled).toBe(P('Standup 1'));
+			expect(eventCalendarStore.eventByPath(P('Standup 1'))).toMatchObject({ title: 'Standup', titled: true, pending: true });
+		});
+
 		it('a case-only edit renames nothing and writes event_title', async () => {
 			const finalPath = await editEvent(P('Standup'), { title: 'standup' });
 
@@ -1361,7 +1292,7 @@ describe('calendar writes', () => {
 		});
 
 		it('throws when the rename loses a race, leaving file and store untouched', async () => {
-			vi.mocked(renameItem).mockResolvedValueOnce(null);
+			vi.mocked(renameItem).mockRejectedValueOnce(new Error('"Daily sync.md" already exists in this folder'));
 
 			await expect(editEvent(P('Standup'), { title: 'Daily sync' })).rejects.toThrow(/may already exist/);
 
@@ -1392,6 +1323,19 @@ describe('calendar writes', () => {
 			expect(eventCalendarStore.history.undo).toHaveLength(1);
 			expect(op).toMatchObject({ label: 'Edit event', path: P('Daily sync') });
 			expect(op.kind === 'update' && [op.before.title, op.after.title, op.after.start]).toEqual(['Standup', 'Daily sync', 570]);
+		});
+
+		it('keeps a written title equal to the old filename base when the field write fails after the rename', async () => {
+			disk.set(P('Retro (copy)'), eventFile({ date: '2026-11-12', event_title: '"Retro (copy)"' }));
+			await refresh();
+			vi.mocked(writeTextFile).mockRejectedValueOnce(new Error('disk full'));
+
+			await expect(editEvent(P('Retro (copy)'), { title: 'Planning' })).rejects.toThrow('disk full');
+
+			expect(disk.get(P('Planning'))).toContain('event_title');
+			expect(eventCalendarStore.eventByPath(P('Planning'))).toMatchObject({ title: 'Retro (copy)', titled: true });
+			// The shown state did not change, so there is no op to record.
+			expect(eventCalendarStore.history.undo).toEqual([]);
 		});
 
 		it('drops the rename-only overlay of a failed field write on the version clock', async () => {
@@ -1595,6 +1539,54 @@ describe('calendar writes', () => {
 			expect(op.kind === 'update' && [op.before.date, op.before.start, op.before.end]).toEqual(['2026-11-10', 570, 600]);
 		});
 
+		it('Cmd+Z while a drag is still writing waits for it and undoes the drag, keeping the earlier move undoable', async () => {
+			await moveEvent(P('Standup'), { date: '2026-11-11', start: 600, end: 660 });
+			const gate = holdNextWrite();
+			const drag = moveEvent(P('Standup'), { date: '2026-11-12', start: 720, end: 780 });
+			await flush();
+
+			const undo = undoEventChange();
+			let undone = false;
+			void undo.then(() => {
+				undone = true;
+			});
+			await flush();
+			expect(undone).toBe(false);
+
+			gate.resolve();
+			await drag;
+			expect(await undo).toEqual({ status: 'done', label: 'Move event' });
+			expect(disk.get(P('Standup'))).toContain('date: 2026-11-11');
+			expect(disk.get(P('Standup'))).toContain('start: 10:00');
+			expect(eventCalendarStore.history.undo.map((op) => op.label)).toEqual(['Move event']);
+			expect(eventCalendarStore.history.redo.map((op) => op.label)).toEqual(['Move event']);
+
+			expect(await undoEventChange()).toEqual({ status: 'done', label: 'Move event' });
+			expect(disk.get(P('Standup'))).toContain('date: 2026-11-10');
+			expect(disk.get(P('Standup'))).toContain('start: 09:30');
+		});
+
+		it('Cmd+Z while a drag is writing undoes the earlier move when the drag\'s write fails', async () => {
+			await moveEvent(P('Standup'), { date: '2026-11-11', start: 600, end: 660 });
+			// The snapshot shows the move, so the failed drag's rollback leaves the store at 11-11.
+			await refresh();
+			const gate = holdNextWrite();
+			const drag = moveEvent(P('Standup'), { date: '2026-11-12', start: 720, end: 780 });
+			await flush();
+
+			const undo = undoEventChange();
+			await flush();
+			gate.reject(new Error('disk full'));
+
+			await expect(drag).rejects.toThrow('disk full');
+			// The drag recorded no op: the undo takes the move before it.
+			expect(await undo).toEqual({ status: 'done', label: 'Move event' });
+			expect(disk.get(P('Standup'))).toContain('date: 2026-11-10');
+			expect(disk.get(P('Standup'))).toContain('start: 09:30');
+			expect(eventCalendarStore.history.undo).toEqual([]);
+			expect(eventCalendarStore.history.redo.map((op) => op.label)).toEqual(['Move event']);
+		});
+
 		it('drainEventCalendarWrites waits for a write queued behind an undo', async () => {
 			await moveEvent(P('Standup'), { date: '2026-11-11', start: 600, end: 660 });
 
@@ -1674,6 +1666,7 @@ describe('calendar writes', () => {
 						visible: true,
 						listPropertiesDisplay: [],
 						archiveTo: null,
+						hub: false,
 					},
 				],
 			]),
@@ -1713,6 +1706,7 @@ describe('calendar writes', () => {
 			expect(written).toContain('end: 10:30');
 			expect(written).not.toContain('event_title');
 			expect(eventCalendarStore.eventByPath(P('Planning'))).toMatchObject({ title: 'Planning', date: '2026-11-12', start: 600, end: 630, pending: true });
+			expect(eventCalendarStore.eventByPath(P('Planning'))?.titled).toBeUndefined();
 			expect(eventCalendarStore.history.undo).toEqual([expect.objectContaining({ kind: 'create', label: 'Create event', path: P('Planning') })]);
 
 			await refresh(2);
@@ -1730,6 +1724,22 @@ describe('calendar writes', () => {
 			expect(written).toContain('attendees: Ana');
 			expect(written).toContain('start: 10:00');
 			expect(written).toContain('Bring the slides\n\n## Agenda');
+		});
+
+		it('marks the event note unorganized, after the draft fields, while Explicit organization is on', async () => {
+			settingsStore.setSettings({ ...settingsStore.settings, explicitOrganization: true });
+			let path: string;
+			try {
+				path = await createEvent(draft());
+			} finally {
+				settingsStore.setSettings({ ...settingsStore.settings, explicitOrganization: false });
+			}
+
+			const written = disk.get(path)!;
+			expect(written.startsWith('---\n_organized: false\n')).toBe(true);
+			expect(written.match(/^_organized:/gm)).toHaveLength(1);
+			expect(written).toContain('_type: Event');
+			expect(written).toContain('start: 10:00');
 		});
 
 		it("renders tp.date.now for the draft's day, not today", async () => {
@@ -1759,9 +1769,9 @@ describe('calendar writes', () => {
 
 			expect(path).toBe(P('Standup 1'));
 			expect(disk.get(path)).toContain('event_title: Standup');
-			expect(eventCalendarStore.eventByPath(path)?.title).toBe('Standup');
+			expect(eventCalendarStore.eventByPath(path)).toMatchObject({ title: 'Standup', titled: true });
 			await refresh(2);
-			expect(eventCalendarStore.eventByPath(path)).toMatchObject({ title: 'Standup', pending: false });
+			expect(eventCalendarStore.eventByPath(path)).toMatchObject({ title: 'Standup', titled: true, pending: false });
 		});
 
 		it('"1:1 with manager" lands in 1-1 with manager.md and keeps its title', async () => {
@@ -1806,6 +1816,18 @@ describe('calendar writes', () => {
 			expect(drained).toBe(true);
 			expect(disk.has(P('Planning'))).toBe(true);
 		});
+
+		it('releases the planned path when showing the create throws', async () => {
+			// A fault on this one call; the store is real otherwise.
+			vi.spyOn(eventCalendarStore, 'putPending').mockImplementationOnce(() => {
+				throw new Error('overlay failed');
+			});
+
+			await expect(createEvent(draft())).rejects.toThrow('overlay failed');
+
+			const timeout = new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 500));
+			expect(await Promise.race([drainEventCalendarWrites().then(() => 'drained' as const), timeout])).toBe('drained');
+		});
 	});
 
 	describe('duplicateEvent', () => {
@@ -1815,6 +1837,7 @@ describe('calendar writes', () => {
 			expect(path).toBe(P('Standup (copy)'));
 			expect(disk.get(path)).toBe(disk.get(P('Standup')));
 			expect(eventCalendarStore.eventByPath(path)).toMatchObject({ title: 'Standup (copy)', start: 570, end: 600, pending: true });
+			expect(eventCalendarStore.eventByPath(path)?.titled).toBeUndefined();
 			expect(eventCalendarStore.history.undo).toEqual([expect.objectContaining({ kind: 'create', label: 'Duplicate event', path })]);
 			await refresh(2);
 			expect(eventCalendarStore.eventByPath(path)).toMatchObject({ title: 'Standup (copy)', pending: false });
@@ -1836,9 +1859,9 @@ describe('calendar writes', () => {
 			const path = await duplicateEvent(P('1-1 sync'));
 
 			expect(path).toBe(P('1-1 sync (copy)'));
-			expect(eventCalendarStore.eventByPath(path)?.title).toBe('1:1 sync (copy)');
+			expect(eventCalendarStore.eventByPath(path)).toMatchObject({ title: '1:1 sync (copy)', titled: true });
 			await refresh(2);
-			expect(eventCalendarStore.eventByPath(path)).toMatchObject({ title: '1:1 sync (copy)', start: 570, pending: false });
+			expect(eventCalendarStore.eventByPath(path)).toMatchObject({ title: '1:1 sync (copy)', titled: true, start: 570, pending: false });
 		});
 
 		it('keeps the bytes of a lossy note, which then shows the original title', async () => {
@@ -1946,6 +1969,21 @@ describe('calendar writes', () => {
 			expect(disk.has(P('Standup'))).toBe(true);
 			expect(eventCalendarStore.eventByPath(P('Standup'))).toMatchObject({ pending: false });
 			expect(eventCalendarStore.history.undo).toEqual([]);
+		});
+
+		it('a failed delete keeps the settled overlay an earlier move left, so that move stays undoable', async () => {
+			await moveEvent(P('Standup'), { date: '2026-11-11', start: 600, end: 660 });
+			vi.mocked(rename).mockRejectedValueOnce(new Error('permission denied'));
+
+			await expect(deleteEvent(P('Standup'))).rejects.toThrow('Could not move the note to the Trash');
+
+			expect(disk.get(P('Standup'))).toContain('date: 2026-11-11');
+			expect(eventCalendarStore.eventByPath(P('Standup'))).toMatchObject({ date: '2026-11-11', start: 600, end: 660, pending: true });
+			expect(eventCalendarStore.history.undo.map((op) => op.label)).toEqual(['Move event']);
+
+			expect(await undoEventChange()).toEqual({ status: 'done', label: 'Move event' });
+			expect(disk.get(P('Standup'))).toContain('date: 2026-11-10');
+			expect(eventCalendarStore.eventByPath(P('Standup'))).toMatchObject({ date: '2026-11-10', start: 570, end: 600 });
 		});
 
 		it('restores the entry with the given id', async () => {
@@ -2335,7 +2373,7 @@ describe('calendar writes', () => {
 			await moveEvent(P('Standup'), MOVED);
 			await undoEventChange();
 
-			expect(await deleteItem(P('Standup'))).toBe(true);
+			await deleteItem(P('Standup'));
 
 			expect(eventCalendarStore.history.undo.map((op) => op.path)).toEqual([P('Retro')]);
 			expect(eventCalendarStore.history.redo).toEqual([]);
@@ -2372,7 +2410,7 @@ describe('calendar writes', () => {
 			await moveEvent(P('Standup'), MOVED);
 			await renameItem(P('Standup'), 'Retro.md');
 
-			expect(await deleteItem(P('Retro'))).toBe(true);
+			await deleteItem(P('Retro'));
 
 			expect(eventCalendarStore.events).toEqual([]);
 			expect(eventCalendarStore.history.undo).toEqual([]);
@@ -2383,9 +2421,9 @@ describe('calendar writes', () => {
 
 		it('shows a note deleted and restored before the index dropped it again two refreshes later', async () => {
 			const content = disk.get(P('Standup'))!;
-			expect(await deleteItem(P('Standup'))).toBe(true);
+			await deleteItem(P('Standup'));
 			expect(eventCalendarStore.eventByPath(P('Standup'))).toBeUndefined();
-			expect(eventCalendarStore.pendingWrite(P('Standup'))).toMatchObject({ kind: 'delete', settledAtVersion: version });
+			expect(eventCalendarStore.pendingWrite(P('Standup'))).toMatchObject({ kind: 'delete', settledAtVersion: vault.version });
 
 			// Restored from the Trash within the throttle window: the index never drops the path.
 			disk.set(P('Standup'), content);
@@ -2412,10 +2450,26 @@ describe('calendar writes', () => {
 
 			await renameItem(P('Standup'), 'Retro.md');
 			gate.resolve();
-			await move;
+			// The write at the old path is refused, not recreated there.
+			await expect(move).rejects.toMatchObject({ reason: 'missing' });
+			expect(disk.has(P('Standup'))).toBe(false);
 			await refresh(6);
 
 			expect(eventCalendarStore.pendingWrite(P('Retro'))).toBeUndefined();
+		});
+
+		it('refuses a calendar write that lands after an outside delete, keeping the note hidden', async () => {
+			const gate = holdNextWrite();
+			const move = moveEvent(P('Standup'), MOVED);
+			await flush();
+
+			await deleteItem(P('Standup'));
+			gate.resolve();
+
+			await expect(move).rejects.toMatchObject({ reason: 'missing' });
+			expect(disk.has(P('Standup'))).toBe(false);
+			expect(eventCalendarStore.eventByPath(P('Standup'))).toBeUndefined();
+			expect(eventCalendarStore.history.undo).toEqual([]);
 		});
 
 		it('leaves the history alone for a note the calendar does not know', async () => {

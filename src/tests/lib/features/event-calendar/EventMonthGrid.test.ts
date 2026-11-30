@@ -4,6 +4,15 @@ import { clearLocalStorage, setupLocalStorage } from '../../../fixtures/localSto
 
 setupLocalStorage();
 
+// The grid measures its rows through `bind:clientHeight`, which observes
+// with a ResizeObserver; jsdom has none.
+class ResizeObserverStub {
+	observe() {}
+	unobserve() {}
+	disconnect() {}
+}
+globalThis.ResizeObserver ??= ResizeObserverStub as unknown as typeof ResizeObserver;
+
 // Opening a note is the editor's side effect; the stores stay real (CLAUDE.md rule 1).
 vi.mock('#lib/core/editor/editor.service.js', () => ({
 	openFileInEditor: vi.fn(),
@@ -87,6 +96,9 @@ afterEach(() => {
 	document.body.innerHTML = '';
 });
 
+/** Non-hue marks of today, as the navigator's `CalendarGrid.svelte` draws them */
+const TODAY_CUE = ['font-semibold', 'ring-1', 'ring-inset', 'ring-primary'];
+
 describe('EventMonthGrid: cells and headers', () => {
 	it('renders 42 cells with Monday-first weekday headers and dims the neighbour-month days', () => {
 		mountGrid();
@@ -99,11 +111,11 @@ describe('EventMonthGrid: cells and headers', () => {
 		expect(cell('2026-11-01').getAttribute('data-in-month')).toBe('true');
 	});
 
-	it('dims out-of-month cells and their day numbers', () => {
+	it('dims the day numbers of out-of-month cells, not the cells', () => {
 		mountGrid();
 		const dayNumber = (day: string) => cell(day).querySelector('[data-month-day]')!;
 
-		expect(cell('2026-10-26').classList.contains('bg-muted/40')).toBe(true);
+		expect(cell('2026-10-26').classList.contains('bg-muted/40')).toBe(false);
 		expect(dayNumber('2026-10-26').classList.contains('text-muted-foreground')).toBe(true);
 		expect(cell('2026-11-20').classList.contains('bg-muted/40')).toBe(false);
 		expect(dayNumber('2026-11-20').classList.contains('text-muted-foreground')).toBe(false);
@@ -118,6 +130,9 @@ describe('EventMonthGrid: cells and headers', () => {
 		expect(today.getAttribute('aria-pressed')).toBe('false');
 		expect(today.classList.contains('text-primary')).toBe(true);
 		expect(today.classList.contains('bg-primary')).toBe(false);
+		// Not hue alone: primary is under 3:1 against the neighbouring day numbers on most themes
+		for (const cls of TODAY_CUE) expect(today.classList, cls).toContain(cls);
+		expect(cell('2026-11-11').querySelector('[data-month-day]')!.classList).not.toContain('ring-primary');
 	});
 
 	it('follows a Sunday-first weekStartsOn', () => {
@@ -167,6 +182,22 @@ describe('EventMonthGrid: chips', () => {
 		expect(q('[data-month-cell="2026-11-10"] [data-event-path]')).toBeNull();
 	});
 
+	it('gives a read-only chip a lock and a name ending in "read-only"', () => {
+		seed([
+			event({ path: P('Retreat'), title: 'Retreat', date: '2026-11-11', endDate: '2026-11-12', allDay: true, start: 0, end: 1440, readOnly: true }),
+			event({ path: P('Standup'), title: 'Standup', date: '2026-11-11' }),
+		]);
+		mountGrid();
+
+		const chip = (name: string) => q(`[data-month-cell="2026-11-11"] [data-event-path="${P(name)}"]`)!;
+		expect(chip('Retreat').textContent?.trim()).toBe('Retreat, read-only');
+		expect(chip('Retreat').querySelector('[data-readonly-lock]')?.getAttribute('aria-hidden')).toBe('true');
+		// The lock draws at the chip's text color: a dim on top falls under 3:1.
+		expect(chip('Retreat').querySelector('[data-readonly-lock]')?.getAttribute('class')).not.toMatch(/(?:^|\s)opacity-/);
+		expect(chip('Standup').textContent?.trim()).toBe('09:00 Standup');
+		expect(chip('Standup').querySelector('[data-readonly-lock]')).toBeNull();
+	});
+
 	it('uses the 12h time format in chip labels', () => {
 		settingsStore.updateEventCalendar({ timeFormat: '12h' });
 		seed([event({ path: P('Lunch'), title: 'Lunch', date: '2026-11-11', start: 780 })]);
@@ -189,6 +220,27 @@ describe('EventMonthGrid: chips', () => {
 		flushSync();
 		expect(eventCalendarViewStore.focusedDate).toBe('2026-11-12');
 		expect(eventCalendarViewStore.view).toBe('day');
+	});
+
+	it('sizes the chip slots from the measured row height and keeps room for "+N more"', () => {
+		// jsdom has no layout: six 125 px rows hold 3 chips, or 2 beside the footer.
+		const height = vi.spyOn(Element.prototype, 'clientHeight', 'get').mockImplementation(function (this: Element) {
+			return this.hasAttribute('data-month-cells') ? 750 : 0;
+		});
+		try {
+			seed([
+				...['A', 'B', 'C', 'D'].map((t, i) => event({ path: P(t), title: t, date: '2026-11-12', start: 480 + i * 60 })),
+				...['E', 'F', 'G'].map((t, i) => event({ path: P(t), title: t, date: '2026-11-13', start: 480 + i * 60 })),
+			]);
+			mountGrid();
+
+			expect(qa('[data-month-cell="2026-11-12"] [data-event-path]')).toHaveLength(2);
+			expect(q('[data-month-cell="2026-11-12"] [data-month-more]')!.textContent?.trim()).toBe('+2 more');
+			expect(qa('[data-month-cell="2026-11-13"] [data-event-path]')).toHaveLength(3);
+			expect(q('[data-month-cell="2026-11-13"] [data-month-more]')).toBeNull();
+		} finally {
+			height.mockRestore();
+		}
 	});
 
 	it('has no "+N more" at three events or fewer', () => {
@@ -260,8 +312,8 @@ describe('EventMonthGrid: chips', () => {
 		flushSync();
 		expect(eventCalendarViewStore.popover?.path).toBe(P('Standup'));
 		expect(eventCalendarViewStore.focusedDate).toBe('2026-11-10');
-		expect(chip.className).toContain('ring-primary/70');
-		expect(q(`[data-event-path="${P('Review')}"]`)!.className).not.toContain('ring-primary/70');
+		expect(chip.classList).toContain('ring-primary');
+		expect(q(`[data-event-path="${P('Review')}"]`)!.classList).not.toContain('ring-primary');
 		expect(openFileInEditor).not.toHaveBeenCalled();
 	});
 
@@ -356,6 +408,27 @@ describe('EventMonthGrid: daily note action', () => {
 		expect(eventCalendarViewStore.view).toBe('month');
 	});
 
+	it('hides the action off today until its cell is hovered or the button focused, and keeps it a named Tab stop', () => {
+		unregister = eventCalendarDailyNoteStore.register(() => Promise.resolve());
+		mountGrid();
+		const button = (day: string) => cell(day).querySelector<HTMLButtonElement>('[data-daily-note]')!;
+
+		const other = button('2026-11-20');
+		expect(other.classList.contains('opacity-0')).toBe(true);
+		expect(other.classList.contains('group-hover/day:opacity-100')).toBe(true);
+		expect(other.classList.contains('focus-visible:opacity-100')).toBe(true);
+		expect(other.classList.contains('focus-within:opacity-100')).toBe(true);
+		expect(other.closest('.group\\/day')).toBe(cell('2026-11-20'));
+		expect(other.getAttribute('aria-label')).toBe('Open daily note for November 20, 2026');
+		expect(other.hasAttribute('title')).toBe(false);
+		expect(other.hidden).toBe(false);
+		expect(other.tabIndex).toBe(0);
+
+		const today = button('2026-11-10');
+		expect(today.classList.contains('opacity-0')).toBe(false);
+		expect(today.hasAttribute('title')).toBe(false);
+	});
+
 	it('ignores clicks while an open is in flight and accepts one after it settles', async () => {
 		let resolveOpen: () => void = () => {};
 		const opener = vi.fn(
@@ -445,7 +518,8 @@ describe('EventMonthGrid: spans', () => {
 			event({ path: P('Late'), title: 'Late show', date: '2026-11-10', endDate: '2026-11-11', start: 1380, end: 60, readOnly: true }),
 		]);
 		mountGrid();
-		const chip = (day: string, name: string) => cell(day).querySelector(`[data-event-path="${P(name)}"]`)?.textContent?.trim();
+		// The visible label, without the screen-reader ", read-only" suffix of these spans.
+		const chip = (day: string, name: string) => cell(day).querySelector(`[data-event-path="${P(name)}"] > span`)?.textContent?.trim();
 
 		expect(['2026-11-14', '2026-11-15', '2026-11-16', '2026-11-17', '2026-11-18'].map((d) => chip(d, 'Retreat'))).toEqual([
 			undefined,

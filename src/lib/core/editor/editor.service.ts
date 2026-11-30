@@ -2,15 +2,97 @@ import { readTextFile, writeTextFile } from '@tauri-apps/plugin-fs';
 import { ask } from '@tauri-apps/plugin-dialog';
 import { toast } from 'svelte-sonner';
 import { editorStore } from './editor.store.svelte';
-import { fsStore } from '#lib/core/filesystem/fs.store.svelte.js';
 import { findTabIndex, getFileName, isTabDirty, isTabPinned, isVirtualTab } from './editor.logic';
-import { isCollectionFile, isViewFile, isCanvasFile, isKanbanFile, isBinaryFile } from '#lib/core/filesystem/fs.logic.js';
-import { notifyAfterSave } from './editor.hooks';
+import { isViewFile, isCanvasFile, isKanbanFile, isBinaryFile } from '#lib/core/filesystem/fs.logic.js';
+import { getExternalVersionKeeper, notifyAfterSave } from './editor.hooks';
+import type { EditorTab } from './editor.types';
 import { debounce } from '#lib/utils/debounce.js';
 import { clearAllTabViewStates, deleteTabViewState } from '#lib/core/markdown-editor/tab-view-state.js';
 import { debug, error, perfStart, perfEnd, perfBaseline } from '#lib/utils/debug.js';
 import { appendLog } from '#lib/utils/log.service.js';
-import { queryjsSessionStore } from '#lib/plugins/queryjs/queryjs-session.store.svelte.js';
+
+/** A named callback told the path of every tab `closeTab` or `closeTabsForDeletedPath` removes. */
+interface TabCloseListener {
+	name: string;
+	closed: (path: string) => void;
+}
+
+/** Live tab-close listeners, in registration order. */
+const tabCloseListeners: TabCloseListener[] = [];
+
+/**
+ * Registers `closed` to run with the path of each tab `closeTab` or
+ * `closeTabsForDeletedPath` removes. A throwing listener is logged and does
+ * not stop the close. Returns the unregister function.
+ */
+export function registerTabCloseListener(name: string, closed: (path: string) => void): () => void {
+	const listener = { name, closed };
+	tabCloseListeners.push(listener);
+	return () => {
+		const idx = tabCloseListeners.indexOf(listener);
+		if (idx >= 0) tabCloseListeners.splice(idx, 1);
+	};
+}
+
+/** Runs every tab-close listener for `path`, isolating and logging failures. */
+function notifyTabClosed(path: string): void {
+	for (const listener of tabCloseListeners) {
+		try {
+			listener.closed(path);
+		} catch (err) {
+			error('EDITOR', `${listener.name} tab-close listener failed:`, err);
+		}
+	}
+}
+
+/**
+ * Per-path functions that write a view's not-yet-persisted edit into the tab
+ * of that path. A Set per path, so unregistering one instance never drops
+ * another's registration for the same path (a re-key destroys the old instance
+ * and mounts the new one back to back, in either order).
+ */
+const pendingEditFlushers = new Map<string, Set<() => void>>();
+
+/**
+ * Registers `flush` to run when `closeTab` closes the tab of `path`, before it
+ * saves, so an edit a view still holds in a debounce reaches the file. Lives in
+ * core so a feature view registers into it without core importing the feature
+ * (ADR-0003). Returns the unregister function, which removes only `flush`.
+ */
+export function registerPendingEditFlusher(path: string, flush: () => void): () => void {
+	let flushers = pendingEditFlushers.get(path);
+	if (!flushers) {
+		flushers = new Set();
+		pendingEditFlushers.set(path, flushers);
+	}
+	flushers.add(flush);
+	return () => {
+		const current = pendingEditFlushers.get(path);
+		if (!current) return;
+		current.delete(flush);
+		if (current.size === 0) pendingEditFlushers.delete(path);
+	};
+}
+
+/**
+ * Runs every flusher registered for `path`, logging any that throws. Returns
+ * false only when a flusher threw, true otherwise, including when none is
+ * registered.
+ */
+export function flushPendingEdits(path: string): boolean {
+	const flushers = pendingEditFlushers.get(path);
+	if (!flushers) return true;
+	let ok = true;
+	for (const flush of [...flushers]) {
+		try {
+			flush();
+		} catch (err) {
+			error('EDITOR', `pending-edit flush failed for ${path}:`, err);
+			ok = false;
+		}
+	}
+	return ok;
+}
 
 /**
  * Single owner of "external content → CodeMirror" sync (Phase 5 of the
@@ -82,7 +164,6 @@ export async function openFileInEditor(filePath: string) {
 	const existingIndex = findTabIndex(editorStore.tabs, filePath);
 	if (existingIndex >= 0) {
 		editorStore.setActiveIndex(existingIndex);
-		fsStore.setSelectedFilePath(filePath);
 		appendLog('FE-STARTUP-PROBE', `openFileInEditor: tab already open @ ${(performance.now() - probeStart).toFixed(1)}ms`);
 		perfBaseline('openFileInEditor:cached', baseStart);
 		return;
@@ -97,18 +178,16 @@ export async function openFileInEditor(filePath: string) {
 		const raceIndex = findTabIndex(editorStore.tabs, filePath);
 		if (raceIndex >= 0) {
 			editorStore.setActiveIndex(raceIndex);
-			fsStore.setSelectedFilePath(filePath);
 			perfBaseline('openFileInEditor:raceCached', baseStart);
 			return;
 		}
 
 		const name = getFileName(filePath);
-		const fileType = (isCollectionFile(name) || isViewFile(name)) ? 'collection' as const
+		const fileType = isViewFile(name) ? 'collection' as const
 			: isCanvasFile(name) ? 'canvas' as const
 			: isKanbanFile(name) ? 'kanban' as const
 			: undefined;
 		editorStore.addTab({ path: filePath, name, content, savedContent: content, fileType });
-		fsStore.setSelectedFilePath(filePath);
 		debug('EDITOR', 'opened file:', filePath);
 		appendLog('FE-STARTUP-PROBE', `openFileInEditor: EXIT (addTab done) @ ${(performance.now() - probeStart).toFixed(1)}ms`);
 		perfBaseline('openFileInEditor:fresh', baseStart);
@@ -126,10 +205,35 @@ export async function saveCurrentFile() {
 }
 
 /**
+ * The last save started for each path, until it settles. A save queues behind
+ * the previous one of its path, so two writes of one file never race and a
+ * `.view` writer can wait for the tab's save (`waitForTabSave`).
+ */
+const saveTails = new Map<string, Promise<boolean>>();
+
+/**
  * Writes a specific tab's content to disk if it has unsaved changes.
  * Returns true if the save succeeded (or was a no-op), false if the write failed.
+ * A save of a path waits for the one already pending on it, then writes the
+ * tab's content as it is at that point.
  */
-export async function saveFileByPath(path: string): Promise<boolean> {
+export function saveFileByPath(path: string): Promise<boolean> {
+	const prev = saveTails.get(path);
+	const run = prev ? prev.then(() => writeTab(path)) : writeTab(path);
+	saveTails.set(path, run);
+	void run.then(() => {
+		if (saveTails.get(path) === run) saveTails.delete(path);
+	});
+	return run;
+}
+
+/** Resolves once the save pending on `path`, if any, has settled; it never rejects. */
+export async function waitForTabSave(path: string): Promise<void> {
+	await saveTails.get(path);
+}
+
+/** One save of `saveFileByPath`; never rejects. */
+async function writeTab(path: string): Promise<boolean> {
 	const tab = editorStore.tabs.find((t) => t.path === path);
 	if (!tab || isVirtualTab(tab) || !isTabDirty(tab)) return true;
 
@@ -164,8 +268,12 @@ async function saveDirtyTabs() {
 	}
 }
 
-/** Auto-save: 2 seconds after last body keystroke */
-const debouncedSave = debounce(saveDirtyTabs, 2000);
+/**
+ * Auto-save: 2 seconds after the last body keystroke, and at most 10 seconds
+ * into a typing run with no 2 s pause. The max wait bounds what a quit the
+ * app cannot intercept (Dock Quit, logout, a crash) loses.
+ */
+const debouncedSave = debounce(saveDirtyTabs, 2000, { maxWait: 10_000 });
 
 /** Faster auto-save for frontmatter edits (500ms) */
 const debouncedSaveFrontmatter = debounce(saveDirtyTabs, 500);
@@ -198,6 +306,17 @@ export function onContentChange(content: string, frontmatterChanged = false) {
 }
 
 /**
+ * Writes `content` into the tab at `path` and schedules a body auto-save.
+ * For views that persist after a debounce or on destroy, when the active tab
+ * may no longer be theirs: unlike `onContentChange`, the target never follows
+ * `activeIndex`. A `path` with no open tab is a no-op apart from the auto-save.
+ */
+export function onContentChangeForPath(path: string, content: string) {
+	editorStore.updateTabContentOnly(path, content);
+	scheduleAutoSave('body');
+}
+
+/**
  * Saves all dirty tabs immediately, awaiting completion.
  * Used before app close or vault switch.
  * Returns an array of file paths that failed to save (empty = all succeeded).
@@ -217,22 +336,28 @@ export async function saveAllDirtyTabs(): Promise<string[]> {
 	return results.filter((r) => !r.ok).map((r) => r.path);
 }
 
-/** Switches to a specific tab by index and syncs the file explorer selection */
+/** Switches to a specific tab by index */
 export function switchTab(index: number) {
 	const t0 = perfStart();
 	editorStore.setActiveIndex(index);
-	const tab = editorStore.activeTab;
-	if (tab && !isVirtualTab(tab)) {
-		fsStore.setSelectedFilePath(tab.path);
-	}
 	perfEnd('EDITOR', 'switchTab:sync', t0);
 	perfBaseline('switchTab:sync', t0);
+}
+
+/** True when the tab at `path` is still open and differs from its last save. */
+function isPathDirty(path: string): boolean {
+	const tab = editorStore.tabs.find((t) => t.path === path);
+	return !!tab && isTabDirty(tab);
 }
 
 /**
  * Closes a tab by index.
  * Pinned tabs are silently skipped — they cannot be closed this way.
- * If the tab has unsaved changes, prompts the user for confirmation before discarding.
+ * A file tab's pending-edit flushers run first, so an edit a view still holds
+ * in a debounce lands in the tab. A dirty file tab is then saved and closed.
+ * Text typed during that save gets one more save; if a flusher threw, a save
+ * fails, or the tab is still dirty after the second one, the user is asked
+ * whether to close anyway and lose the changes.
  */
 export async function closeTab(index: number) {
 	const tab = editorStore.tabs[index];
@@ -243,30 +368,28 @@ export async function closeTab(index: number) {
 	const baseStart = perfStart();
 
 	if (!isVirtualTab(tab)) {
-		if (isTabDirty(tab)) {
-			const discard = await ask('This file has unsaved changes. Discard changes?', {
-				title: 'Unsaved Changes',
-				kind: 'warning',
-			});
-			if (!discard) return;
+		const flushed = flushPendingEdits(tabPath);
+		if (!flushed || isPathDirty(tabPath)) {
+			let saved = await saveFileByPath(tabPath);
+			if (saved && isPathDirty(tabPath)) saved = await saveFileByPath(tabPath);
+			if (!flushed || !saved || isPathDirty(tabPath)) {
+				const closeAnyway = await ask(
+					`Failed to save ${getFileName(tabPath)}. Close anyway and lose unsaved changes?`,
+					{ title: 'Unsaved Changes', kind: 'warning', okLabel: 'Close Anyway', cancelLabel: 'Cancel' },
+				);
+				if (!closeAnyway) return;
+			}
 		}
 	}
 
-	// Re-find the tab by path after the async dialog — the original index
-	// may be stale if tabs were opened/closed/reordered while the dialog was shown
+	// Re-find the tab by path after the awaits: the original index may be
+	// stale if tabs were opened/closed/reordered during the save or the dialog
 	const currentIndex = findTabIndex(editorStore.tabs, tabPath);
 	if (currentIndex < 0) return;
 
 	editorStore.removeTab(currentIndex);
 	deleteTabViewState(tabPath);
-	// Drop the file's autoRun marker so reopening the file restarts the
-	// 'first-open' policy. Cached results are invalidated on save, not on
-	// close — keeping them lets the user reopen a recently-viewed note
-	// instantly even mid-session.
-	queryjsSessionStore.invalidatePath(tabPath);
-
-	const newActive = editorStore.activeTab;
-	fsStore.setSelectedFilePath(newActive && !isVirtualTab(newActive) ? newActive.path : null);
+	notifyTabClosed(tabPath);
 	perfBaseline('closeTab', baseStart);
 }
 
@@ -305,10 +428,11 @@ export function togglePinActiveTab() {
 
 /**
  * Toggles between live preview and source mode. Mirrors the toolbar button
- * (`Code`/`Eye` icon) — Cmd+K binds to the same store flag so both surfaces
- * stay in sync. When source mode is on, the entire `livePreview` extension
- * is removed via the compartment, so line numbers + gutters reappear and no
- * decorations or widgets render. Toggle is per-editor session, not persisted.
+ * (`Code`/`Eye` icon) and the action bar's Raw button; Cmd+\ binds to the
+ * same store flag so every surface stays in sync. When source mode is on, the
+ * entire `livePreview` extension is removed via the compartment, so line
+ * numbers + gutters reappear and no decorations or widgets render. Toggle is
+ * per-editor session, not persisted.
  */
 export function toggleSourceMode() {
 	editorStore.setLivePreview(!editorStore.isLivePreview);
@@ -332,60 +456,109 @@ export function unpinTabByPath(filePath: string) {
 
 /**
  * Force-closes all tabs whose path matches or is a child of the given path.
- * Bypasses the pinned check — used when the underlying file has been deleted.
+ * Bypasses the pinned check and the dirty check — used when the underlying file
+ * is being deleted.
+ * @returns the removed tabs in tab order, so a failed delete can re-add them
  */
-export function closeTabsForDeletedPath(deletedPath: string) {
+export function closeTabsForDeletedPath(deletedPath: string): EditorTab[] {
+	const removed: EditorTab[] = [];
 	// Iterate from the end so that splicing doesn't shift unprocessed indices
 	for (let i = editorStore.tabs.length - 1; i >= 0; i--) {
 		const tab = editorStore.tabs[i];
 		if (tab.path === deletedPath || tab.path.startsWith(deletedPath + '/')) {
 			deleteTabViewState(tab.path);
-			// Drop autoRun marker — if the user later restores or recreates the
-			// file, treat it as a fresh open.
-			queryjsSessionStore.invalidatePath(tab.path);
+			notifyTabClosed(tab.path);
 			editorStore.removeTab(i);
+			removed.unshift(tab);
 		}
 	}
-
-	const newActive = editorStore.activeTab;
-	fsStore.setSelectedFilePath(newActive && !isVirtualTab(newActive) ? newActive.path : null);
+	return removed;
 }
 
 /**
  * Reloads content from disk for open tabs whose files were externally modified.
  * Called by the file watcher when changes are detected on disk.
  * Only reloads when the tab is clean (no unsaved editor changes).
- * If the user has unsaved edits, the editor always wins — the disk
- * version is ignored and the editor content will be saved on next auto-save.
+ * If the user has unsaved edits, the editor wins: the tab keeps its typing,
+ * which the next auto-save writes over the disk version, so that version is
+ * first handed to the external-version keeper (File History) and a toast
+ * names the note.
  */
 export async function reloadExternallyChangedTabs(changedPaths: string[]): Promise<void> {
-	// Collect eligible file paths (open, non-virtual, clean tabs)
+	// Collect eligible file paths (open, non-virtual tabs)
 	const eligible: string[] = [];
 	for (const filePath of changedPaths) {
 		const tab = editorStore.tabs.find((t) => t.path === filePath);
-		if (!tab || isVirtualTab(tab) || isTabDirty(tab)) continue;
+		if (!tab || isVirtualTab(tab)) continue;
 		eligible.push(filePath);
 	}
 
-	// Read all files in parallel
+	// Read all files in parallel. A dirty tab's save in flight settles first,
+	// so its own bytes on disk are never taken for an external change.
+	// `readSavedContent` is the tab's savedContent when its read is issued: a
+	// save that lands during the read changes it, and the read may then hold
+	// bytes older than that save.
 	const results = await Promise.allSettled(
-		eligible.map(async (filePath) => ({ filePath, diskContent: await readTextFile(filePath) })),
+		eligible.map(async (filePath) => {
+			const tab = editorStore.tabs.find((t) => t.path === filePath);
+			if (tab && isTabDirty(tab)) await waitForTabSave(filePath);
+			const readSavedContent = editorStore.tabs.find((t) => t.path === filePath)?.savedContent;
+			return { filePath, readSavedContent, diskContent: await readTextFile(filePath) };
+		}),
 	);
 
 	// Apply updates synchronously after all reads complete
+	const keeps: Promise<void>[] = [];
 	for (const result of results) {
 		if (result.status === 'rejected') {
 			debug('EDITOR', 'Failed to read externally changed file (may be deleted)');
 			continue;
 		}
-		const { filePath, diskContent } = result.value;
+		const { filePath, readSavedContent, diskContent } = result.value;
 		// Re-check tab state — it may have changed during parallel reads
 		const tab = editorStore.tabs.find((t) => t.path === filePath);
 		if (!tab || diskContent === tab.savedContent) continue;
+		if (tab.savedContent !== readSavedContent) {
+			// A save overtook the read, so the read is never loaded. Disk equal to
+			// the app's own earlier save or to the typing is not an external change.
+			if (diskContent !== readSavedContent && diskContent !== tab.content) {
+				keeps.push(keepExternalVersion(filePath, tab.name, diskContent));
+			}
+			continue;
+		}
+		if (isTabDirty(tab)) {
+			// Disk equal to the typing loses nothing when the auto-save writes it.
+			if (diskContent !== tab.content) keeps.push(keepExternalVersion(filePath, tab.name, diskContent));
+			continue;
+		}
 		// Disk-synced: content + savedContent both reflect the new disk state,
 		// so the tab is clean and there is nothing to auto-save.
 		syncExternalContentToEditor(filePath, diskContent, true, 'none');
 		debug('EDITOR', 'Reloaded externally changed file:', filePath);
+	}
+	await Promise.all(keeps);
+}
+
+/**
+ * Hands the on-disk version of a dirty tab's note to the external-version
+ * keeper and tells the user where it went. With no keeper registered (File
+ * History off) nothing is kept and no toast shows. Never rejects.
+ */
+async function keepExternalVersion(filePath: string, name: string, diskContent: string): Promise<void> {
+	const keeper = getExternalVersionKeeper();
+	if (!keeper) {
+		debug('EDITOR', 'No external-version keeper, external change not kept:', filePath);
+		return;
+	}
+	// One id per note: macOS spreads one write's events over several watcher
+	// batches, and a repeat replaces the earlier toast instead of stacking.
+	const toastId = `external-change:${filePath}`;
+	try {
+		await keeper(filePath, diskContent);
+		toast.warning(`"${name}" changed outside the app. That version was kept in File History, and your edits stay.`, { id: toastId });
+	} catch (err) {
+		error('EDITOR', 'Failed to keep the externally changed version:', err);
+		toast.error(`"${name}" changed outside the app, and that version could not be kept in File History. Your edits will replace it on the next save.`, { id: toastId });
 	}
 }
 

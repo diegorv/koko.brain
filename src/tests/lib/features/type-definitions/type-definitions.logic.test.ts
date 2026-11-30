@@ -1,14 +1,17 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, beforeEach } from 'vitest';
 import {
 	isTypeDefinition,
 	extractTypeMetadata,
 	buildTypeMetadataMap,
+	sameTypeMetadata,
 	buildTypeNoteDir,
 	getTypeMetadataFallback,
 	validateTypeName,
+	validateViewName,
 	typeNameTakenMessage,
 	rewriteTypeInFrontmatter,
 } from '#lib/features/type-definitions/type-definitions.logic.js';
+import { typeDefinitionsStore } from '#lib/features/type-definitions/type-definitions.store.svelte.js';
 import type { NoteEntryV2 } from '#lib/types/vault-v2.types.js';
 import { entryV2 } from '../../../fixtures/vault-entries.fixture';
 
@@ -99,6 +102,16 @@ describe('extractTypeMetadata', () => {
 		expect(meta.order).toBe(99);
 	});
 
+	it('reads _hub: true as a hub type', () => {
+		expect(extractTypeMetadata(typeDefEntry('Project', { _hub: true })).hub).toBe(true);
+	});
+
+	it('defaults hub to false when _hub is absent or not a boolean', () => {
+		expect(extractTypeMetadata(typeDefEntry('Project', {})).hub).toBe(false);
+		expect(extractTypeMetadata(typeDefEntry('Project', { _hub: 'yes' })).hub).toBe(false);
+		expect(extractTypeMetadata(typeDefEntry('Project', { _hub: false })).hub).toBe(false);
+	});
+
 	it('defaults folder to null when _folder is absent', () => {
 		const meta = extractTypeMetadata(typeDefEntry('Project', {}));
 		expect(meta.folder).toBeNull();
@@ -108,9 +121,26 @@ describe('extractTypeMetadata', () => {
 		const meta = extractTypeMetadata(typeDefEntry('Person', { _folder: 'People/Contacts' }));
 		expect(meta.folder).toBe('People/Contacts');
 	});
+
+	it('names a lowercase definition the way Rust groups its notes', () => {
+		const meta = extractTypeMetadata(typeDefEntry('book'));
+		expect(meta.name).toBe('Book');
+		expect(meta.sidebarLabel).toBe('Books');
+		expect(meta.path).toBe('/vault/book.md');
+	});
+
+	it('reads the builtin fallback of a lowercase builtin name', () => {
+		expect(extractTypeMetadata(typeDefEntry('project')).icon).toBe('rocket');
+	});
 });
 
 describe('buildTypeMetadataMap', () => {
+	it('keys a lowercase definition by its normalized name', () => {
+		const map = buildTypeMetadataMap([typeDefEntry('book')]);
+		expect([...map.keys()]).toEqual(['Book']);
+		expect(map.get('Book')).toMatchObject({ name: 'Book', sidebarLabel: 'Books', path: '/vault/book.md' });
+	});
+
 	it('builds map from type definition entries only', () => {
 		const entries = [
 			typeDefEntry('Project', { _icon: 'rocket' }),
@@ -129,6 +159,36 @@ describe('buildTypeMetadataMap', () => {
 			entryV2('/v/b.md'),
 		];
 		expect(buildTypeMetadataMap(entries).size).toBe(0);
+	});
+
+	describe('two definitions of one type name', () => {
+		beforeEach(() => {
+			typeDefinitionsStore.reset();
+		});
+
+		it('picks the file the store path index picks when titles differ only in case', () => {
+			const entries = [
+				entryV2('/vault/a/book.md', { isA: 'Type', frontmatter: { _icon: 'book' } }),
+				entryV2('/vault/b/Book.md', { isA: 'Type', frontmatter: { _icon: 'library' } }),
+			];
+			typeDefinitionsStore.setEntries(entries);
+
+			const meta = buildTypeMetadataMap(entries).get('Book');
+			expect(meta?.path).toBe(typeDefinitionsStore.getTypeDefinitionPath('Book'));
+			expect(meta).toMatchObject({ path: '/vault/a/book.md', icon: 'book' });
+		});
+
+		it('picks the file the store path index picks when titles are identical', () => {
+			const entries = [
+				entryV2('/vault/a/Book.md', { isA: 'Type', frontmatter: { _icon: 'book' } }),
+				entryV2('/vault/b/Book.md', { isA: 'Type', frontmatter: { _icon: 'library' } }),
+			];
+			typeDefinitionsStore.setEntries(entries);
+
+			const meta = buildTypeMetadataMap(entries).get('Book');
+			expect(meta?.path).toBe(typeDefinitionsStore.getTypeDefinitionPath('Book'));
+			expect(meta).toMatchObject({ path: '/vault/a/Book.md', icon: 'book' });
+		});
 	});
 });
 
@@ -216,6 +276,42 @@ describe('validateTypeName', () => {
 	});
 });
 
+describe('validateViewName', () => {
+	const existing = ['All projects', 'Reading'];
+
+	it('returns null for a valid name no view shows', () => {
+		expect(validateViewName('Open tasks', existing)).toBeNull();
+	});
+
+	it('gives the file-name messages for a blank name, a leading dot, control and forbidden characters', () => {
+		expect(validateViewName('', existing)).toBe('Name cannot be empty');
+		expect(validateViewName('   ', existing)).toBe('Name cannot be empty');
+		expect(validateViewName('.hidden', existing)).toBe('Name cannot start with "."');
+		expect(validateViewName(' .x', existing)).toBe('Name cannot start with "."');
+		expect(validateViewName('a\u0007b', existing)).toBe('Name cannot contain control characters');
+		expect(validateViewName('a/b', existing)).toBe('Name cannot contain "/"');
+		expect(validateViewName('say "hi"', existing)).toBe('Name cannot contain """');
+	});
+
+	it('refuses a name a view already shows, trimmed and case-insensitive', () => {
+		expect(validateViewName('All projects', existing)).toBe('A view with this name already exists');
+		expect(validateViewName('  all PROJECTS  ', existing)).toBe('A view with this name already exists');
+		expect(validateViewName('Reading', ['  reading  '])).toBe('A view with this name already exists');
+	});
+
+	it('accepts any valid name when there are no views', () => {
+		expect(validateViewName('Reading', [])).toBeNull();
+	});
+
+	it('skips the file-name rules for a label that never becomes a file name, and keeps the others', () => {
+		expect(validateViewName('Q1: plan', existing, false)).toBeNull();
+		expect(validateViewName('.hidden "a/b"', existing, false)).toBeNull();
+		expect(validateViewName('Q1: plan', existing)).toBe('Name cannot contain ":"');
+		expect(validateViewName('   ', existing, false)).toBe('Name cannot be empty');
+		expect(validateViewName(' reading ', existing, false)).toBe('A view with this name already exists');
+	});
+});
+
 describe('typeNameTakenMessage', () => {
 	it('names the taken root entry and the type', () => {
 		expect(typeNameTakenMessage('event.md', 'Event')).toBe(
@@ -273,5 +369,36 @@ describe('rewriteTypeInFrontmatter', () => {
 		expect(rewriteTypeInFrontmatter('---\r\n_type: Project\r\n---\r\nbody', 'Project', 'Initiative')).toBe(
 			'---\r\n_type: Initiative\r\n---\r\nbody',
 		);
+	});
+});
+
+describe('sameTypeMetadata', () => {
+	it('is true for two empty maps', () => {
+		expect(sameTypeMetadata(new Map(), new Map())).toBe(true);
+	});
+
+	it('is true for separately built maps with equal metadata', () => {
+		const a = buildTypeMetadataMap([typeDefEntry('Project', { _icon: 'folder' })]);
+		const b = buildTypeMetadataMap([typeDefEntry('Project', { _icon: 'folder' })]);
+		expect(sameTypeMetadata(a, b)).toBe(true);
+	});
+
+	it('is false when a field differs', () => {
+		const a = buildTypeMetadataMap([typeDefEntry('Project', { _icon: 'folder' })]);
+		const b = buildTypeMetadataMap([typeDefEntry('Project', { _icon: 'star' })]);
+		expect(sameTypeMetadata(a, b)).toBe(false);
+	});
+
+	it('is false when a type was added or removed', () => {
+		const one = buildTypeMetadataMap([typeDefEntry('Project')]);
+		const two = buildTypeMetadataMap([typeDefEntry('Project'), typeDefEntry('Person')]);
+		expect(sameTypeMetadata(one, two)).toBe(false);
+		expect(sameTypeMetadata(two, one)).toBe(false);
+	});
+
+	it('is false when a type was renamed with the same size', () => {
+		const a = buildTypeMetadataMap([typeDefEntry('Project')]);
+		const b = buildTypeMetadataMap([typeDefEntry('Topic')]);
+		expect(sameTypeMetadata(a, b)).toBe(false);
 	});
 });

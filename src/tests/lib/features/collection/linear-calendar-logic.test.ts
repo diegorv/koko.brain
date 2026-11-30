@@ -8,14 +8,16 @@ import {
 	buildLinearYearLayout,
 	buildColorMapping,
 	getColorForValue,
+	barColors,
 	COLOR_PALETTE,
 } from '#lib/features/collection/linear-calendar.logic.js';
-import type { NoteRecord } from '#lib/features/collection/collection.types.js';
+import { colorDistance, contrastRatio } from '#lib/utils/color.js';
+import type { PropertyIndexRecord } from '#lib/features/collection/collection.types.js';
 
 function makeRecord(
 	path: string,
 	props: Record<string, unknown> = {},
-): NoteRecord {
+): PropertyIndexRecord {
 	const name = path.split('/').pop() ?? path;
 	const ext = name.includes('.') ? '.' + name.split('.').pop() : '';
 	const basename = ext ? name.slice(0, -ext.length) : name;
@@ -496,3 +498,43 @@ describe('getColorForValue', () => {
 		expect(getColorForValue('travel', mapping)).toBeNull();
 	});
 });
+
+describe('barColors', () => {
+	it.each(COLOR_PALETTE)('gives %s black or white text at 4.5:1 or more on its fill', (color) => {
+		const { fill, text } = barColors(color);
+		expect(['#000000', '#ffffff']).toContain(text);
+		expect(contrastRatio(text, fill)!).toBeGreaterThanOrEqual(4.5);
+		expect(colorDistance(fill, hslHex(color))!).toBeLessThan(25);
+	});
+
+	it('gives white text on the blue, pink, purple and red slots, on a darker fill', () => {
+		for (const color of ['hsl(210, 70%, 60%)', 'hsl(340, 65%, 60%)', 'hsl(280, 55%, 60%)', 'hsl(0, 60%, 60%)']) {
+			const { fill, text } = barColors(color);
+			expect(text).toBe('#ffffff');
+			expect(contrastRatio('#000000', fill)!).toBeLessThan(contrastRatio('#000000', hslHex(color))!);
+		}
+	});
+
+	it('gives black text on the yellow, amber and lime slots, fill unchanged', () => {
+		for (const color of ['hsl(60, 65%, 55%)', 'hsl(45, 75%, 60%)', 'hsl(90, 50%, 55%)']) {
+			expect(barColors(color)).toEqual({ fill: hslHex(color), text: '#000000' });
+		}
+	});
+
+	it('keeps the accent fallback, and any color it cannot parse, with the theme pair', () => {
+		expect(barColors('var(--primary)')).toEqual({ fill: 'var(--primary)', text: 'var(--primary-foreground)' });
+		expect(barColors('')).toEqual({ fill: '', text: 'var(--primary-foreground)' });
+	});
+});
+
+/** Independent hsl() -> hex for the assertions (CSS Color 4 formula). */
+function hslHex(color: string): string {
+	const [h, s, l] = color.match(/[\d.]+/g)!.map(Number);
+	const a = (s / 100) * Math.min(l / 100, 1 - l / 100);
+	const f = (n: number) => {
+		const k = (n + h / 30) % 12;
+		const v = l / 100 - a * Math.max(-1, Math.min(k - 3, 9 - k, 1));
+		return Math.round(v * 255).toString(16).padStart(2, '0');
+	};
+	return `#${f(0)}${f(8)}${f(4)}`;
+}

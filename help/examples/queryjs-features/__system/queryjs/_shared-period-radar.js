@@ -1,7 +1,7 @@
 // Shared radar chart + averages table for "periodic" journal notes
 // (month / quarter / year rolling up weekly / monthly / quarterly children).
 //
-// Called via: kb.view('_system/queryjs/_shared-period-radar', { ... })
+// Called via: kb.view('__system/queryjs/_shared-period-radar', { ... })
 //
 // Expected `input`:
 //   fields:       Array<{ key: string, label: string }>
@@ -36,7 +36,8 @@ if (!base) {
   return;
 }
 
-const notes = kb.pages(`#${tag}`)
+const notes = kb.pages(`"${current.file.folder}"`)
+  .whereTag(tag)
   .whereDate('created', base.startOf(periodType), base.endOf(periodType))
   .sort(p => p.created, 'asc')
   .array();

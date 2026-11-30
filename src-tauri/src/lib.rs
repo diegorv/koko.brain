@@ -1,6 +1,7 @@
 pub mod commands;
 pub mod db;
 pub mod error_monitoring;
+pub mod events;
 pub mod quick_capture;
 pub mod search;
 pub mod semantic;
@@ -10,21 +11,24 @@ pub mod vault;
 use std::str::FromStr;
 
 use tauri::menu::{AboutMetadata, MenuItemBuilder, SubmenuBuilder};
-use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{Emitter, ExitRequestApi, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_global_shortcut::{
     Builder as ShortcutBuilder, GlobalShortcutExt, Shortcut, ShortcutState,
 };
 
+use commands::app_exit::{exit_decision, ExitDecision, ExitFlushState, MAIN_WINDOW_LABEL};
+use events::{
+    APP_EXIT_REQUESTED_EVENT, MENU_SETTINGS_EVENT, QC_CAPTURE_DETECTED_EVENT, TAURI_DEBUG_LOG_EVENT,
+};
 use quick_capture::clipboard::SystemClipboard;
 use quick_capture::commands::{
     capture_clipboard_now_with, show_composer, COMPOSER_WINDOW_LABEL, LastCaptureSignature,
-    QC_CAPTURE_DETECTED_EVENT,
 };
 use quick_capture::shortcuts::{default_registry, ShortcutBinding, ShortcutId};
 use quick_capture::source::{
     frontmost_bundle_id, resolve_context_for_bundle, PrevFrontmostPid,
 };
-use utils::logger::init_logger;
+use utils::logger::{set_log_sink, DebugLogPayload};
 use vault::watcher::VaultWatcherState;
 use vault::VaultIndexState;
 use error_monitoring::SentryState;
@@ -149,10 +153,35 @@ fn build_composer_window(app: &tauri::AppHandle) -> tauri::Result<tauri::Webview
     Ok(composer_window)
 }
 
+/// Menu id of the app menu's Quit item.
+const QUIT_MENU_ID: &str = "quit";
+
+/// Holds back a programmatic exit (the Quit item, `app.exit`) until the main
+/// window's frontend has run `prepareForExit`; the frontend then invokes
+/// `confirm_exit`. See `commands::app_exit::exit_decision` for the exits that
+/// go on at once.
+fn on_exit_requested(app: &tauri::AppHandle, code: Option<i32>, api: &ExitRequestApi) {
+    let flushed = app.state::<ExitFlushState>().is_flushed();
+    let has_main_window = app.get_webview_window(MAIN_WINDOW_LABEL).is_some();
+    if exit_decision(code, flushed, has_main_window) == ExitDecision::AskFrontend {
+        api.prevent_exit();
+        let _ = app.emit_to(MAIN_WINDOW_LABEL, APP_EXIT_REQUESTED_EVENT, ());
+    }
+}
+
 fn build_menu(app: &tauri::App) -> tauri::Result<tauri::menu::Menu<tauri::DynRuntime>> {
     let settings_item = MenuItemBuilder::new("Settings...")
         .id("settings")
         .accelerator("CmdOrCtrl+,")
+        .build(app)?;
+
+    // Not the predefined `.quit()`: that one sends `terminate:`, which tao
+    // handles in `applicationWillTerminate` with no cancellable event, so the
+    // frontend's exit flush never ran. This item calls `app.exit`, which
+    // raises `RunEvent::ExitRequested` (see `on_exit_requested`).
+    let quit_item = MenuItemBuilder::new("Quit KokoBrain")
+        .id(QUIT_MENU_ID)
+        .accelerator("CmdOrCtrl+Q")
         .build(app)?;
 
     // Read the version from `app.package_info()` rather than
@@ -191,7 +220,7 @@ fn build_menu(app: &tauri::App) -> tauri::Result<tauri::menu::Menu<tauri::DynRun
         .hide_others()
         .show_all()
         .separator()
-        .quit()
+        .item(&quit_item)
         .build()?;
 
     let edit_menu = SubmenuBuilder::new(app, "Edit")
@@ -258,7 +287,17 @@ pub fn run() {
         .setup(move |app| {
             let menu = build_menu(app)?;
             app.set_menu(menu)?;
-            init_logger(app.handle());
+            let log_handle = app.handle().clone();
+            set_log_sink(Box::new(move |tag, message, ts_ms| {
+                let _ = log_handle.emit(
+                    TAURI_DEBUG_LOG_EVENT,
+                    DebugLogPayload {
+                        tag: tag.to_string(),
+                        message: message.to_string(),
+                        ts_ms,
+                    },
+                );
+            }));
             build_composer_window(app.handle())?;
             // Activate the global hotkeys only now that the composer window
             // exists, so the handler can always find it.
@@ -267,7 +306,9 @@ pub fn run() {
         })
         .on_menu_event(|app, event| {
             if event.id() == "settings" {
-                let _ = app.emit("menu:settings", ());
+                let _ = app.emit(MENU_SETTINGS_EVENT, ());
+            } else if event.id() == QUIT_MENU_ID {
+                app.exit(0);
             }
         })
         .plugin(tauri_plugin_opener::init())
@@ -284,6 +325,7 @@ pub fn run() {
         .manage(SentryState::default())
         .manage(PrevFrontmostPid::new())
         .manage(LastCaptureSignature::default())
+        .manage(ExitFlushState::default())
         .invoke_handler(tauri::generate_handler![
             commands::db::open_vault_db,
             commands::db::close_vault_db,
@@ -292,6 +334,12 @@ pub fn run() {
             commands::history::get_snapshot_content,
             commands::history::compute_diff,
             commands::history::cleanup_history,
+            commands::todoist::todoist_read_kv,
+            commands::todoist::todoist_read_links,
+            commands::todoist::todoist_read_sections,
+            commands::todoist::todoist_commit_state,
+            commands::todoist::todoist_append_log,
+            commands::todoist::todoist_read_log,
             commands::vault::scan_vault,
             commands::vault::scan_vault_v2,
             commands::vault::scan_vault_v2_cached,
@@ -306,20 +354,25 @@ pub fn run() {
             commands::vault::propagate_type_rename,
             commands::vault::get_all_tags_v2,
             commands::vault::get_all_tasks_v2,
-            commands::vault::get_tasks_in_section_v2,
             commands::vault::toggle_task_status,
+            commands::vault::write_task_lines,
+            commands::vault::write_task_text,
             commands::vault::remove_note_from_index,
             commands::vault::rename_note,
             commands::vault::get_all_property_records,
+            commands::vault::get_index_delta,
             commands::vault::create_note,
             commands::vault::create_folder,
-            vault::watcher::start_vault_watcher,
-            vault::watcher::stop_vault_watcher,
+            commands::vault::write_mod_data,
+            commands::vault::read_mod_data,
+            commands::watcher::start_vault_watcher,
+            commands::watcher::stop_vault_watcher,
             commands::files::read_files_batch,
             commands::search_index::build_search_index,
             commands::search_index::search_fts,
             commands::search_index::update_search_index_file,
             commands::search_index::remove_from_search_index,
+            commands::search_index::rename_in_search_index,
             commands::semantic::init_semantic_search,
             commands::semantic::is_semantic_model_available,
             commands::semantic::build_semantic_index,
@@ -334,6 +387,7 @@ pub fn run() {
             commands::semantic::download_reranker_model,
             commands::semantic::shutdown_semantic,
             commands::debug::set_tauri_debug_mode,
+            commands::debug::set_main_thread_heartbeat,
             commands::debug::get_process_memory,
             commands::sentry::configure_sentry,
             commands::fonts::list_system_fonts,
@@ -342,7 +396,15 @@ pub fn run() {
             quick_capture::commands::open_composer,
             quick_capture::commands::dismiss_composer,
             quick_capture::commands::submit_composer_capture,
+            quick_capture::commands::report_composer_capture_result,
+            quick_capture::commands::import_staged_shot,
+            commands::app_exit::confirm_exit,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            if let RunEvent::ExitRequested { code, api, .. } = event {
+                on_exit_requested(app, code, &api);
+            }
+        });
 }

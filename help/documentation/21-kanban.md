@@ -2,7 +2,7 @@
 
 Visualize and manage tasks as a drag-and-drop board with swimlane columns.
 
-**Create a board:** Command Palette (`Cmd+P`) → **"New Kanban Board"**
+**Create a board:** Command Palette (`Cmd+P`) → **"New kanban board"**
 
 ---
 
@@ -12,7 +12,7 @@ A Kanban board is a special file with the `.kanban` extension. When you open it,
 
 ## Creating a Board
 
-Open the Command Palette (`Cmd+P`) and run **"New Kanban Board"**. Kokobrain creates a `.kanban` file in your current folder with three default lanes: **To Do**, **In Progress**, and **Done**.
+Open the Command Palette (`Cmd+P`) and run **"New kanban board"**. Kokobrain creates a `.kanban` file at the vault root with three default lanes: **To Do**, **In Progress**, and **Done**. To create it in a folder, choose **New kanban board** from the folder's right-click menu in the Files navigator, or from the **+** in its header (which creates in the picked folder).
 
 ## View Modes
 
@@ -22,9 +22,9 @@ The board toolbar exposes three views of the same `.kanban` file. The selected v
 |------|------|---------------|
 | **Board** (default) | Grid | The classic swimlane board: one column per lane, drag-and-drop between lanes, lane settings, archive separator. |
 | **List** | List | A stacked-list view: each lane becomes a section with a card count and a vertical list of cards. Useful for narrow windows or screen readers. |
-| **Table** | Table | A flat table with columns for *Lane*, *Card*, *Tags*, *Date*, and *Status*. Best for scanning many cards at once or copy-pasting card text. |
+| **Table** | Table | A flat table with columns for *Lane*, *Card*, *Tags*, *Date*, and *Status*. Best for scanning many cards at once. A board with no cards shows a single "No cards" row. |
 
-List and Table are read-only with respect to layout (no drag-and-drop, no lane settings, no archive section), but you can still check / uncheck cards. Wikilinks remain clickable in List view; in Table view card text is shown as plain text. Switch back to **Board** to edit the structure.
+List and Table are read-only with respect to layout (no drag-and-drop, no lane settings, no archive section), but you can still check / uncheck cards with the check button ("Mark done" / "Mark open"). Card text reads the same as on the board, and wikilinks stay clickable in both views. In Table view the card's tags appear only in the *Tags* column, not in the card text. Switch back to **Board** to edit the structure.
 
 ## Board Anatomy
 
@@ -44,8 +44,8 @@ You can:
 - **Add a lane** — click the **Add Lane** button at the end of the lane row.
 - **Rename a lane** — double-click the lane title to edit it inline, or right-click the title and choose Rename.
 - **Reorder lanes** — drag a lane header (via the grip handle) to a new position.
-- **Delete a lane** — right-click the lane title and choose Delete Lane.
-- **Collapse a lane** — click the collapse icon in the lane header. Collapsed state is saved per board.
+- **Delete a lane** — right-click the lane title and choose Delete lane.
+- **Collapse a lane** — click the collapse icon in the lane header. A collapsed lane shrinks to a narrow rail with its card count and its title written vertically; click the expand icon to restore it. Renaming a collapsed lane expands it first. Collapsed state is saved per board.
 - **Resize a lane** — drag the resize handle on a lane's right edge (200-500 px). The width applies to all lanes and is saved per board.
 
 ### Cards
@@ -67,13 +67,13 @@ Each card is a Markdown task item inside a lane:
 - `- [x]` = checked (completed) card
 
 You can:
-- **Add a card** — type in the **Add a card...** input at the bottom of a lane and press `Enter` (or click the **+** button).
-- **Edit a card** — double-click the card text to edit inline.
+- **Add a card** — type in the **Add a card...** input pinned to the bottom of a lane and press `Enter` (or click the **+** button). The input is always visible, even when the lane scrolls. An empty lane says "No cards. Drag one here or add a card."
+- **Edit a card** — double-click the card text to edit inline. The editor grows with the text. `Enter` saves and `Escape` cancels; either one returns focus to the board, so the arrow keys keep working.
 - **Check/uncheck a card** — click the checkbox on the card.
-- **Move a card** — drag it to a different lane or position within the same lane.
+- **Move a card** — drag it to a different lane or position within the same lane. Or right-click the card, choose **Move to** and pick a lane: the card goes to the end of that lane. Move to works in every sort and filter state; drag works only in manual order with no filter (see [Sorting Cards](#sorting-cards)). Moving a card into a lane with auto-complete checks it.
 - **Delete a card** — right-click the card and choose Delete.
 - **Archive a card** — right-click the card and choose Archive. The card moves to the Archive section.
-- **Right-click a card** — opens a context menu with Edit, Archive, Card Color (submenu with color swatches), and Delete.
+- **Right-click a card** — opens a context menu with Edit, Archive, Move to (submenu listing the other lanes; disabled on a board with one lane), Card color (submenu with color swatches), Tag color (only on a card with tags) and Delete.
 
 ### Wikilink Autocomplete
 
@@ -91,7 +91,7 @@ You can also click a suggestion to insert it. While the dropdown is open, `Enter
 
 ### Linked File Preview
 
-When a card contains a `[[wikilink]]`, the linked file's content (without frontmatter) is loaded and displayed as a preview below the card text.
+When a card contains a `[[wikilink]]`, the linked file's content (without frontmatter) is loaded and displayed as a preview below the card text, cut to its first three lines.
 
 ### Keyboard Navigation
 
@@ -106,7 +106,7 @@ When a card contains a `[[wikilink]]`, the linked file's content (without frontm
 
 ### Archive
 
-Below the active board (separated by a `---` line in the file) lives the **Archive**. Completed or archived cards are stored here and hidden from the main board view. Expand the Archive column, then use the restore icon to send a card back to the first lane, or the trash icon to delete it permanently.
+Below the active board (separated by a `---` line in the file) lives the **Archive**. Completed or archived cards are stored here and hidden from the main board view. Expand the Archive column to see archived cards (shown without their `{date}` and `{color}` tokens, which stay in the file). Use the restore icon to send a card back to the first lane, and a `Restored to <lane>` message confirms where it went; use the trash icon to delete it permanently.
 
 ## Card Metadata
 
@@ -130,7 +130,7 @@ The card shows a color-coded date badge:
 | Blue | Due within 3 days |
 | Gray | Future date |
 
-Click the date badge to change or remove the date via a date picker.
+Click the date badge to change or remove the date via a date picker. A card without a date shows a calendar icon at the end of its text when you hover over or focus the card; click it to set a date.
 
 ### Card Colors
 
@@ -151,7 +151,9 @@ Add `#tags` anywhere in the card text:
 - [ ] Refactor auth module #backend #tech-debt
 ```
 
-Tags are displayed as colored chips on the card. Click a tag chip to open a color popover and pick a color for that tag; the choice is stored in `settings.tagColors` and applied to every card using the tag.
+Tags are displayed as colored chips on the card. Click a tag chip to filter the board to that tag (it puts `#tag` in the filter bar).
+
+To color a tag, right-click a card that carries it and open **Tag color**: each tag of the card has a row of swatches and, once colored, **Reset to default**. The choice is stored in `settings.tagColors` and applied to every card using the tag.
 
 ### Wikilinks
 
@@ -163,13 +165,19 @@ Each lane has additional configuration accessible by right-clicking the lane tit
 
 | Setting | Description |
 |---------|-------------|
-| **Set Card Limit (WIP limit)** | Caps the number of cards in the lane. Choose from the preset limits (3, 5, 10, or 15 cards) or **No limit**. When the limit is reached, the lane border and count badge turn red as a warning, but you can still add more cards. |
-| **Auto-Complete** | When a card is dragged into this lane, it is automatically marked as checked. Useful for "Done" lanes. |
-| **Archive Completed** | Archives all checked items in the lane at once. Only shown when the lane has at least one checked card. |
+| **Set card limit (WIP limit)** | Caps the number of cards in the lane. Choose from the preset limits (3, 5, 10, or 15 cards) or **No limit**. When the limit is reached, the lane border and count badge turn red as a warning, but you can still add more cards. |
+| **Enable auto-complete** | When a card is dragged into this lane, it is automatically marked as checked. Useful for "Done" lanes. |
+| **Archive completed** | Archives all checked items in the lane at once. Only shown when the lane has at least one checked card. |
 
 ## Filtering Cards
 
-Use the **filter bar** at the top of the board to search across all cards. The filter is case-insensitive and matches card text, tags, and wikilinks.
+Use the **filter bar** at the top of the board to search across all cards. The filter is case-insensitive and matches card text, tags, and wikilinks. Clicking a tag chip on a card fills it with that tag.
+
+To clear the filter, click the **X** at the end of the filter bar or press `Escape` in it. The filter also clears when you leave the board: switch to another tab, toggle source mode, or close it.
+
+The filter matches raw text, so `#design` also shows cards tagged `#design-system`.
+
+While a filter is on, each lane count reads "n of m": the cards shown out of the cards in the lane. A lane the filter empties says "No matching cards".
 
 ## Sorting Cards
 
@@ -181,6 +189,8 @@ Via the board toolbar, choose a sort mode per lane:
 | **Text A→Z / Z→A** | Alphabetical by card text |
 | **Date (oldest first / newest first)** | Sorts by the `{YYYY-MM-DD}` token |
 | **Unchecked first** | Incomplete cards float to the top |
+
+Card drag works only in manual order with no filter, since the shown order is then the stored one. While the board is sorted or filtered, a **Manual order paused** chip shows next to the sort control; to move a card to another lane meanwhile, right-click it and choose **Move to**.
 
 ## Board Settings Block
 
@@ -253,4 +263,4 @@ A complete `.kanban` file looks like this:
 ## Next Steps
 
 - [Tasks & Todoist](10-tasks-and-todoist.md) — Aggregate tasks from all notes into a filtered list
-- [Collection](12-collection.md) — Query and filter notes as a table view
+- [Views](12-views.md) — Query and filter notes as a table view

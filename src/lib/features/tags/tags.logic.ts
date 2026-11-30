@@ -1,142 +1,23 @@
 import type { TagEntry, TagTreeNode, TagSortMode } from './tags.types';
 
-const FRONTMATTER_REGEX = /^---\r?\n([\s\S]*?)\r?\n---/;
-const INLINE_TAG_REGEX = /(?:^|\s)#([\p{L}_][\p{L}\d_/-]*)/gmu;
-
-/**
- * Finds the index of a top-level YAML key, skipping lines inside multi-line quoted values.
- * Returns -1 if not found.
- */
-function findTopLevelKey(lines: string[], key: string): number {
-	const keyRe = new RegExp(`^${key}\\s*:`);
-	let inMultilineQuote = false;
-	let quoteChar = '';
-
-	for (let i = 0; i < lines.length; i++) {
-		const line = lines[i];
-
-		if (inMultilineQuote) {
-			if (line.trimEnd().endsWith(quoteChar)) {
-				inMultilineQuote = false;
-			}
-			continue;
-		}
-
-		if (keyRe.test(line)) return i;
-
-		// Check if this line's value opens an unclosed quote (multi-line string)
-		const valueMatch = line.match(/^\w[\w\s-]*:\s*(.*)/);
-		if (valueMatch) {
-			const value = valueMatch[1].trim();
-			if (value.length > 0 && (value[0] === '"' || value[0] === "'")) {
-				const q = value[0];
-				// Only unclosed if the quote isn't closed on the same line
-				if (!value.endsWith(q) || value.length === 1) {
-					inMultilineQuote = true;
-					quoteChar = q;
-				}
-			}
-		}
-	}
-
-	return -1;
-}
-
-export function extractFrontmatterTags(content: string): string[] {
-	const fmMatch = content.match(FRONTMATTER_REGEX);
-	if (!fmMatch) return [];
-
-	const yaml = fmMatch[1];
-	const lines = yaml.split(/\r?\n/);
-
-	const tagsLineIndex = findTopLevelKey(lines, 'tags');
-	if (tagsLineIndex === -1) return [];
-
-	const tagsLine = lines[tagsLineIndex];
-	const valueAfterColon = tagsLine.replace(/^tags\s*:\s*/, '').trim();
-
-	// Inline array: [foo, bar]
-	if (valueAfterColon.startsWith('[')) {
-		const inner = valueAfterColon.slice(1, valueAfterColon.lastIndexOf(']'));
-		return inner
-			.split(',')
-			.map((t) => t.trim().replace(/^["']|["']$/g, '').replace(/^#/, ''))
-			.filter(Boolean);
-	}
-
-	// Single value on same line
-	if (valueAfterColon) {
-		return [valueAfterColon.replace(/^["']|["']$/g, '').replace(/^#/, '')];
-	}
-
-	// Block array (lines starting with -)
-	const tags: string[] = [];
-	for (let i = tagsLineIndex + 1; i < lines.length; i++) {
-		const line = lines[i];
-		const itemMatch = line.match(/^\s*-\s+(.+)$/);
-		if (itemMatch) {
-			tags.push(itemMatch[1].trim().replace(/^["']|["']$/g, '').replace(/^#/, ''));
-		} else if (line.trim() === '') {
-			continue;
-		} else {
-			break;
-		}
-	}
-
-	return tags.filter(Boolean);
-}
-
-export function extractInlineTags(content: string): string[] {
-	// Remove frontmatter
-	let text = content.replace(FRONTMATTER_REGEX, '');
-
-	// Remove fenced code blocks
-	text = text.replace(/```[\s\S]*?```/g, '');
-
-	// Remove inline code
-	text = text.replace(/`[^`]+`/g, '');
-
-	// Remove HTML comments (tags inside <!-- --> should not be extracted)
-	text = text.replace(/<!--[\s\S]*?-->/g, '');
-
-	const tags: string[] = [];
-
-	for (const match of text.matchAll(INLINE_TAG_REGEX)) {
-		const tag = match[1].replace(/\/+$/, '');
-		if (tag) tags.push(tag);
-	}
-
-	return [...new Set(tags)];
-}
-
-export function extractAllTags(content: string): string[] {
-	const frontmatterTags = extractFrontmatterTags(content);
-	const inlineTags = extractInlineTags(content);
-	const all = [...frontmatterTags, ...inlineTags];
-
-	// Deduplicate case-insensitively, keep first occurrence
-	const seen = new Map<string, string>();
-	for (const tag of all) {
-		const lower = tag.toLowerCase();
-		if (!seen.has(lower)) {
-			seen.set(lower, tag);
-		}
-	}
-
-	return Array.from(seen.values());
-}
-
 export function buildTagTree(entries: TagEntry[]): TagTreeNode[] {
 	const root: TagTreeNode[] = [];
+	// Lowercased segment path -> node, so a lookup is O(1) instead of a scan of
+	// the level. Root keys contain no '/', child keys always do, so the two
+	// never collide (`/b` keys as '' then '/b', `b` as 'b').
+	const index = new Map<string, TagTreeNode>();
 
 	for (const entry of entries) {
 		const parts = entry.name.split('/');
 		let currentLevel = root;
 		let pathSoFar = '';
+		let key = '';
 
 		for (let i = 0; i < parts.length; i++) {
 			pathSoFar = pathSoFar ? `${pathSoFar}/${parts[i]}` : parts[i];
-			let node = currentLevel.find((n) => n.segment.toLowerCase() === parts[i].toLowerCase());
+			const lower = parts[i].toLowerCase();
+			key = i === 0 ? lower : `${key}/${lower}`;
+			let node = index.get(key);
 
 			if (!node) {
 				node = {
@@ -148,6 +29,7 @@ export function buildTagTree(entries: TagEntry[]): TagTreeNode[] {
 					children: [],
 				};
 				currentLevel.push(node);
+				index.set(key, node);
 			}
 
 			if (i === parts.length - 1) {
@@ -173,6 +55,42 @@ function computeTotalCounts(nodes: TagTreeNode[]): number {
 	return total;
 }
 
+/** Shape of a built tag tree, logged to tell the cost drivers of `buildTagTree` apart. */
+export interface TagTreeShape {
+	/** Number of root nodes (R). */
+	roots: number;
+	/** Number of parent-child pairs (P), i.e. non-root nodes. */
+	pairs: number;
+	/** Share (0-1) of the entries' segments that contain an uppercase letter. */
+	upperShare: number;
+}
+
+/** Counts roots, parent-child pairs and the uppercase segment share of a tag tree. */
+export function tagTreeShape(entries: TagEntry[], tree: TagTreeNode[]): TagTreeShape {
+	let nodes = 0;
+	const stack = [...tree];
+	while (stack.length > 0) {
+		const node = stack.pop()!;
+		nodes++;
+		for (const child of node.children) stack.push(child);
+	}
+
+	let segments = 0;
+	let upper = 0;
+	for (const entry of entries) {
+		for (const part of entry.name.split('/')) {
+			segments++;
+			if (part !== part.toLowerCase()) upper++;
+		}
+	}
+
+	return {
+		roots: tree.length,
+		pairs: nodes - tree.length,
+		upperShare: segments === 0 ? 0 : upper / segments,
+	};
+}
+
 /**
  * Recursively filters a tag tree, keeping only nodes whose own count exceeds
  * minCount or that have surviving children.
@@ -187,6 +105,54 @@ export function filterTagTree(nodes: TagTreeNode[], minCount: number): TagTreeNo
 		}
 	}
 	return result;
+}
+
+/** A tag tree narrowed by a filter query. */
+export interface TagQueryResult {
+	/** The matches, their ancestors and the subtrees of matching nodes. */
+	nodes: TagTreeNode[];
+	/** Full paths of the kept nodes that hold a match below them, to show expanded. */
+	forceOpen: Set<string>;
+}
+
+/**
+ * Narrows a tag tree to the nodes whose full path contains `query`, ignoring
+ * case and one leading `#`, plus their ancestors. A child's full path extends
+ * its parent's, so every descendant of a match matches too and a matching
+ * node keeps its whole subtree. An empty query returns `nodes` itself.
+ */
+export function filterTagTreeByQuery(nodes: TagTreeNode[], query: string): TagQueryResult {
+	const forceOpen = new Set<string>();
+	const needle = query.trim().replace(/^#/, '').toLowerCase();
+	if (needle === '') return { nodes, forceOpen };
+
+	function walk(level: TagTreeNode[]): TagTreeNode[] {
+		const result: TagTreeNode[] = [];
+		for (const node of level) {
+			const children = walk(node.children);
+			if (children.length === 0 && !node.fullPath.toLowerCase().includes(needle)) continue;
+			if (children.length > 0) forceOpen.add(node.fullPath);
+			const childTotal = children.reduce((sum, c) => sum + c.totalCount, 0);
+			result.push({ ...node, children, totalCount: node.count + childTotal });
+		}
+		return result;
+	}
+
+	return { nodes: walk(nodes), forceOpen };
+}
+
+/**
+ * Counts the nodes in a tag tree that stand for a tag of their own
+ * (`count > 0`). A pure container (`count === 0`, only a path prefix) is not
+ * counted; a rare parent kept to hold a popular child is, since it is a row.
+ */
+export function countVisibleTags(nodes: TagTreeNode[]): number {
+	let total = 0;
+	for (const node of nodes) {
+		if (node.count > 0) total++;
+		total += countVisibleTags(node.children);
+	}
+	return total;
 }
 
 export function sortTagTree(nodes: TagTreeNode[], mode: TagSortMode): TagTreeNode[] {

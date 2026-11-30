@@ -2,7 +2,9 @@
 
 %%
 COMO TESTAR:
-- Abra a vault "collection-examples/" junto com este arquivo para ter notas com frontmatter
+- Every block reads only notes in this folder and its subfolders (`` kb.pages(`"${kb.current().file.folder}"`) ``), so it lists the same notes whether this folder is its own vault or nested in a large one
+- Sections with tags or frontmatter (`#projeto`, `#type/project`, status) read the fake data notes in `data/` plus the test notes of this folder that carry tags, tasks or status (02, 03, 18, 19, 21, 24)
+- The counts below assume this folder holds only its own files: 39 notes (24 test notes + 15 in `data/`)
 - Cada bloco ```queryjs deve renderizar resultado inline quando cursor esta fora
 - Cursor DENTRO do bloco: mostra JavaScript raw
 - Cursor FORA do bloco: mostra output renderizado
@@ -12,12 +14,12 @@ COMO TESTAR:
 ## 1. Lista Simples de Todas as Notas
 
 ```queryjs
-kb.list(kb.pages().file.link)
+kb.list(kb.pages(`"${kb.current().file.folder}"`).file.link)
 ```
 
 %%
 ESPERADO:
-- Lista <ul> com links clicaveis para cada nota no vault
+- Lista <ul> com 39 links clicaveis: as 24 notas de teste e as 15 notas de data/
 - Links em cor de wikilink, com underline
 - Click no link abre a nota no editor
 - Proxy property access: .file.link mapeia automaticamente
@@ -26,39 +28,40 @@ ESPERADO:
 ## 2. Lista com Limite
 
 ```queryjs
-kb.list(kb.pages().limit(3).file.link)
+kb.list(kb.pages(`"${kb.current().file.folder}"`).limit(3).file.link)
 ```
 
 %%
 ESPERADO:
-- Apenas 3 primeiros links aparecem
+- Apenas 3 links aparecem: 01-inline-formatting, 02-headings, 03-lists (o indice e ordenado por caminho)
 - Verifica que .limit() funciona no DataArray
 %%
 
 ## 3. Filtro por Tag
 
 ```queryjs
-const pages = kb.pages("#projeto")
+const pages = kb.pages(`"${kb.current().file.folder}"`).whereTag('projeto')
 kb.header(3, `Projetos (${pages.length})`)
 kb.list(pages.file.link)
 ```
 
 %%
 ESPERADO:
-- Header h3 com contagem de notas com tag #projeto
+- Header h3 com contagem de notas com tag `#projeto`
 - Lista de links apenas das notas que tem tag "projeto" (frontmatter ou inline)
-- Se nenhuma nota tem essa tag, mostra "Projetos (0)" e lista vazia
+- "Projetos (2)": project-kokobrain e project-garden
 %%
 
 ## 4. Filtro por Pasta
 
 ```queryjs
-kb.list(kb.pages('"collection-examples"').file.link)
+kb.list(kb.pages(`"${kb.current().file.folder}/data"`).file.link)
 ```
 
 %%
 ESPERADO:
-- Apenas notas dentro da pasta collection-examples (ou subpastas)
+- Apenas as 15 notas da subpasta data/ desta pasta (bugs, task, projects, meetings, dailies)
+- Nenhuma nota de teste (01-24) aparece
 %%
 
 ## 5. Pagina Atual (kb.current)
@@ -84,7 +87,7 @@ ESPERADO:
 ## 6. Tabela com Headers e Rows
 
 ```queryjs
-const pages = kb.pages().limit(5)
+const pages = kb.pages(`"${kb.current().file.folder}"`).limit(5)
 kb.table(
     ["Nome", "Pasta", "Tags"],
     pages.map(p => [
@@ -99,14 +102,14 @@ kb.table(
 ESPERADO:
 - Tabela com 3 colunas: Nome, Pasta, Tags
 - Coluna "Nome" mostra links clicaveis (DVLink renderizado como <a>)
-- Coluna "Tags" mostra tags separadas por virgula
-- Maximo 5 linhas
+- Coluna "Tags" vazia em 4 linhas; 02-headings mostra "Sem" (a linha `#Sem espaco` vira tag inline)
+- Exatamente 5 linhas (01..05, as primeiras das 39 notas na ordem do indice, que e ordenado por caminho)
 %%
 
 ## 7. Propriedades do Frontmatter
 
 ```queryjs
-const pages = kb.pages()
+const pages = kb.pages(`"${kb.current().file.folder}"`)
     .where(p => p.status !== undefined)
 kb.table(
     ["Nota", "Status", "Priority"],
@@ -116,15 +119,21 @@ kb.table(
 
 %%
 ESPERADO:
-- Apenas notas que tem propriedade "status" no frontmatter
-- Coluna status mostra o valor (ex: "active", "done")
-- Coluna priority mostra o valor ou "—" se nao existe
+- Apenas notas que tem propriedade "status" no frontmatter: 8 linhas
+  - bug-login-timeout: active / high
+  - bug-css-overflow: completed / medium
+  - task-refactor-store: backlog / low
+  - project-kokobrain: active / 1
+  - project-garden: planning / 3
+  - 18-frontmatter: active / 3
+  - 19-meta-bind: todo / "—" (usa `prioridade`, nao `priority`)
+  - 21-combined-stress: active / "—"
 %%
 
 ## 8. DataArray Chaining (where + sort + limit)
 
 ```queryjs
-const result = kb.pages()
+const result = kb.pages(`"${kb.current().file.folder}"`)
     .where(p => p.file.tags.length > 0)
     .sort(p => p.file.basename)
     .limit(5)
@@ -139,6 +148,7 @@ ESPERADO:
 - Ordena por basename alfabeticamente
 - Pega apenas as 5 primeiras
 - Mostra como lista: "nome — tag1, tag2"
+- 02-headings — Sem; 18-frontmatter — teste, manual, markdown; 21-combined-stress — stress-test, combined; 24-queryjs-advanced — area/dev, team/engineering; bug-css-overflow — bug, frontend
 %%
 
 ## 9. Datas (DVDateTime)
@@ -201,7 +211,7 @@ ESPERADO:
 ## 11b. Tasks de Paginas (file.tasks)
 
 ```queryjs
-const pages = kb.pages()
+const pages = kb.pages(`"${kb.current().file.folder}"`)
     .where(p => p.file.tasks.length > 0)
 
 kb.header(3, `Notas com tasks (${pages.length})`)
@@ -213,16 +223,17 @@ for (const p of pages) {
 
 %%
 ESPERADO:
-- Header h3 com contagem de notas que possuem tasks
+- "Notas com tasks (4)": 03-lists (12 tasks), 21-combined-stress (2), project-kokobrain (6), project-garden (4)
 - Para cada nota: header h4 com link + lista de tasks com checkboxes
+- Tasks dentro de callouts (05-callouts, 21-combined-stress) nao contam
 - Tasks checked aparecem marcadas, unchecked aparecem desmarcadas
 - Notas sem tasks NAO aparecem
 %%
 
-## 11c. Tasks Pendentes de Todo o Vault
+## 11c. Tasks Pendentes desta Pasta
 
 ```queryjs
-const allTasks = kb.pages().file.tasks
+const allTasks = kb.pages(`"${kb.current().file.folder}"`).file.tasks
     .where(t => !t.completed)
 
 kb.header(3, `Pendentes (${allTasks.length})`)
@@ -231,15 +242,16 @@ kb.taskList(allTasks)
 
 %%
 ESPERADO:
-- Lista flat de TODAS as tasks nao completadas do vault
-- Header h3 com contagem total de pendentes
+- Lista flat de TODAS as tasks nao completadas desta pasta
+- "Pendentes (10)": 3 de 03-lists, 1 de 21-combined-stress, 3 de project-kokobrain, 3 de project-garden
+- Status estendidos ([/], [-], [?], [>], [!]) contam como completos
 - Nenhuma task marcada como completed deve aparecer
 %%
 
 ## 11d. Tasks por Projeto
 
 ```queryjs
-const projetos = kb.pages("#type/project")
+const projetos = kb.pages(`"${kb.current().file.folder}"`).whereTag('type/project')
     .where(p => p.file.tasks.length > 0)
 
 for (const p of projetos) {
@@ -252,15 +264,15 @@ for (const p of projetos) {
 
 %%
 ESPERADO:
-- Apenas notas com tag #type/project que possuem tasks
-- Cada projeto mostra header com link e contagem done/total
+- Apenas notas com tag `#type/project` que possuem tasks
+- Cada projeto mostra header com nome e contagem done/total: "project-garden (1/4)" e depois "project-kokobrain (3/6)" (ordem do indice)
 - Tasks renderizadas com checkboxes corretos
 %%
 
 ## 11e. Resumo de Tasks em Tabela
 
 ```queryjs
-const pages = kb.pages()
+const pages = kb.pages(`"${kb.current().file.folder}"`)
     .where(p => p.file.tasks.length > 0)
     .sort(p => p.file.tasks.filter(t => !t.completed).length, 'desc')
 
@@ -278,7 +290,9 @@ kb.table(
 ESPERADO:
 - Tabela com 4 colunas: Nota (link), Total, Feitas, Pendentes
 - Ordenada por pendentes decrescente (notas com mais pendentes primeiro)
-- Apenas notas que tem tasks
+- Apenas notas que tem tasks: 4 linhas
+  - 03-lists 12/9/3, project-garden 4/1/3, project-kokobrain 6/3/3 (empatadas, ordem do indice)
+  - 21-combined-stress 2/1/1 por ultimo
 %%
 
 ## 12. Paragrafos e Headers
@@ -348,7 +362,7 @@ ESPERADO:
 ## 16. GroupBy
 
 ```queryjs
-const grouped = kb.pages()
+const grouped = kb.pages(`"${kb.current().file.folder}"`)
     .where(p => p.status !== undefined)
     .groupBy(p => p.status)
 
@@ -360,8 +374,9 @@ for (const group of grouped) {
 
 %%
 ESPERADO:
-- Notas agrupadas por status
+- Notas agrupadas por status (ordem da primeira ocorrencia)
 - Cada grupo tem header h4 com nome do status e contagem
+- "Status: active (4)", "Status: todo (1)", "Status: completed (1)", "Status: planning (1)", "Status: backlog (1)"
 - Lista de links dentro de cada grupo
 - Proxy .file.link funciona em group.rows (que e DataArray)
 %%
@@ -423,7 +438,7 @@ ESPERADO:
 ## 20. Proxy Deep Access Complexo
 
 ```queryjs
-const pages = kb.pages()
+const pages = kb.pages(`"${kb.current().file.folder}"`)
 const basenames = pages.file.basename
 const tags = pages.file.tags
 
@@ -438,6 +453,7 @@ ESPERADO:
 - pages.file.tags → DataArray (flattenado, tags de todas as notas)
 - .distinct() remove duplicatas
 - .join() serializa como string separada por virgula
+- "Total de paginas: 39"; 19 tags distintas, na ordem da primeira ocorrencia no indice: "Sem, teste, manual, markdown, stress-test, combined, area/dev, team/engineering, bug, ..."
 %%
 
 ## 21. Inlinks e Outlinks
@@ -466,4 +482,6 @@ ESPERADO:
 - Mostra inlinks (notas que linkam para esta) como lista de links clicaveis
 - Mostra outlinks (notas que esta linka) como lista de links clicaveis
 - Se nenhum, mostra mensagem informativa
+- Inlinks: project-kokobrain (a nota em data/ tem um wikilink para esta)
+- Outlinks: "Este arquivo nao possui links para outras notas"
 %%

@@ -1,9 +1,27 @@
 <script lang="ts">
+	import { onMount } from 'svelte';
+	import { toast } from 'svelte-sonner';
+	import { Button } from '#lib/components/ui/button/index.js';
+	import { debug } from '#lib/utils/debug.js';
 	import { settingsStore } from '../settings.store.svelte';
 	import { applyActiveTheme } from '../theme.service';
-	import { DEFAULT_THEME_NAME, KOKOBRAIN_DEFAULT_THEME } from '../theme.logic';
+	import { DEFAULT_THEME_NAME, KOKOBRAIN_DEFAULT_THEME, isBuiltinTheme } from '../theme.logic';
+	import {
+		buildThemeFromPackage,
+		catalogEntryState,
+		installThemePackage,
+		isInstalledTheme,
+		sortCatalogEntries,
+		sortThemesForDisplay,
+		uninstallTheme,
+		updateThemePackage,
+		type CatalogEntry,
+		type ThemePackage,
+	} from '../theme-package.logic';
+	import { fetchThemeCatalog } from '../theme-catalog.service';
 	import type { Theme } from '../theme.types';
 	import ThemeEditor from './ThemeEditor.svelte';
+	import ThemePreview from './ThemePreview.svelte';
 	import CheckIcon from '@lucide/svelte/icons/check';
 	import XIcon from '@lucide/svelte/icons/x';
 	import PencilIcon from '@lucide/svelte/icons/pencil';
@@ -14,6 +32,58 @@
 	let editingTheme = $state.raw<Theme | null>(null);
 	let isNewTheme = $state(false);
 
+	/** Online catalog load state; fetched once each time the section opens. */
+	let catalogStatus = $state<'loading' | 'ready' | 'error'>('loading');
+	/** Entries of the last catalog load that passed validation, sorted by name. */
+	let catalogEntries = $state.raw<CatalogEntry[]>([]);
+	/** Built theme of every catalog package, for the mini previews. */
+	const catalogPreviews = $derived(
+		new Map(catalogEntries.flatMap((e) => (e.kind === 'package' ? [[e.pkg.id, buildThemeFromPackage(e.pkg)] as const] : []))),
+	);
+
+	async function loadCatalog() {
+		catalogStatus = 'loading';
+		try {
+			catalogEntries = sortCatalogEntries(await fetchThemeCatalog());
+			catalogStatus = 'ready';
+		} catch (err) {
+			debug('THEME-CATALOG', 'Failed to load the theme catalog:', err);
+			catalogStatus = 'error';
+			toast.error(`Could not load the theme catalog: ${err instanceof Error ? err.message : String(err)}`);
+		}
+	}
+
+	onMount(() => {
+		void loadCatalog();
+	});
+
+	function installTheme(pkg: ThemePackage) {
+		const result = installThemePackage(settingsStore.appearance, pkg);
+		if (!result.ok) {
+			toast.error(result.error);
+			return;
+		}
+		settingsStore.updateAppearance(result.appearance);
+		toast.success(`Installed "${pkg.name}"`);
+	}
+
+	function updateTheme(pkg: ThemePackage) {
+		const result = updateThemePackage(settingsStore.appearance, pkg);
+		if (!result.ok) {
+			toast.error(result.error);
+			return;
+		}
+		settingsStore.updateAppearance(result.appearance);
+		applyActiveTheme();
+		toast.success(`Updated "${pkg.name}" to ${pkg.version}`);
+	}
+
+	function handleUninstall(name: string, event: MouseEvent) {
+		event.stopPropagation();
+		settingsStore.updateAppearance(uninstallTheme(settingsStore.appearance, name));
+		applyActiveTheme();
+	}
+
 	function selectTheme(name: string) {
 		settingsStore.updateAppearance({ activeTheme: name });
 		applyActiveTheme();
@@ -21,7 +91,7 @@
 
 	function deleteTheme(name: string, event: MouseEvent) {
 		event.stopPropagation();
-		if (name === DEFAULT_THEME_NAME) return;
+		if (isBuiltinTheme(name)) return;
 
 		const themes = settingsStore.appearance.themes.filter((t) => t.name !== name);
 		const activeTheme = settingsStore.appearance.activeTheme === name
@@ -74,30 +144,30 @@
 	}
 </script>
 
-{#if editorOpen && editingTheme}
-	<ThemeEditor
-		theme={editingTheme}
-		isNew={isNewTheme}
-		existingNames={settingsStore.appearance.themes
-			.filter((t) => isNewTheme || t.name !== editingTheme?.name)
-			.map((t) => t.name)}
-		onSave={handleEditorSave}
-		onCancel={handleEditorCancel}
-	/>
-{:else}
-	<div class="flex flex-col gap-2">
-		<h2 class="mb-4 text-lg font-semibold">Appearance</h2>
+<!-- The title stays while the theme editor replaces the list below it. -->
+<div class="flex flex-col gap-2">
+	<h2 class="mb-4 text-lg font-semibold">Appearance</h2>
 
+	{#if editorOpen && editingTheme}
+		<ThemeEditor
+			theme={editingTheme}
+			isNew={isNewTheme}
+			existingNames={settingsStore.appearance.themes
+				.filter((t) => isNewTheme || t.name !== editingTheme?.name)
+				.map((t) => t.name)}
+			onSave={handleEditorSave}
+			onCancel={handleEditorCancel}
+		/>
+	{:else}
 		<p class="mb-4 text-sm text-muted-foreground">
 			Select a color theme, or create your own with the theme editor.
 		</p>
 
 		<div class="flex flex-col gap-3">
-			{#each settingsStore.appearance.themes as theme}
+			{#each sortThemesForDisplay(settingsStore.appearance.themes) as theme}
 				{@const isActive = theme.name === settingsStore.appearance.activeTheme}
-				{@const isDefault = theme.name === DEFAULT_THEME_NAME}
-				{@const ui = theme.colors.ui}
-				{@const syntax = theme.colors.syntax}
+				{@const isBuiltin = isBuiltinTheme(theme.name)}
+				{@const isInstalled = isInstalledTheme(settingsStore.appearance, theme.name)}
 				<!-- svelte-ignore a11y_no_static_element_interactions -->
 				<div
 					class="group flex items-center gap-4 rounded-lg px-4 py-3 text-left transition-colors bg-setting-item-bg hover:bg-settings-hover-bg cursor-pointer {isActive ? 'ring-2 ring-primary' : ''}"
@@ -106,87 +176,131 @@
 					tabindex="0"
 					onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') selectTheme(theme.name); }}
 				>
-					<!-- Mini app preview -->
-					<div
-						class="w-36 h-20 rounded-md overflow-hidden border border-border shrink-0 flex flex-col"
-						style="background-color: {ui.background}"
-					>
-						<!-- Tab bar -->
-						<div class="flex items-center gap-1 px-1.5" style="background-color: {ui.tabBar}; height: 14px;">
-							<span class="rounded-t-sm px-1" style="background-color: {ui.card}; font-size: 5px; color: {ui.foreground}; line-height: 10px;">file.md</span>
-							<span class="rounded-t-sm px-1 opacity-50" style="font-size: 5px; color: {ui.foreground}; line-height: 10px;">other.md</span>
-						</div>
-						<!-- Content area -->
-						<div class="flex flex-1 min-h-0">
-							<!-- Sidebar -->
-							<div class="flex flex-col gap-0.5 px-1 py-1" style="width: 36px; background-color: {ui.background}; border-right: 1px solid {ui.divider};">
-								<span style="height: 3px; width: 70%; border-radius: 1px; background-color: {ui.foreground}; opacity: 0.4;"></span>
-								<span style="height: 3px; width: 55%; border-radius: 1px; background-color: {ui.foreground}; opacity: 0.3;"></span>
-								<span style="height: 3px; width: 80%; border-radius: 1px; background-color: {ui.primary}; opacity: 0.6;"></span>
-								<span style="height: 3px; width: 50%; border-radius: 1px; background-color: {ui.foreground}; opacity: 0.3;"></span>
-							</div>
-							<!-- Editor -->
-							<div class="flex flex-col gap-1 px-2 py-1.5 flex-1 min-w-0" style="background-color: {ui.card};">
-								<span style="height: 4px; width: 60%; border-radius: 1px; background-color: {syntax.heading1};"></span>
-								<span style="height: 3px; width: 85%; border-radius: 1px; background-color: {ui.foreground}; opacity: 0.3;"></span>
-								<span style="height: 3px; width: 70%; border-radius: 1px; background-color: {ui.foreground}; opacity: 0.25;"></span>
-								<span style="height: 4px; width: 45%; border-radius: 1px; background-color: {syntax.heading2};"></span>
-								<span style="height: 3px; width: 75%; border-radius: 1px; background-color: {ui.foreground}; opacity: 0.3;"></span>
-							</div>
-						</div>
-					</div>
+					<ThemePreview colors={theme.colors} />
 
 					<!-- Theme name + status -->
 					<div class="flex flex-1 flex-col gap-1.5">
-						<span class="text-sm font-medium text-settings-text">{theme.name}</span>
+						<span class="text-row font-medium text-settings-text">{theme.name}</span>
 						{#if isActive}
-							<span class="text-xs text-primary">Active</span>
+							<span class="text-meta text-primary">Active</span>
 						{/if}
 					</div>
 
-					<!-- Action buttons (visible on hover) -->
-					<div class="flex shrink-0 items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100">
-						{#if !isDefault}
-							<button
-								class="flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-settings-text"
+					<!-- Action buttons (visible on hover or keyboard focus) -->
+					<div class="flex shrink-0 items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
+						{#if !isBuiltin && !isInstalled}
+							<Button
+								variant="ghost"
+								size="icon-sm"
+								class="text-muted-foreground"
 								onclick={(e) => handleEdit(theme, e)}
 								title="Edit theme"
+								aria-label="Edit theme"
 							>
 								<PencilIcon class="size-3.5" />
-							</button>
+							</Button>
 						{/if}
-						<button
-							class="flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-settings-text"
+						<Button
+							variant="ghost"
+							size="icon-sm"
+							class="text-muted-foreground"
 							onclick={(e) => handleDuplicate(theme, e)}
 							title="Duplicate theme"
+							aria-label="Duplicate theme"
 						>
 							<CopyIcon class="size-3.5" />
-						</button>
+						</Button>
 					</div>
 
 					{#if isActive}
 						<CheckIcon class="size-5 text-primary shrink-0" />
 					{/if}
-					{#if !isDefault}
-						<button
-							class="size-6 flex items-center justify-center rounded-md text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition-colors shrink-0"
+					{#if isInstalled}
+						<Button
+							variant="ghost"
+							size="icon-sm"
+							class="text-muted-foreground hover:bg-destructive/10 hover:text-destructive dark:hover:bg-destructive/10"
+							onclick={(e) => handleUninstall(theme.name, e)}
+							title="Uninstall theme"
+							aria-label="Uninstall theme"
+						>
+							<XIcon class="size-3.5" />
+						</Button>
+					{:else if !isBuiltin}
+						<Button
+							variant="ghost"
+							size="icon-sm"
+							class="text-muted-foreground hover:bg-destructive/10 hover:text-destructive dark:hover:bg-destructive/10"
 							onclick={(e) => deleteTheme(theme.name, e)}
 							title="Delete theme"
+							aria-label="Delete theme"
 						>
-							<XIcon class="size-4" />
-						</button>
+							<XIcon class="size-3.5" />
+						</Button>
 					{/if}
 				</div>
 			{/each}
 		</div>
 
 		<!-- Create new theme button -->
-		<button
-			class="mt-2 flex items-center justify-center gap-2 rounded-lg border border-dashed border-border px-4 py-3 text-sm text-muted-foreground transition-colors hover:border-primary hover:text-settings-text"
-			onclick={handleCreateNew}
-		>
+		<Button variant="outline" class="mt-2 w-full border-dashed" onclick={handleCreateNew}>
 			<PlusIcon class="size-4" />
-			Create New Theme
-		</button>
-	</div>
-{/if}
+			Create new theme
+		</Button>
+
+		<!-- Online catalog (diegorv/koko.brain-themes) -->
+		<section class="mt-8 flex flex-col gap-3" data-testid="theme-catalog">
+			<h3 class="section-label">Theme catalog</h3>
+			<p class="text-meta text-muted-foreground">
+				Themes published online. An installed theme works offline; duplicate it to customize it.
+			</p>
+
+			{#if catalogStatus === 'loading'}
+				<p class="text-meta text-muted-foreground">Loading the theme catalog...</p>
+			{:else if catalogStatus === 'error'}
+				<div class="flex items-center gap-3 rounded-lg px-4 py-3 bg-setting-item-bg" data-testid="theme-catalog-error">
+					<span class="flex-1 text-meta text-destructive">
+						Could not load the theme catalog. Your installed and built-in themes still work.
+					</span>
+					<Button variant="outline" size="sm" onclick={() => loadCatalog()}>
+						Retry
+					</Button>
+				</div>
+			{:else}
+				{#each catalogEntries as entry (entry.kind === 'package' ? entry.pkg.id : entry.info.id)}
+					{@const info = entry.kind === 'package' ? entry.pkg : entry.info}
+					{@const entryState = catalogEntryState(entry, settingsStore.appearance)}
+					{@const preview = catalogPreviews.get(info.id)}
+					<div class="flex items-center gap-4 rounded-lg px-4 py-3 bg-setting-item-bg" data-testid="catalog-entry">
+						{#if preview}
+							<ThemePreview colors={preview.colors} />
+						{:else}
+							<div class="w-36 h-20 rounded-md border border-dashed border-border shrink-0"></div>
+						{/if}
+						<div class="flex flex-1 flex-col gap-0.5">
+							<span class="text-row font-medium text-settings-text">{info.name}</span>
+							<span class="text-meta text-muted-foreground">
+								{#if info.author}by {info.author} · {/if}v{info.version}
+							</span>
+						</div>
+						{#if entryState === 'install' && entry.kind === 'package'}
+							<Button size="sm" onclick={() => installTheme(entry.pkg)}>
+								Install
+							</Button>
+						{:else if entryState === 'update' && entry.kind === 'package'}
+							<Button size="sm" onclick={() => updateTheme(entry.pkg)}>
+								Update to {entry.pkg.version}
+							</Button>
+						{:else if entryState === 'installed'}
+							<span class="text-meta text-primary">Installed</span>
+						{:else}
+							<span class="text-meta text-muted-foreground">Requires a newer KokoBrain</span>
+						{/if}
+					</div>
+				{:else}
+					<p class="text-meta text-muted-foreground">The theme catalog is empty.</p>
+				{/each}
+			{/if}
+		</section>
+	{/if}
+</div>

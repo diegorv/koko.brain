@@ -33,12 +33,13 @@ tags:
 
 ### Wellness
 ```queryjs
-kb.view("_system/queryjs/weekly-wellness-chart")
+// Not scoped to this note's folder: reads this week's daily notes, which Periodic Notes files in other folders.
+kb.view("__system/queryjs/weekly-wellness-chart")
 ```
 
 ### Habits
 ```queryjs
-kb.view("_system/queryjs/weekly-habits-chart")
+kb.view("__system/queryjs/weekly-habits-chart")
 ```
 
 ## Life Check-in

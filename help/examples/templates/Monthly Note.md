@@ -41,12 +41,13 @@ tags:
 
 ### Satisfaction
 ```queryjs
-kb.view("_system/queryjs/monthly-satisfaction-chart")
+// Not scoped to this note's folder: reads this month's weekly notes, which Periodic Notes files in other folders.
+kb.view("__system/queryjs/monthly-satisfaction-chart")
 ```
 
 ### Practices
 ```queryjs
-kb.view("_system/queryjs/monthly-practices-chart")
+kb.view("__system/queryjs/monthly-practices-chart")
 ```
 
 ## Life Check-in

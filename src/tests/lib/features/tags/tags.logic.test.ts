@@ -1,189 +1,12 @@
 import { describe, it, expect } from 'vitest';
 import {
-	extractFrontmatterTags,
-	extractInlineTags,
-	extractAllTags,
 	buildTagTree,
 	sortTagTree,
 	filterTagTree,
+	filterTagTreeByQuery,
+	countVisibleTags,
+	tagTreeShape,
 } from '#lib/features/tags/tags.logic.js';
-
-describe('extractFrontmatterTags', () => {
-	it('extracts tags from inline array format', () => {
-		const content = '---\ntags: [javascript, web-dev, svelte]\n---\nContent here';
-		expect(extractFrontmatterTags(content)).toEqual(['javascript', 'web-dev', 'svelte']);
-	});
-
-	it('extracts tags from block array format', () => {
-		const content = '---\ntags:\n  - javascript\n  - web-dev\n---\nContent here';
-		expect(extractFrontmatterTags(content)).toEqual(['javascript', 'web-dev']);
-	});
-
-	it('extracts tags from block array without indentation', () => {
-		const content = '---\ntags:\n- javascript\n- web-dev\n---\nContent here';
-		expect(extractFrontmatterTags(content)).toEqual(['javascript', 'web-dev']);
-	});
-
-	it('extracts single tag value', () => {
-		const content = '---\ntags: javascript\n---\nContent here';
-		expect(extractFrontmatterTags(content)).toEqual(['javascript']);
-	});
-
-	it('handles quoted tag values in array', () => {
-		const content = '---\ntags: ["javascript", \'web-dev\']\n---\nContent';
-		expect(extractFrontmatterTags(content)).toEqual(['javascript', 'web-dev']);
-	});
-
-	it('strips # prefix from frontmatter tags', () => {
-		const content = '---\ntags: [#javascript, #web-dev]\n---\nContent';
-		expect(extractFrontmatterTags(content)).toEqual(['javascript', 'web-dev']);
-	});
-
-	it('returns empty array when no frontmatter', () => {
-		expect(extractFrontmatterTags('Just plain content')).toEqual([]);
-	});
-
-	it('returns empty array when no tags field', () => {
-		const content = '---\ntitle: My Note\n---\nContent';
-		expect(extractFrontmatterTags(content)).toEqual([]);
-	});
-
-	it('returns empty array for empty content', () => {
-		expect(extractFrontmatterTags('')).toEqual([]);
-	});
-
-	it('handles nested tags in frontmatter', () => {
-		const content = '---\ntags: [project/work, type/journal]\n---\n';
-		expect(extractFrontmatterTags(content)).toEqual(['project/work', 'type/journal']);
-	});
-
-	it('handles tags field with other frontmatter fields', () => {
-		const content = '---\ntitle: My Note\ntags: [foo, bar]\ndate: 2024-01-01\n---\nContent';
-		expect(extractFrontmatterTags(content)).toEqual(['foo', 'bar']);
-	});
-
-	it('does not match tags: inside a multi-line quoted string', () => {
-		// A multi-line double-quoted value where "tags:" appears at column 0 on a continuation line
-		const content = '---\ndescription: "some text\ntags: fake"\ndate: 2024-01-01\n---\nContent';
-		// "tags: fake"" is inside the quoted string for description, NOT a real tags key
-		// Should return empty, not ['fake"']
-		expect(extractFrontmatterTags(content)).toEqual([]);
-	});
-
-	it('handles single quoted tag value', () => {
-		const content = '---\ntags: "my-tag"\n---\nContent';
-		expect(extractFrontmatterTags(content)).toEqual(['my-tag']);
-	});
-});
-
-describe('extractInlineTags', () => {
-	it('extracts simple inline tags', () => {
-		const content = 'This has #javascript and #svelte tags';
-		expect(extractInlineTags(content)).toEqual(['javascript', 'svelte']);
-	});
-
-	it('extracts tags at the start of a line', () => {
-		const content = '#javascript is great';
-		expect(extractInlineTags(content)).toEqual(['javascript']);
-	});
-
-	it('extracts nested tags with slashes', () => {
-		const content = 'Tagged with #project/work and #type/journal/daily';
-		expect(extractInlineTags(content)).toEqual(['project/work', 'type/journal/daily']);
-	});
-
-	it('ignores tags in fenced code blocks', () => {
-		const content = '```\n#not-a-tag\n```\n#real-tag here';
-		expect(extractInlineTags(content)).toEqual(['real-tag']);
-	});
-
-	it('ignores tags in inline code', () => {
-		const content = 'Use `#not-a-tag` but #real-tag is valid';
-		expect(extractInlineTags(content)).toEqual(['real-tag']);
-	});
-
-	it('ignores frontmatter content for inline extraction', () => {
-		const content = '---\ntags: [should-not-match]\n---\n#real-tag here';
-		expect(extractInlineTags(content)).toEqual(['real-tag']);
-	});
-
-	it('deduplicates tags', () => {
-		const content = '#javascript is great #javascript is everywhere';
-		expect(extractInlineTags(content)).toEqual(['javascript']);
-	});
-
-	it('returns empty array for content without tags', () => {
-		expect(extractInlineTags('No tags here')).toEqual([]);
-	});
-
-	it('returns empty array for empty content', () => {
-		expect(extractInlineTags('')).toEqual([]);
-	});
-
-	it('does not match headings as tags', () => {
-		const content = '# Heading\n## Second heading\nReal #tag here';
-		expect(extractInlineTags(content)).toEqual(['tag']);
-	});
-
-	it('handles tags with hyphens and underscores', () => {
-		const content = '#web-dev and #my_project are valid';
-		expect(extractInlineTags(content)).toEqual(['web-dev', 'my_project']);
-	});
-
-	it('strips trailing slashes from tags', () => {
-		const content = 'A tag with trailing slash #project/';
-		expect(extractInlineTags(content)).toEqual(['project']);
-	});
-
-	it('extracts tags on multiple lines', () => {
-		const content = 'Line one #tag1\nLine two #tag2\nLine three #tag3';
-		expect(extractInlineTags(content)).toEqual(['tag1', 'tag2', 'tag3']);
-	});
-
-	it('does not match hash followed by numbers only', () => {
-		const content = 'Issue #123 is not a tag but #valid is';
-		const tags = extractInlineTags(content);
-		expect(tags).toContain('valid');
-		expect(tags).not.toContain('123');
-	});
-
-	it('ignores tags inside HTML comments', () => {
-		const content = '<!-- #draft #wip -->\nReal #published tag here';
-		expect(extractInlineTags(content)).toEqual(['published']);
-	});
-
-	it('ignores tags inside multi-line HTML comments', () => {
-		const content = '<!--\n#hidden-tag\n#another-hidden\n-->\n#visible here';
-		expect(extractInlineTags(content)).toEqual(['visible']);
-	});
-});
-
-describe('extractAllTags', () => {
-	it('combines frontmatter and inline tags', () => {
-		const content = '---\ntags: [frontmatter-tag]\n---\n#inline-tag here';
-		const tags = extractAllTags(content);
-		expect(tags).toContain('frontmatter-tag');
-		expect(tags).toContain('inline-tag');
-	});
-
-	it('deduplicates across frontmatter and inline', () => {
-		const content = '---\ntags: [javascript]\n---\n#javascript is here';
-		const tags = extractAllTags(content);
-		expect(tags).toHaveLength(1);
-		expect(tags).toContain('javascript');
-	});
-
-	it('deduplicates case-insensitively keeping first occurrence', () => {
-		const content = '---\ntags: [JavaScript]\n---\n#javascript is here';
-		const tags = extractAllTags(content);
-		expect(tags).toHaveLength(1);
-		expect(tags[0]).toBe('JavaScript');
-	});
-
-	it('handles content with no tags', () => {
-		expect(extractAllTags('Just plain text')).toEqual([]);
-	});
-});
 
 describe('buildTagTree', () => {
 	it('builds a flat list for simple tags', () => {
@@ -261,6 +84,107 @@ describe('buildTagTree', () => {
 		const tree = buildTagTree(entries);
 		expect(tree[0].count).toBe(0);
 		expect(tree[0].totalCount).toBe(2);
+	});
+
+	it('merges segments case-insensitively under the first-seen casing', () => {
+		const tree = buildTagTree([
+			{ name: 'Work/a', count: 1, filePaths: ['/a.md'] },
+			{ name: 'work/B', count: 2, filePaths: ['/b.md'] },
+		]);
+
+		expect(tree).toHaveLength(1);
+		expect(tree[0].segment).toBe('Work');
+		expect(tree[0].fullPath).toBe('Work');
+		expect(tree[0].totalCount).toBe(3);
+		expect(tree[0].children.map((c) => [c.segment, c.fullPath])).toEqual([
+			['a', 'Work/a'],
+			// fullPath is built from the entry's own spelling, not the merged parent's.
+			['B', 'work/B'],
+		]);
+	});
+
+	it('keeps first-seen insertion order at every level', () => {
+		const tree = buildTagTree([
+			{ name: 'zeta', count: 1, filePaths: [] },
+			{ name: 'alpha/y', count: 1, filePaths: [] },
+			{ name: 'mid', count: 1, filePaths: [] },
+			{ name: 'alpha/x', count: 1, filePaths: [] },
+			{ name: 'ALPHA', count: 4, filePaths: [] },
+		]);
+
+		expect(tree.map((n) => n.segment)).toEqual(['zeta', 'alpha', 'mid']);
+		expect(tree[1].children.map((n) => n.segment)).toEqual(['y', 'x']);
+		expect(tree[1].count).toBe(4);
+	});
+
+	it('keeps a leading-slash tag separate from the bare tag', () => {
+		const tree = buildTagTree([
+			{ name: '/b', count: 1, filePaths: ['/x.md'] },
+			{ name: 'b', count: 2, filePaths: ['/y.md'] },
+		]);
+
+		expect(tree.map((n) => [n.segment, n.fullPath, n.count])).toEqual([
+			['', '', 0],
+			['b', 'b', 2],
+		]);
+		expect(tree[0].children.map((n) => [n.segment, n.fullPath, n.count])).toEqual([['b', 'b', 1]]);
+	});
+
+	it('keeps an empty middle segment as its own node', () => {
+		const tree = buildTagTree([
+			{ name: 'a//c', count: 1, filePaths: ['/x.md'] },
+			{ name: 'a/c', count: 2, filePaths: ['/y.md'] },
+		]);
+
+		expect(tree).toHaveLength(1);
+		const a = tree[0];
+		expect(a.children.map((n) => [n.segment, n.fullPath])).toEqual([
+			['', 'a/'],
+			['c', 'a/c'],
+		]);
+		expect(a.children[0].children.map((n) => [n.segment, n.fullPath, n.count])).toEqual([
+			['c', 'a//c', 1],
+		]);
+		expect(a.totalCount).toBe(3);
+	});
+
+	it('builds 6,040 flat mixed-case tags in under 200 ms', () => {
+		// Flat mixed-case tags are the quadratic worst case for a per-level
+		// linear scan; 6,040 matches the owner's vault.
+		const entries = Array.from({ length: 6040 }, (_, i) => ({
+			name: i % 2 === 0 ? `Topic${i}` : `topic-Mixed${i}`,
+			count: 1,
+			filePaths: [],
+		}));
+
+		const start = performance.now();
+		const tree = buildTagTree(entries);
+		const elapsed = performance.now() - start;
+
+		expect(tree).toHaveLength(6040);
+		expect(elapsed).toBeLessThan(200);
+	});
+});
+
+describe('tagTreeShape', () => {
+	it('counts roots, parent-child pairs and the uppercase segment share', () => {
+		const entries = [
+			{ name: 'Work/a', count: 1, filePaths: [] },
+			{ name: 'work/b/C', count: 1, filePaths: [] },
+			{ name: 'solo', count: 1, filePaths: [] },
+		];
+
+		const shape = tagTreeShape(entries, buildTagTree(entries));
+
+		// Roots: Work, solo. Pairs: Work>a, Work>b, b>C.
+		expect(shape.roots).toBe(2);
+		expect(shape.pairs).toBe(3);
+		// Segments: Work, a, work, b, C, solo -> 2 of 6 carry an uppercase letter.
+		expect(shape.upperShare).toBeCloseTo(2 / 6);
+	});
+
+	it('returns zeros for an empty tree', () => {
+		expect(tagTreeShape([], [])).toEqual({ roots: 0, pairs: 0, upperShare: 0 });
 	});
 });
 
@@ -398,5 +322,81 @@ describe('filterTagTree', () => {
 		expect(result[0].children).toHaveLength(1);
 		// totalCount should be own count (2) + surviving child work (5) = 7, not original 10
 		expect(result[0].totalCount).toBe(7);
+	});
+});
+
+describe('countVisibleTags', () => {
+	function makeNode(segment: string, count: number, children: any[] = []): any {
+		return { segment, fullPath: segment, count, totalCount: count, filePaths: [], children };
+	}
+
+	it('returns 0 for an empty tree', () => {
+		expect(countVisibleTags([])).toBe(0);
+	});
+
+	it('does not count a pure container', () => {
+		const tree = [makeNode('project', 0, [makeNode('work', 12), makeNode('home', 15)])];
+		expect(countVisibleTags(tree)).toBe(2);
+	});
+
+	it('counts a rare parent kept for a popular child', () => {
+		const tree = filterTagTree([makeNode('project', 3, [makeNode('work', 12), makeNode('old', 1)])], 10);
+		expect(countVisibleTags(tree)).toBe(2);
+	});
+});
+
+describe('filterTagTreeByQuery', () => {
+	function entry(name: string, count: number) {
+		return { name, count, filePaths: [] };
+	}
+
+	/** Full paths of every node in a tree, depth first. */
+	function paths(nodes: ReturnType<typeof buildTagTree>): string[] {
+		return nodes.flatMap((n) => [n.fullPath, ...paths(n.children)]);
+	}
+
+	const tree = buildTagTree([entry('work/projects', 4), entry('projects', 2), entry('home', 7)]);
+
+	it('keeps substring matches on the full path and their ancestors, forcing the ancestors open', () => {
+		const result = filterTagTreeByQuery(tree, 'pro');
+		expect(paths(result.nodes)).toEqual(['work', 'work/projects', 'projects']);
+		expect([...result.forceOpen]).toEqual(['work']);
+	});
+
+	it('matches case-insensitively and strips a leading #', () => {
+		const result = filterTagTreeByQuery(tree, '#Work');
+		expect(paths(result.nodes)).toEqual(['work', 'work/projects']);
+	});
+
+	it('keeps the whole subtree of a matching parent', () => {
+		const nested = buildTagTree([entry('area/home/garden', 1), entry('area/home/kitchen', 2), entry('area/work', 3)]);
+		const result = filterTagTreeByQuery(nested, 'home');
+		expect(paths(result.nodes)).toEqual(['area', 'area/home', 'area/home/garden', 'area/home/kitchen']);
+		expect(result.nodes[0].children[0]).toEqual(nested[0].children[0]);
+		expect(result.forceOpen).toEqual(new Set(['area', 'area/home']));
+	});
+
+	it('recomputes an ancestor\'s totalCount from the kept children', () => {
+		const counted = buildTagTree([entry('work', 1), entry('work/projects', 4), entry('work/admin', 9)]);
+		const result = filterTagTreeByQuery(counted, 'proj');
+		expect(result.nodes[0].totalCount).toBe(5);
+	});
+
+	it('returns the tree unchanged and nothing to force open for an empty or whitespace query', () => {
+		for (const query of ['', '   ', '#']) {
+			const result = filterTagTreeByQuery(tree, query);
+			expect(result.nodes).toBe(tree);
+			expect(result.forceOpen.size).toBe(0);
+		}
+	});
+
+	it('returns an empty tree when nothing matches', () => {
+		const result = filterTagTreeByQuery(tree, 'zzz');
+		expect(result.nodes).toEqual([]);
+		expect(result.forceOpen.size).toBe(0);
+	});
+
+	it('returns an empty tree for an empty input', () => {
+		expect(filterTagTreeByQuery([], 'pro').nodes).toEqual([]);
 	});
 });

@@ -17,10 +17,11 @@ Canvas is great for:
 
 ## Creating a Canvas
 
-There are two ways to create a new canvas:
+There are three ways to create a new canvas:
 
-1. **Right-click** in the file explorer and select "New Canvas".
-2. **Command Palette** (`Cmd+P`) -- Search for "New Canvas".
+1. **Right-click** a folder in the Files navigator and select "New canvas".
+2. The **+** in the Files navigator header, then "New canvas": creates it in the picked folder.
+3. **Command Palette** (`Cmd+P`) -- Search for "New canvas". The palette creates it at the vault root.
 
 This creates a new `.canvas` file and opens it in the canvas editor.
 
@@ -131,5 +132,5 @@ Each node has a position (`x`, `y`), dimensions (`width`, `height`), and type-sp
 
 ## Next Steps
 
-- [Collection](12-collection.md) -- Query your notes as a database
+- [Views](12-views.md) -- Query your notes as a database
 - [Graph View](14-graph-view.md) -- Visualize your notes as an interactive knowledge graph

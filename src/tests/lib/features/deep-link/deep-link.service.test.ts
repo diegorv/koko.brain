@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { setupLocalStorage, clearLocalStorage } from '../../../fixtures/localStorage.fixture';
 
 setupLocalStorage();
@@ -19,6 +19,15 @@ vi.mock('@tauri-apps/plugin-fs', () => ({
 	mkdir: vi.fn(),
 }));
 
+vi.mock('@tauri-apps/api/core', () => ({
+	invoke: vi.fn(),
+}));
+
+vi.mock('@tauri-apps/plugin-dialog', () => ({
+	open: vi.fn(),
+	ask: vi.fn(() => Promise.resolve(false)),
+}));
+
 vi.mock('svelte-sonner', () => ({
 	toast: { error: vi.fn(), success: vi.fn(), warning: vi.fn() },
 }));
@@ -31,6 +40,13 @@ vi.mock('#lib/utils/debug.js', () => ({
 vi.mock('#lib/core/editor/editor.service.js', () => ({
 	openFileInEditor: vi.fn(() => Promise.resolve()),
 	syncExternalContentToEditor: vi.fn(),
+	// The dirty-tab pre-save path is covered by deep-link-dirty-buffer.test.ts.
+	saveFileByPath: vi.fn(() => Promise.resolve(true)),
+	// switchVault saves dirty tabs first; the real save path is covered by
+	// vault.service.switch-save.test.ts.
+	saveAllDirtyTabs: vi.fn(() => Promise.resolve([])),
+	// registerAppPorts wires the queryjs tab-close port through it.
+	registerTabCloseListener: vi.fn(() => () => {}),
 }));
 
 vi.mock('#lib/core/note-creator/note-creator.service.js', () => ({
@@ -46,11 +62,12 @@ vi.mock('#lib/plugins/periodic-notes/periodic-notes.service.js', () => ({
 // buildPeriodicNotePath (which always yields a `<...>.md` path) is used directly.
 
 vi.mock('#lib/core/filesystem/fs.service.js', () => ({
-	refreshTree: vi.fn(() => Promise.resolve()),
+	addToTree: vi.fn(),
 }));
 
 vi.mock('#lib/core/editor/editor.hooks.js', () => ({
 	markRecentSave: vi.fn(),
+	notifyNoteCreated: vi.fn(),
 	notifyAfterSave: vi.fn(),
 }));
 
@@ -67,16 +84,19 @@ import { readText } from '@tauri-apps/plugin-clipboard-manager';
 import { exists, readTextFile, writeTextFile, mkdir } from '@tauri-apps/plugin-fs';
 import { processTemplate } from '#lib/utils/template.js';
 import { error } from '#lib/utils/debug.js';
-import { openFileInEditor } from '#lib/core/editor/editor.service.js';
+import { ask } from '@tauri-apps/plugin-dialog';
+import { invoke } from '@tauri-apps/api/core';
+import { openFileInEditor, saveAllDirtyTabs } from '#lib/core/editor/editor.service.js';
 import { openOrCreateNote } from '#lib/core/note-creator/note-creator.service.js';
 import { openOrCreateDailyNote } from '#lib/plugins/periodic-notes/periodic-notes.service.js';
-import { refreshTree } from '#lib/core/filesystem/fs.service.js';
+import { addToTree } from '#lib/core/filesystem/fs.service.js';
 import { markRecentSave } from '#lib/core/editor/editor.hooks.js';
 import { vaultStore } from '#lib/core/vault/vault.store.svelte.js';
 import { settingsStore } from '#lib/core/settings/settings.store.svelte.js';
 import { searchStore } from '#lib/features/search/search.store.svelte.js';
 import { deepLinkStore } from '#lib/features/deep-link/deep-link.store.svelte.js';
 import { drainEventCalendarWrites } from '#lib/features/event-calendar/event-calendar.service.js';
+import { registerAppPorts, unregisterAppPorts } from '#lib/app/boot.js';
 import {
 	handleDeepLinkUrl,
 	resolveVaultPath,
@@ -86,12 +106,18 @@ import {
 	executePendingAction,
 	resetDeepLink,
 	registerDeepLinkListener,
+	registerDeepLinkAction,
 } from '#lib/features/deep-link/deep-link.service.js';
 import { onOpenUrl, getCurrent } from '@tauri-apps/plugin-deep-link';
 import type { DeepLinkAction } from '#lib/features/deep-link/deep-link.types.js';
 
+// The app shell registers the calendar write barrier switchVault drains, and
+// the daily and capture handlers (app/deep-link-actions.ts).
+registerAppPorts();
+
 describe('deep-link.service', () => {
 	beforeEach(() => {
+		settingsStore.setSettings({ ...settingsStore.settings, explicitOrganization: false });
 		vi.clearAllMocks();
 		// clearAllMocks wipes call history but NOT mockResolvedValue
 		// implementations, so reset exists() to a clean default — otherwise a
@@ -214,6 +240,19 @@ describe('deep-link.service', () => {
 			expect(vaultStore.path).toBe('/Users/me/VaultA');
 		});
 
+		it('drops the pending action when the switch is cancelled at the discard prompt', async () => {
+			vaultStore.open('/Users/me/VaultA');
+			vaultStore.open('/Users/me/VaultB');
+			vi.mocked(saveAllDirtyTabs).mockResolvedValueOnce(['/Users/me/VaultB/note.md']);
+			vi.mocked(ask).mockResolvedValueOnce(false);
+
+			await resolveAndDispatch({ type: 'new', vault: 'VaultA', name: 'x' });
+
+			expect(ask).toHaveBeenCalledTimes(1);
+			expect(vaultStore.path).toBe('/Users/me/VaultB');
+			expect(deepLinkStore.hasPending).toBe(false);
+		});
+
 		it('shows toast when vault name not found', async () => {
 			const action: DeepLinkAction = {
 				type: 'open',
@@ -287,60 +326,9 @@ describe('deep-link.service', () => {
 					'/Users/me/TestVault/test.md',
 					'Silent content',
 				);
-				expect(vi.mocked(refreshTree)).toHaveBeenCalled();
+				expect(vi.mocked(addToTree)).toHaveBeenCalledWith('/Users/me/TestVault/test.md');
 				expect(vi.mocked(openOrCreateNote)).not.toHaveBeenCalled();
 				expect(vi.mocked(openFileInEditor)).not.toHaveBeenCalled();
-			});
-
-			it('logs and toasts a failed background tree refresh instead of swallowing it', async () => {
-				vi.mocked(refreshTree).mockRejectedValueOnce(new Error('tree refresh failed'));
-				const action: DeepLinkAction = {
-					type: 'new',
-					vault: 'V',
-					name: 'test.md',
-					content: 'Silent content',
-					silent: true,
-				};
-
-				// executeAction returns without awaiting refreshTree (fire-and-forget);
-				// the rejection is handled on a later microtask.
-				await executeAction(action, vaultPath);
-
-				await vi.waitFor(() =>
-					expect(vi.mocked(error)).toHaveBeenCalledWith(
-						'DEEP_LINK',
-						'Failed to refresh tree after deep-link write:',
-						expect.any(Error),
-					),
-				);
-				// The note WAS written — only the tree refresh failed, and the user
-				// must hear about it (the new note is missing from the explorer).
-				expect(vi.mocked(toast.error)).toHaveBeenCalledWith(
-					'Note was written, but the file tree failed to refresh.',
-				);
-			});
-
-			it('logs and toasts a failed tree refresh after a capture write', async () => {
-				vi.mocked(refreshTree).mockRejectedValueOnce(new Error('tree refresh failed'));
-				const action: DeepLinkAction = {
-					type: 'capture',
-					vault: 'V',
-					kind: 'note',
-					text: 'My captured text',
-				};
-
-				await executeAction(action, vaultPath);
-
-				await vi.waitFor(() =>
-					expect(vi.mocked(error)).toHaveBeenCalledWith(
-						'DEEP_LINK',
-						'Failed to refresh tree after deep-link write:',
-						expect.any(Error),
-					),
-				);
-				expect(vi.mocked(toast.error)).toHaveBeenCalledWith(
-					'Note was written, but the file tree failed to refresh.',
-				);
 			});
 
 			it('appends content to existing file', async () => {
@@ -573,6 +561,61 @@ describe('deep-link.service', () => {
 					'From clipboard\nOld content',
 				);
 			});
+
+			describe('while Explicit organization is on', () => {
+				beforeEach(() => {
+					settingsStore.setSettings({ ...settingsStore.settings, explicitOrganization: true });
+				});
+
+				afterEach(() => {
+					settingsStore.setSettings({ ...settingsStore.settings, explicitOrganization: false });
+				});
+
+				it('marks a silently created note unorganized', async () => {
+					await executeAction({ type: 'new', vault: 'V', name: 'test.md', content: 'Silent content', silent: true }, vaultPath);
+
+					expect(vi.mocked(writeTextFile)).toHaveBeenCalledWith(
+						'/Users/me/TestVault/test.md',
+						'---\n_organized: false\n---\nSilent content',
+					);
+				});
+
+				it('marks a note created through openOrCreateNote unorganized', async () => {
+					await executeAction({ type: 'new', vault: 'V', name: 'test.md', content: '---\ntitle: x\n---\nHello' }, vaultPath);
+
+					const { buildContent, inlineTemplate } = vi.mocked(openOrCreateNote).mock.calls[0][0];
+					const written = buildContent!(inlineTemplate!);
+					expect(written).toBe('---\n_organized: false\ntitle: x\n---\nHello');
+					expect(written.match(/^_organized:/gm)).toHaveLength(1);
+				});
+
+				it('marks a note that append creates because the file is missing', async () => {
+					await executeAction({ type: 'new', vault: 'V', name: 'test.md', content: 'First line', append: true, silent: true }, vaultPath);
+
+					expect(vi.mocked(writeTextFile)).toHaveBeenCalledWith(
+						'/Users/me/TestVault/test.md',
+						'---\n_organized: false\n---\nFirst line',
+					);
+				});
+
+				it('writes a non-Markdown file as given, silently', async () => {
+					await executeAction({ type: 'new', vault: 'V', name: 'board.canvas', content: '{"nodes":[]}', silent: true }, vaultPath);
+
+					expect(vi.mocked(writeTextFile)).toHaveBeenCalledWith('/Users/me/TestVault/board.canvas', '{"nodes":[]}');
+				});
+
+				it('passes no buildContent for a non-Markdown file through openOrCreateNote', async () => {
+					await executeAction({ type: 'new', vault: 'V', name: 'board.canvas', content: '{"nodes":[]}' }, vaultPath);
+
+					expect(vi.mocked(openOrCreateNote).mock.calls[0][0].buildContent).toBeUndefined();
+				});
+
+				it('writes overwrite content as given', async () => {
+					await executeAction({ type: 'new', vault: 'V', name: 'test.md', content: 'Replaced', overwrite: true, silent: true }, vaultPath);
+
+					expect(vi.mocked(writeTextFile)).toHaveBeenCalledWith('/Users/me/TestVault/test.md', 'Replaced');
+				});
+			});
 		});
 
 		// ── resolveContent ─────────────────────────────────────────────
@@ -614,11 +657,16 @@ describe('deep-link.service', () => {
 		});
 
 		describe('search', () => {
-			it('sets search query and opens search panel', async () => {
-				const action: DeepLinkAction = { type: 'search', vault: 'V', query: 'hello world' };
-				await executeAction(action, vaultPath);
-				expect(searchStore.query).toBe('hello world');
-				expect(searchStore.isOpen).toBe(true);
+			it('opens rail Search with the query', async () => {
+				settingsStore.updateLayout({ railItem: 'inbox' });
+				try {
+					const action: DeepLinkAction = { type: 'search', vault: 'V', query: 'tag:work' };
+					await executeAction(action, vaultPath);
+					expect(searchStore.query).toBe('tag:work');
+					expect(settingsStore.layout.railItem).toBe('search');
+				} finally {
+					settingsStore.updateLayout({ railItem: 'today' });
+				}
 			});
 		});
 
@@ -647,9 +695,8 @@ describe('deep-link.service', () => {
 					'Today journal\nClipped text',
 				);
 				// File already existed (the append branch is guarded by exists), so
-				// tree structure is unchanged and refreshTree must NOT be called —
-				// it would trigger a full scan_vault for nothing.
-				expect(vi.mocked(refreshTree)).not.toHaveBeenCalled();
+				// the tree gains nothing.
+				expect(vi.mocked(addToTree)).not.toHaveBeenCalled();
 			});
 
 			it('prepends content to existing daily note', async () => {
@@ -739,7 +786,8 @@ describe('deep-link.service', () => {
 						expect.stringMatching(/capture-note-.*\.md$/),
 						'My captured text',
 					);
-					expect(vi.mocked(refreshTree)).toHaveBeenCalled();
+					const written = vi.mocked(writeTextFile).mock.calls.at(-1)![0];
+					expect(vi.mocked(addToTree)).toHaveBeenCalledWith(written);
 				});
 
 				it('appends a numeric suffix when the target path already exists', async () => {
@@ -1161,7 +1209,71 @@ describe('deep-link.service', () => {
 						expect.stringMatching(/\.md$/),
 						'![shot.png](file:///Users/me/Desktop/shot.png)',
 					);
-					expect(vi.mocked(refreshTree)).toHaveBeenCalled();
+					expect(vi.mocked(addToTree)).toHaveBeenCalledWith(vi.mocked(writeTextFile).mock.calls.at(-1)![0]);
+				});
+
+				it('moves a staged shot into the capture folder and embeds it by vault-relative path', async () => {
+					vi.mocked(invoke).mockImplementation(async (_cmd, args) =>
+						`${(args as { destDir: string }).destDir}/qc-shot-20261102T100000000001.png`,
+					);
+					const action: DeepLinkAction = {
+						type: 'capture',
+						vault: 'V',
+						kind: 'shot',
+						path: '/var/folders/xy/T/qc-shot-20261102T100000000001.png',
+						mime: 'image/png',
+						staged: true,
+					};
+					await executeAction(action, vaultPath);
+
+					const [captureFolder] = vi.mocked(mkdir).mock.calls[0];
+					expect(vi.mocked(invoke)).toHaveBeenCalledWith('import_staged_shot', {
+						source: '/var/folders/xy/T/qc-shot-20261102T100000000001.png',
+						destDir: captureFolder,
+						vaultPath,
+					});
+					const relFolder = (captureFolder as string).slice(vaultPath.length + 1);
+					const [notePath, content] = vi.mocked(writeTextFile).mock.calls[0];
+					expect(notePath).toMatch(/\.md$/);
+					expect(content).toBe(`![[${relFolder}/qc-shot-20261102T100000000001.png]]`);
+					expect(content).not.toContain('file://');
+					// The copy runs before the note is written.
+					expect(vi.mocked(invoke).mock.invocationCallOrder[0]).toBeLessThan(
+						vi.mocked(writeTextFile).mock.invocationCallOrder[0],
+					);
+				});
+
+				it('writes no note and shows an error when the staged shot copy fails', async () => {
+					vi.mocked(invoke).mockRejectedValueOnce('destination is outside the vault');
+					const action: DeepLinkAction = {
+						type: 'capture',
+						vault: 'V',
+						kind: 'shot',
+						path: '/var/folders/xy/T/qc-shot-x.png',
+						staged: true,
+					};
+					await executeAction(action, vaultPath);
+
+					expect(vi.mocked(writeTextFile)).not.toHaveBeenCalled();
+					expect(vi.mocked(toast.error)).toHaveBeenCalledWith(
+						expect.stringContaining('capture'),
+					);
+				});
+
+				it('keeps a file:// link and copies nothing for an unstaged shot', async () => {
+					const action: DeepLinkAction = {
+						type: 'capture',
+						vault: 'V',
+						kind: 'shot',
+						path: '/Users/me/Pictures/mine.png',
+					};
+					await executeAction(action, vaultPath);
+
+					expect(vi.mocked(invoke)).not.toHaveBeenCalled();
+					expect(vi.mocked(writeTextFile)).toHaveBeenCalledWith(
+						expect.stringMatching(/\.md$/),
+						'![mine.png](file:///Users/me/Pictures/mine.png)',
+					);
 				});
 
 				it('writes a file:// link for kind=file using originalName as the label', async () => {
@@ -1253,8 +1365,8 @@ describe('deep-link.service', () => {
 					expect(vi.mocked(markRecentSave)).toHaveBeenCalledWith(
 						'/Users/me/TestVault/append.md',
 					);
-					// File pre-existed → tree unchanged → no scan_vault.
-					expect(vi.mocked(refreshTree)).not.toHaveBeenCalled();
+					// File pre-existed: the tree gains nothing.
+					expect(vi.mocked(addToTree)).not.toHaveBeenCalled();
 				});
 			});
 		});
@@ -1374,6 +1486,58 @@ describe('deep-link.service', () => {
 			await vi.waitFor(() => expect(writeTextFile).toHaveBeenCalledTimes(2));
 			expect(disk).toContain('first');
 			expect(disk).toContain('second');
+		});
+	});
+
+	// ── registered actions ──────────────────────────────────────────
+
+	describe('registered actions', () => {
+		// The app's handlers come back for the tests after these.
+		afterEach(() => {
+			unregisterAppPorts();
+			registerAppPorts();
+		});
+
+		it('a daily or capture action with no registered handler logs and toasts the failure', async () => {
+			unregisterAppPorts();
+
+			await executeAction({ type: 'daily', vault: 'V' }, '/vault');
+			await executeAction({ type: 'capture', vault: 'V', kind: 'note', text: 'x' }, '/vault');
+
+			expect(vi.mocked(openOrCreateDailyNote)).not.toHaveBeenCalled();
+			expect(vi.mocked(writeTextFile)).not.toHaveBeenCalled();
+			expect(vi.mocked(toast.error)).toHaveBeenCalledWith('Failed to execute deep link action: daily');
+			expect(vi.mocked(toast.error)).toHaveBeenCalledWith('Failed to execute deep link action: capture');
+		});
+
+		it('runs the registered handler with the action and the vault path', async () => {
+			const handled: unknown[] = [];
+			const unregister = registerDeepLinkAction('daily', async (action, vaultPath) => {
+				handled.push([action.type, vaultPath]);
+			});
+
+			await executeAction({ type: 'daily', vault: 'V' }, '/vault');
+			unregister();
+			await executeAction({ type: 'daily', vault: 'V' }, '/vault');
+
+			expect(handled).toEqual([['daily', '/vault']]);
+			expect(vi.mocked(openOrCreateDailyNote)).not.toHaveBeenCalled();
+			expect(vi.mocked(toast.error)).toHaveBeenCalledWith('Failed to execute deep link action: daily');
+		});
+
+		it('returns true when the action ran and false when it failed', async () => {
+			const unregister = registerDeepLinkAction('capture', async () => {
+				throw new Error('write failed');
+			});
+
+			const failed = await executeAction({ type: 'capture', vault: 'V', kind: 'note', text: 'x' }, '/vault');
+			unregister();
+			registerDeepLinkAction('capture', async () => {});
+			const succeeded = await executeAction({ type: 'capture', vault: 'V', kind: 'note', text: 'x' }, '/vault');
+
+			expect(failed).toBe(false);
+			expect(succeeded).toBe(true);
+			expect(vi.mocked(toast.error)).toHaveBeenCalledWith('Failed to execute deep link action: capture');
 		});
 	});
 });

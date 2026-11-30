@@ -1,8 +1,17 @@
 import { describe, it, expect } from 'vitest';
-import { evaluateExpression, type EvalContext } from '#lib/features/collection/expression/evaluator.js';
-import type { NoteRecord } from '#lib/features/collection/collection.types.js';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { evaluateExpression, PLAIN_FUNCTIONS, validateExpression, type EvalContext } from '#lib/features/collection/expression/evaluator.js';
+import type { PropertyIndexRecord } from '#lib/features/collection/collection.types.js';
+import type { DisplayHTML } from '#lib/features/collection/expression/expression.types.js';
+import { BUILTIN_THEMES } from '#lib/core/settings/theme.logic.js';
+import type { Theme } from '#lib/core/settings/theme.types.js';
+import { COLOR_PRESET_BG, COLOR_PRESET_TEXT } from '#lib/utils/color-presets.js';
+import { contrastRatio, flatten, mixColors, tint } from '#lib/utils/color.js';
+import { runtimeTimeZoneSwitchWorks, withTimeZone } from '../../../../fixtures/timezone.fixture';
+import { HARD_PALETTE_THEMES } from '../../../../fixtures/hard-palette-themes.fixture';
 
-function makeRecord(overrides: Partial<NoteRecord> = {}): NoteRecord {
+function makeRecord(overrides: Partial<PropertyIndexRecord> = {}): PropertyIndexRecord {
 	return {
 		path: '/vault/test.md',
 		name: 'test.md',
@@ -20,7 +29,7 @@ function makeRecord(overrides: Partial<NoteRecord> = {}): NoteRecord {
 function makeCtx(
 	props: Record<string, unknown> = {},
 	formulas: Record<string, string> = {},
-	recordOverrides: Partial<NoteRecord> = {},
+	recordOverrides: Partial<PropertyIndexRecord> = {},
 ): EvalContext {
 	const properties = new Map(Object.entries(props));
 	return {
@@ -494,6 +503,40 @@ describe('evaluate', () => {
 			expect(evaluateExpression("file.inFolder('/other')", ctx)).toBe(false);
 		});
 
+		describe('file.inFolder() with a vault path', () => {
+			const noteIn = (folder: string): EvalContext => ({
+				...makeCtx({}, {}, { folder, path: `${folder}/n.md` }),
+				vaultPath: '/v',
+			});
+
+			it('resolves a vault-relative folder against the vault path, subfolders included', () => {
+				const ctx = noteIn('/v/work/topics/AWS');
+				expect(evaluateExpression('file.inFolder("work/topics/AWS")', ctx)).toBe(true);
+				expect(evaluateExpression('file.inFolder("work")', ctx)).toBe(true);
+				expect(evaluateExpression('file.inFolder("work/topics/GCP")', ctx)).toBe(false);
+			});
+
+			it('does not match a sibling folder that shares the prefix', () => {
+				expect(evaluateExpression('file.inFolder("/v/work")', noteIn('/v/workshop'))).toBe(false);
+				expect(evaluateExpression('file.inFolder("work")', noteIn('/v/workshop'))).toBe(false);
+				expect(evaluateExpression('file.inFolder("/v/work")', noteIn('/v/work'))).toBe(true);
+			});
+
+			it('ignores a trailing slash and letter case', () => {
+				const ctx = noteIn('/v/Work/Topics');
+				expect(evaluateExpression('file.inFolder("work/topics/")', ctx)).toBe(true);
+				expect(evaluateExpression('file.inFolder("WORK")', ctx)).toBe(true);
+				expect(evaluateExpression('file.inFolder("/V/work/")', ctx)).toBe(true);
+			});
+
+			it('matches nothing for a relative folder when there is no vault path', () => {
+				const ctx = makeCtx({}, {}, { folder: '/v/work', path: '/v/work/n.md' });
+				expect(() => evaluateExpression('file.inFolder("work")', ctx)).not.toThrow();
+				expect(evaluateExpression('file.inFolder("work")', ctx)).toBe(false);
+				expect(evaluateExpression('file.inFolder("/v/work")', ctx)).toBe(true);
+			});
+		});
+
 		it('evaluates file.hasProperty()', () => {
 			const ctx = makeCtx({ status: 'active' });
 			expect(evaluateExpression("file.hasProperty('status')", ctx)).toBe(true);
@@ -650,5 +693,258 @@ describe('evaluate', () => {
 			// The top-level "meta" key resolves to the object
 			expect(evaluateExpression('meta', ctx)).toEqual({ title: 'hello' });
 		});
+	});
+});
+
+/**
+ * Asserts the date "is" semantics of `file.mtime` / `file.ctime` against a
+ * `YYYY-MM-DD` string in the zone the caller runs it under. Record times are
+ * built with the local constructor here, so they land on the local day.
+ */
+function expectDayEqualityForFileDates(): void {
+	const matching = [new Date(2026, 10, 3, 0, 30).getTime(), new Date(2026, 10, 3, 23, 30).getTime()];
+	const other = [new Date(2026, 10, 2, 23, 30).getTime(), new Date(2026, 10, 4, 0, 30).getTime()];
+	for (const field of ['mtime', 'ctime'] as const) {
+		for (const time of matching) {
+			const ctx = makeCtx({}, {}, { [field]: time });
+			expect(evaluateExpression(`file.${field} == '2026-11-03'`, ctx), `${field} ${new Date(time).toString()}`).toBe(true);
+			expect(evaluateExpression(`'2026-11-03' == file.${field}`, ctx)).toBe(true);
+			expect(evaluateExpression(`file.${field} != '2026-11-03'`, ctx)).toBe(false);
+		}
+		for (const time of other) {
+			const ctx = makeCtx({}, {}, { [field]: time });
+			expect(evaluateExpression(`file.${field} == '2026-11-03'`, ctx), `${field} ${new Date(time).toString()}`).toBe(false);
+			expect(evaluateExpression(`file.${field} != '2026-11-03'`, ctx)).toBe(true);
+		}
+	}
+}
+
+describe('date "is" on file.mtime / file.ctime', () => {
+	it('matches every time on the local calendar day and no other day', () => {
+		expectDayEqualityForFileDates();
+	});
+
+	it('never matches and never throws for an empty or non-date string', () => {
+		const ctx = makeCtx({}, {}, { mtime: new Date(2026, 10, 3, 12).getTime(), ctime: new Date(2026, 10, 3, 12).getTime() });
+		for (const expr of ["file.mtime == ''", "file.mtime == 'abc'", "file.ctime == ''", "file.ctime == 'abc'"]) {
+			expect(() => evaluateExpression(expr, ctx)).not.toThrow();
+			expect(evaluateExpression(expr, ctx)).toBe(false);
+		}
+	});
+
+	it('keeps exact-millisecond equality for Date vs Date', () => {
+		const time = new Date(2026, 10, 3, 10, 0).getTime();
+		const ctx = makeCtx({}, {}, { mtime: time, ctime: time + 1 });
+		expect(evaluateExpression('file.mtime == file.ctime', ctx)).toBe(false);
+	});
+
+	it('keeps string equality for a frontmatter date property', () => {
+		expect(evaluateExpression("due == '2026-11-03'", makeCtx({ due: '2026-11-03' }))).toBe(true);
+		expect(evaluateExpression("due == '2026-11-03'", makeCtx({ due: '2026-11-04' }))).toBe(false);
+	});
+});
+
+describe.runIf(runtimeTimeZoneSwitchWorks())('date "is" on file dates across time zones', () => {
+	for (const tz of ['America/Sao_Paulo', 'Asia/Tokyo']) {
+		it(`matches the local calendar day in ${tz}`, () => {
+			withTimeZone(tz, () => expectDayEqualityForFileDates());
+		});
+	}
+});
+
+/** The toolbar's before / on or before / after / on or after operators */
+const DATE_OPERATORS = ['<', '<=', '>', '>='] as const;
+
+/** @returns the operators for which `<left> <op> <right>` is true */
+function matchingOperators(left: string, right: string, ctx: EvalContext): string[] {
+	return DATE_OPERATORS.filter((op) => evaluateExpression(`${left} ${op} ${right}`, ctx) === true);
+}
+
+describe('comparisons against a date-only date() literal', () => {
+	it('compares file.mtime by its local calendar day', () => {
+		const at = (...parts: [number, number, number, number, number]) => makeCtx({}, {}, { mtime: new Date(...parts).getTime() });
+		expect(matchingOperators('file.mtime', "date('2026-03-01')", at(2026, 2, 1, 10, 0))).toEqual(['<=', '>=']);
+		expect(matchingOperators('file.mtime', "date('2026-03-01')", at(2026, 1, 28, 23, 0))).toEqual(['<', '<=']);
+		expect(matchingOperators('file.mtime', "date('2026-03-01')", at(2026, 2, 2, 0, 30))).toEqual(['>', '>=']);
+	});
+
+	it('applies the day rule with the literal on the left', () => {
+		const ctx = makeCtx({ due: '2026-03-01T10:00' });
+		expect(matchingOperators("date('2026-03-01')", 'due', ctx)).toEqual(['<=', '>=']);
+	});
+
+	it('matches the whole day for == and negates it for !=', () => {
+		const sameDay = makeCtx({}, {}, { mtime: new Date(2026, 10, 3, 10, 0).getTime() });
+		const nextDay = makeCtx({}, {}, { mtime: new Date(2026, 10, 4, 10, 0).getTime() });
+		expect(evaluateExpression("file.mtime == date('2026-11-03')", sameDay)).toBe(true);
+		expect(evaluateExpression("file.mtime != date('2026-11-03')", sameDay)).toBe(false);
+		expect(evaluateExpression("file.mtime == date('2026-11-03')", nextDay)).toBe(false);
+		expect(evaluateExpression("file.mtime != date('2026-11-03')", nextDay)).toBe(true);
+		expect(evaluateExpression("due == date('2026-11-03')", makeCtx({ due: '2026-11-03T18:00' }))).toBe(true);
+	});
+
+	it('matches no operator for a value that is not a date', () => {
+		const texts = [{ due: 'Week 3' }, { due: 'Phase 2' }, { due: '1/2' }, { due: '5' }];
+		for (const props of [{ due: '' }, { due: 'abc' }, ...texts, { due: null }, {}]) {
+			const ctx = makeCtx(props);
+			expect(() => matchingOperators('due', "date('2026-03-01')", ctx)).not.toThrow();
+			expect(matchingOperators('due', "date('2026-03-01')", ctx), JSON.stringify(props)).toEqual([]);
+			expect(evaluateExpression("due == date('2026-03-01')", ctx)).toBe(false);
+		}
+	});
+
+	it('keeps instant comparison for a date() built from a datetime string', () => {
+		const ctx = makeCtx({}, {}, { mtime: new Date(2026, 2, 1, 9, 0).getTime() });
+		expect(matchingOperators('file.mtime', "date('2026-03-01T10:00')", ctx)).toEqual(['<', '<=']);
+		expect(evaluateExpression("file.mtime == date('2026-03-01T10:00')", ctx)).toBe(false);
+		expect(evaluateExpression("file.mtime == date('2026-03-01T09:00')", ctx)).toBe(true);
+	});
+
+	it('keeps Date vs Date and Date vs number comparisons as instants', () => {
+		const mtime = new Date(2026, 2, 1, 10, 0).getTime();
+		const ctx = makeCtx({}, {}, { mtime, ctime: mtime - 1 });
+		expect(evaluateExpression('file.mtime > file.ctime', ctx)).toBe(true);
+		expect(evaluateExpression(`file.mtime > ${mtime - 1}`, ctx)).toBe(true);
+		expect(evaluateExpression(`file.mtime < ${mtime + 1}`, ctx)).toBe(true);
+		expect(evaluateExpression(`file.mtime > ${mtime}`, ctx)).toBe(false);
+	});
+
+	it('reads a non-ISO string paired with a Date as no date', () => {
+		const ctx = makeCtx({}, {}, { mtime: new Date(2026, 2, 1, 10, 0).getTime() });
+		expect(matchingOperators('file.mtime', "'0'", ctx)).toEqual([]);
+		expect(matchingOperators('file.mtime', "'2026'", ctx)).toEqual([]);
+		expect(matchingOperators('file.mtime', "'2026-02-28 23:00'", ctx)).toEqual(['>', '>=']);
+	});
+});
+
+describe.runIf(runtimeTimeZoneSwitchWorks())('date() date-only literal across time zones', () => {
+	it('builds local midnight in America/Sao_Paulo', () => {
+		withTimeZone('America/Sao_Paulo', () => {
+			const result = evaluateExpression("date('2026-03-01')", makeCtx()) as Date;
+			expect(result.getTime()).toBe(new Date(2026, 2, 1).getTime());
+		});
+	});
+});
+
+describe('validateExpression', () => {
+	it('accepts an expression that parses and calls only known functions', () => {
+		expect(validateExpression("contains(status, 'a') && file.hasTag('x')")).toBeUndefined();
+	});
+
+	it('rejects an expression that does not parse', () => {
+		expect(validateExpression("status = 'active'")).toBeDefined();
+	});
+
+	it('names an unknown function, also nested inside arguments', () => {
+		expect(validateExpression('foo(1) == 2')).toContain('foo');
+		expect(validateExpression("if(true, [bar(1)], 'x')")).toContain('bar');
+	});
+
+	it.each([...PLAIN_FUNCTIONS])('passes every plain function the evaluator handles: %s', (name) => {
+		const expr = `${name}('a', 'b', 'c')`;
+		expect(validateExpression(expr)).toBeUndefined();
+		expect(() => evaluateExpression(expr, makeCtx())).not.toThrow();
+	});
+
+	it('lists exactly the cases of the evaluateCall switch', () => {
+		const source = readFileSync(join(process.cwd(), 'src/lib/features/collection/expression/evaluator.ts'), 'utf8');
+		const body = source.slice(source.indexOf('function evaluateCall('), source.indexOf('function evaluateMethodCall('));
+		const cases = [...body.matchAll(/^\t\tcase '([^']+)':/gm)].map((m) => m[1]);
+		expect(cases.length).toBeGreaterThan(0);
+		expect([...PLAIN_FUNCTIONS].sort()).toEqual(cases.sort());
+	});
+});
+
+describe('display functions on the collection surfaces', () => {
+	const THEMES = [...BUILTIN_THEMES, ...HARD_PALETTE_THEMES];
+	const COLORS = Object.keys(COLOR_PRESET_BG);
+
+	/**
+	 * The opaque backgrounds a display cell is drawn on: the table view's bg-card
+	 * with its even (muted/20) and hovered (muted/50) rows, and the live-preview
+	 * block's --lp-collection-bg with its alternate and hovered rows.
+	 */
+	function surfaces(theme: Theme): [string, string][] {
+		const { ui, preview } = theme.colors;
+		const block = preview.collectionBg;
+		return [
+			['table', ui.card],
+			['even table row', tint(ui.muted, 0.2, ui.card)!],
+			['hovered table row', tint(ui.muted, 0.5, ui.card)!],
+			['block', block],
+			['alternate block row', flatten(preview.collectionTableAlt, block)!],
+			['hovered block row', flatten(preview.collectionTableHover, block)!],
+		];
+	}
+
+	/** A style color as painted: `rgb()` / `rgba()` as is, or `color-mix(in oklab, rgb() N%, var(--editor-fg))` resolved. */
+	function resolve(value: string, editorFg: string): string {
+		const mix = /^color-mix\(in oklab, (rgb\(\d+,\d+,\d+\)) (\d+)%, var\(--editor-fg\)\)$/.exec(value);
+		return mix ? mixColors(mix[1], editorFg, 1 - Number(mix[2]) / 100)! : value;
+	}
+
+	/** Each `style` attribute of `html`, as a property-to-value map. */
+	function styles(html: string): Record<string, string>[] {
+		return [...html.matchAll(/style="([^"]*)"/g)].map((m) =>
+			Object.fromEntries(m[1].split(';').filter(Boolean).map((decl) => {
+				const i = decl.indexOf(':');
+				return [decl.slice(0, i), decl.slice(i + 1)];
+			})),
+		);
+	}
+
+	function render(expr: string): Record<string, string>[] {
+		return styles((evaluateExpression(expr, makeCtx()) as DisplayHTML).html);
+	}
+
+	/** `text` against `bg` on every surface of every theme, as `theme color surface ratio` lines under `min`. */
+	function failures(min: number, pair: (color: string, editorFg: string, surface: string) => [text: string, bg: string]): string[] {
+		const out: string[] = [];
+		for (const theme of THEMES) {
+			for (const color of COLORS) {
+				for (const [label, surface] of surfaces(theme)) {
+					const [text, bg] = pair(color, theme.colors.ui.editorFg, surface);
+					const ratio = contrastRatio(text, bg)!;
+					if (ratio < min) out.push(`${theme.name} ${color} on ${label} ${ratio.toFixed(2)}`);
+				}
+			}
+		}
+		return out;
+	}
+
+	it('parses the colors the checks read', () => {
+		const [badge] = render('badge("x", "blue")');
+		expect(badge.background).toBe(COLOR_PRESET_BG.blue);
+		expect(badge.color).toMatch(/^color-mix\(in oklab, rgb\(66,153,225\) \d+%, var\(--editor-fg\)\)$/);
+		expect(render('progress(50, 100, "blue")')).toHaveLength(4);
+		expect(resolve('rgb(1,2,3)', '#ffffff')).toBe('rgb(1,2,3)');
+	});
+
+	it('badge() text is at least 4.5:1 on its own tint over every surface', () => {
+		expect(failures(4.5, (color, editorFg, surface) => {
+			const [badge] = render(`badge("x", "${color}")`);
+			return [resolve(badge.color, editorFg), flatten(badge.background, surface)!];
+		})).toEqual([]);
+	});
+
+	it('color() text is at least 4.5:1 on every surface', () => {
+		expect(failures(4.5, (color, editorFg, surface) => [resolve(render(`color("x", "${color}")`)[0].color, editorFg), surface])).toEqual([]);
+	});
+
+	it('progress() fill and track outline are at least 3:1 on every surface, and the label 4.5:1', () => {
+		const parts = (color: string) => {
+			const [, track, fill, label] = render(`progress(50, 100, "${color}")`);
+			expect(track.background ?? 'transparent', 'the track interior is the surface').toBe('transparent');
+			return { outline: track.border.replace(/^1px solid /, ''), fill: fill.background, label: label.color };
+		};
+		expect(failures(3, (color, editorFg, surface) => [resolve(parts(color).fill, editorFg), surface])).toEqual([]);
+		expect(failures(3, (color, editorFg, surface) => [resolve(parts(color).outline, editorFg), surface])).toEqual([]);
+		expect(failures(4.5, (color, editorFg, surface) => [resolve(parts(color).label, editorFg), surface])).toEqual([]);
+	});
+
+	it('the raw preset fails these surfaces, so they are the real ones', () => {
+		expect(failures(4.5, (color, _, surface) => [COLOR_PRESET_TEXT[color], tint(COLOR_PRESET_TEXT[color], 0.15, surface)!]).length).toBeGreaterThan(0);
+		expect(failures(4.5, (color, _, surface) => [COLOR_PRESET_TEXT[color], surface]).length).toBeGreaterThan(0);
+		expect(failures(3, (color, _, surface) => [COLOR_PRESET_TEXT[color], surface]).length).toBeGreaterThan(0);
 	});
 });

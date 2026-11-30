@@ -52,19 +52,18 @@ test.describe('Live Preview - Headings', () => {
 		// Click on plain text to move cursor away from headings
 		await clickOnLine(page, 'Plain text');
 
+		// Hidden syntax is a Decoration.replace: the `# ` is not in the DOM at all
 		const headingLine = page.locator('.cm-lp-h1').first();
-		const marks = headingLine.locator('.cm-formatting-block');
-		const count = await marks.count();
-		expect(count).toBeGreaterThan(0);
-		await expect(marks.first()).not.toHaveClass(/cm-formatting-block-visible/);
+		await expect(headingLine).toContainText('Heading 1');
+		await expect(headingLine).not.toContainText('#');
 	});
 
 	test('heading marks visible when cursor is on heading', async ({ lpPage: page }) => {
 		await clickOnLine(page, 'Heading 1');
 
 		const headingLine = page.locator('.cm-lp-h1').first();
-		const visibleMarks = headingLine.locator('.cm-formatting-block-visible');
-		await expect(visibleMarks.first()).toBeVisible();
+		const revealedMarks = headingLine.locator('.cm-formatting-block');
+		await expect(revealedMarks.first()).toHaveText('# ');
 	});
 
 	test('heading with inline formatting', async ({ lpPage: page }) => {
@@ -73,5 +72,30 @@ test.describe('Live Preview - Headings', () => {
 		// `.cm-lp-bold` wraps the `**` markers and the inner text; filter to
 		// the content span so the assertion isn't a strict-mode violation.
 		await expect(boldHeading.locator('.cm-lp-bold').filter({ hasText: 'Bold' }).first()).toBeVisible();
+	});
+
+	test('heading text renders at the line size, not a compounded one', async ({ lpPage: page }) => {
+		await clickOnLine(page, 'Plain text');
+		for (const level of [1, 2, 3, 4, 5, 6]) {
+			const line = page.locator(`.cm-lp-h${level}`).first();
+			const sizes = await line.evaluate((el) => {
+				const text = Array.from(el.querySelectorAll('span')).find((s) => s.textContent?.startsWith('Heading'))!;
+				return { line: getComputedStyle(el).fontSize, text: getComputedStyle(text).fontSize };
+			});
+			expect(sizes.text, `H${level}`).toBe(sizes.line);
+		}
+	});
+
+	test('heading line height is the same with and without the cursor on it', async ({ lpPage: page }) => {
+		for (const level of [1, 2, 3, 4, 5, 6]) {
+			const text = `Heading ${level}`;
+			const line = page.locator(`.cm-lp-h${level}`).filter({ hasText: text }).first();
+			await clickOnLine(page, 'Plain text');
+			const away = (await line.boundingBox())!.height;
+			await clickOnLine(page, text);
+			await expect(line.locator('.cm-formatting-block').first()).toBeVisible();
+			const on = (await line.boundingBox())!.height;
+			expect(on, `H${level}`).toBe(away);
+		}
 	});
 });

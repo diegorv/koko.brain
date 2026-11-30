@@ -2,7 +2,7 @@
 	import type { Snippet } from 'svelte';
 	import * as Popover from '#lib/components/ui/popover/index.js';
 	import X from '@lucide/svelte/icons/x';
-	import { TAG_COLOR_PRESET_ENTRIES } from './tag-colors.logic';
+	import { TAG_COLOR_PRESET_ENTRIES } from '#lib/utils/tag-colors.js';
 	import { hexToColorInputValue } from '#lib/core/settings/theme-editor.logic.js';
 
 	interface Props {
@@ -10,11 +10,13 @@
 		currentColor?: string;
 		/** Called when a color is selected (undefined = remove) */
 		onSelect: (color: string | undefined) => void;
+		/** Accessible name and tooltip of the trigger, e.g. "Color of work/project" */
+		label: string;
 		/** Trigger element snippet */
 		children: Snippet;
 	}
 
-	let { currentColor, onSelect, children }: Props = $props();
+	let { currentColor, onSelect, label, children }: Props = $props();
 	let open = $state(false);
 
 	function handlePresetSelect(color: string | undefined) {
@@ -29,7 +31,7 @@
 </script>
 
 <Popover.Root bind:open>
-	<Popover.Trigger class="shrink-0 cursor-pointer rounded-sm hover:bg-accent/50 transition-colors p-0.5">
+	<Popover.Trigger class="shrink-0 cursor-pointer rounded-sm hover:bg-accent/50 transition-colors p-0.5" aria-label={label} title={label}>
 		{@render children()}
 	</Popover.Trigger>
 	<Popover.Content class="w-auto p-0" side="bottom" align="start" sideOffset={4}>
@@ -55,7 +57,8 @@
 			<label
 				class="color-dot custom"
 				class:active={currentColor != null && !TAG_COLOR_PRESET_ENTRIES.some(([, hex]) => hex === currentColor)}
-				style:background-color={currentColor ?? 'rgba(255, 255, 255, 0.1)'}
+				class:empty={currentColor == null}
+				style:background-color={currentColor}
 				title="Custom color"
 			>
 				<input
@@ -88,10 +91,12 @@
 		justify-content: center;
 		transition: border-color 0.15s;
 		padding: 0;
+		/* The fill stops inside the border, so the ring is drawn on the popover and not on the swatch it encloses. */
+		background-clip: padding-box;
 	}
 
 	.color-dot:hover {
-		border-color: rgba(255, 255, 255, 0.5);
+		border-color: color-mix(in oklch, var(--foreground) 50%, transparent);
 	}
 
 	.color-dot.active {
@@ -99,8 +104,13 @@
 	}
 
 	.color-dot.none {
-		background: rgba(255, 255, 255, 0.1);
 		color: var(--muted-foreground);
+	}
+
+	/* No fill of their own: an outline in the muted text color shows them on any popover. */
+	.color-dot.none,
+	.color-dot.custom.empty {
+		box-shadow: inset 0 0 0 1px var(--muted-foreground);
 	}
 
 	.color-dot.custom {

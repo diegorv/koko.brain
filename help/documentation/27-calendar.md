@@ -12,8 +12,7 @@ The Calendar tab shows your Event notes on a day, week or month grid. Every even
 | Command Palette: **Toggle Calendar View** | Same as `Cmd+Shift+C` |
 | Command Palette: **New Calendar Event** | Opens the Calendar tab and the new-event dialog |
 | Command Palette: **Calendar: Go to Today** | Opens the Calendar tab on today |
-| Sidebar calendar panel: **Open Calendar** button | Opens the Calendar tab on the panel's selected day (or today) |
-| Sidebar calendar panel: double-click a day | Opens the Calendar tab on that day, in the day view |
+| Days navigator (the **Days** rail item): **Open Calendar tab** | Opens the Calendar tab on the picked day (or today) |
 
 The Calendar opens as a tab in the editor area, next to your notes. Only one Calendar tab exists at a time.
 
@@ -29,17 +28,17 @@ All-day events sit in the **All day** lane above the time grid. When a day has m
 
 In the month view, click a day number to select the day; click the selected day's number again to open it in the day view.
 
-**Daily notes**: with Periodic Notes, a notebook button sits beside each day header (day and week views) and each day number (month view). It opens that day's daily note, creating it from the daily template when it does not exist yet.
+**Daily notes**: with Periodic Notes, a calendar-plus button sits beside each day header (day and week views) and each day number (month view). It shows on today, and on other days when you hover the day or Tab to the button. It opens that day's daily note, creating it from the daily template when it does not exist yet.
 
 **Narrow panes**: each day column keeps a minimum width. When the pane is too narrow for every column (for example a week view in a split pane), the grid scrolls sideways while the time axis stays in place. Events in a narrow column show only their title.
 
-The grid scrolls to the **Day starts at** hour (Settings > Calendar) when it opens.
+The grid scrolls to the **Day starts at** hour (Settings > Calendar) when it opens. When today is on screen and the current time line would start below the view, the grid opens with that line a third of the way down instead.
 
 ## Dated Tasks
 
 Tasks with a due date (`- [ ] Pay rent 📅 2026-11-12`) show on their due day, from the same task index the Tasks view reads. They are outlined, not colored, with a circle, or a struck-through check mark once done (`[x]`) or cancelled (`[-]`):
 
-- **Week and day views**: a **Tasks** row under the **All day** lane, shown when a visible day has a task. A busy day scrolls inside its cell.
+- **Week and day views**: a **Tasks** row under the **All day** lane, shown when a visible day has a task. In the week view, a day with more than three tasks shows two and a **+N** button that opens that day in the day view. The day view shows every task, scrolls inside its cell, and the label shows the count (**Tasks 5**).
 - **Month view**: after the event chips, in the slots the events leave. **+N more** counts the tasks that do not fit.
 
 Click a task to open its note with the cursor on the task line. Tasks are not events: they cannot be dragged and have no popover. Only the due date (📅) places a task; scheduled and start dates do not. Turn the overlay off with **Show dated tasks** in Settings > Calendar.
@@ -52,8 +51,10 @@ Click a task to open its note with the cursor on the task line. Tasks are not ev
 | New all-day event | Click an empty spot in the **All day** lane |
 | New event in the month view | Double-click an empty part of a day cell (the start is the **Day starts at** hour) |
 | New event anywhere | Press `N` in the Calendar, or run **New Calendar Event** |
-| Move an event | In the day or week view, drag its block to another time or day |
-| Change its length | In the day or week view, drag the bottom edge of its block |
+| Move an event | In the day or week view, drag an event's block to another time or day |
+| Change an event's length | In the day or week view, drag the bottom edge of an event's block |
+| Move an all-day event | In the day or week view, drag an all-day chip to another day |
+| Move an event in the month view | In the month view, drag an event chip to another day |
 | See details | Click the event: the popover shows its time, location and a note excerpt |
 | Edit the fields | **Edit** in the popover |
 | Open the note | **Open note** in the popover |
@@ -104,9 +105,9 @@ The title is the note's filename, and a filename cannot contain `< > : " / \ | ?
 
 ### The Event Type
 
-**Settings > Calendar > Event type** sets which type counts as an event (default `Event`). Leaving the field empty, or entering `Type` (in any case; it is the type of type-definition notes), resets it to `Event`.
+**Settings > Calendar > Type name** sets which type counts as an event (default `Event`). Leaving the field empty, or entering `Type` (in any case; it is the type of type-definition notes), resets it to `Event`.
 
-Renaming the type in the type sidebar renames it in every member note, but not in this setting: enter the new name in **Settings > Calendar > Event type**, or your events disappear from the calendar.
+Renaming the type (**Rename** in the Types navigator's right-click menu) renames it in every member note, but not in this setting: enter the new name in **Settings > Calendar > Event type**, or your events disappear from the calendar.
 
 ### Needs Attention
 
@@ -125,7 +126,7 @@ The calendar never guesses a value it cannot read: a note with an unreadable `st
 
 ## Which Notes Show
 
-- Notes of the event type outside the system folder (**Settings > Templates > System folder**, `_system` by default). Notes under that folder, such as the Event template, never show.
+- Notes of the event type outside the system folder (**Settings > Files & Folders > System folder**, `_system` by default). Notes under that folder, such as the Event template, never show.
 - Archived events (`_archived: true`) are hidden. The footer counts them: **N archived events hidden**.
 - Event notes without a usable `date` are listed under **Unscheduled** (see the next part). They are not counted as problems.
 
@@ -145,9 +146,9 @@ The time grid always has 24 rows, also on the days a daylight-saving change make
 
 ## Where New Events Go
 
-The calendar creates a new event exactly like **New Event** in the type sidebar ([Creating Notes from Types](25-types-and-relationships.md#creating-notes-from-types)):
+The calendar creates a new event exactly like **New Event** in the Types navigator's right-click menu ([Creating Notes from Types](25-types-and-relationships.md#creating-notes-from-types)):
 
-- The folder is the event type's `_folder` (under the Types base folder). **Settings > Calendar > New events go to** shows the resolved folder, and **Open Event type** opens the type definition to change it.
+- The folder is the event type's `_folder` (under the typed notes folder). **Settings > Calendar > New events go to** shows the resolved folder, and **Open Event type** opens the type definition to change it.
 - The note starts from the event type's `_template`, if it has one. Template expressions such as `<% tp.date.now() %>` render the event's date, not today's.
 - The calendar adds its keys (`date`, `start`, `end`, ...) to the template's frontmatter.
 - A template whose frontmatter has comments or nested values is refused: no note is created and a toast asks you to fix the template or remove it from the Event type.
@@ -175,7 +176,7 @@ Every calendar change (create, move, resize, edit) rewrites the note's frontmatt
 | `Cmd+Z` | Undo the last calendar change |
 | `Cmd+Shift+Z` or `Ctrl+Y` | Redo |
 
-The Command Palette has **Calendar: Undo** and **Calendar: Redo** too.
+The Command Palette has **Calendar: Undo** and **Calendar: Redo** too, in the Calendar category. They appear only when there is something to undo or redo, so with an empty history the palette does not list them.
 
 - Undo covers changes made in the Calendar: create, duplicate, move, resize, edit and delete. Undoing a delete restores the note from the Trash. The last 100 changes are kept.
 - Undo does not cover edits made elsewhere (in the editor or the Properties panel). If the event changed since, undo is refused ("Event changed since; not undone").
@@ -203,7 +204,7 @@ These work while the Calendar tab has focus, not while you type in a field or wh
 
 - **Search**: a new event appears in text search after its first edit, or after the vault is opened again.
 - **Sync (planned)**: with the planned peer-to-peer sync, a sync conflict copy of an event note is an ordinary Event note, so it shows as a duplicate event until you resolve the conflict.
-- **Collections**: to list events in a [Collection](12-collection.md), filter on the type and use `date` as the date property:
+- **Views**: to list events in a [view](12-views.md), filter on the type and use `date` as the date property:
 
   ```yaml
   filters: '_type == "Event"'
@@ -215,15 +216,15 @@ These work while the Calendar tab has focus, not while you type in a field or wh
 
   Use your event type's name if you changed it in Settings.
 
-## Calendar Tab vs. the Sidebar Calendar Panel
+## Calendar Tab vs. the Days Navigator
 
-| | Calendar tab | Sidebar calendar panel |
+| | Calendar tab | Days navigator |
 |---|---|---|
-| Shows | Event notes, placed by `date`, `start` and `end` | A month grid of days, with dots for files created on each day |
-| Used for | Planning and editing events | Opening periodic notes (daily, weekly, monthly, quarterly) and files created on a day |
-| Lives in | An editor tab | The left sidebar |
+| Shows | Event notes, placed by `date`, `start` and `end` | A month grid of days, with dots for the notes dated each day (by `date`, else `created`, else disk creation date) |
+| Used for | Planning and editing events | Opening periodic notes (daily, weekly, monthly, quarterly, yearly) and listing the notes dated a day |
+| Lives in | An editor tab | The **Days** rail item, beside the note list |
 
-The panel's **Open Calendar** button and day double-click open the Calendar tab. See [Periodic Notes & Calendar](08-periodic-notes-and-calendar.md).
+The navigator's **Open Calendar tab** button opens the Calendar tab on the picked day. See [Periodic Notes & Calendar](08-periodic-notes-and-calendar.md).
 
 ## Settings
 
@@ -234,6 +235,6 @@ The panel's **Open Calendar** button and day double-click open the Calendar tab.
 ## Next Steps
 
 - [Types & Relationships](25-types-and-relationships.md): the type system Event notes use
-- [Periodic Notes & Calendar](08-periodic-notes-and-calendar.md): the sidebar calendar panel
+- [Periodic Notes & Calendar](08-periodic-notes-and-calendar.md): the Days navigator and periodic notes
 - [Settings](19-settings.md#calendar): the Calendar settings
 - [Keyboard Shortcuts](20-keyboard-shortcuts.md): all shortcuts

@@ -1,6 +1,8 @@
 # Sidebar Panels
 
-Learn about the right sidebar panels: Backlinks, Outgoing Links, Properties, and Calendar.
+Learn about the right sidebar panels: Backlinks, Outgoing Links and Properties.
+
+"Sidebar" in Kokobrain always means the right sidebar. The left side of the window is the rail with its navigators and note list, described in [Getting Started > The Rail](01-getting-started.md#the-rail). **Settings > Layout** sets up both.
 
 The right sidebar provides contextual information about the note you are currently editing. Each panel surfaces a different perspective on your content — from metadata and tags to links pointing in and out of the note.
 
@@ -9,28 +11,8 @@ The right sidebar provides contextual information about the note you are current
 ## Opening and Closing the Sidebar
 
 - Press **Cmd+B** to toggle the entire right sidebar on or off.
-- Each individual panel can be shown or hidden in **Settings > Sidebar**.
+- Each individual panel can be shown or hidden in **Settings > Layout**, or from the palette (`Cmd+P`): **Toggle Properties Panel**, **Toggle Backlinks Panel**, **Toggle Outgoing Links Panel** and **Toggle Table of Contents**. Turning a panel on from the palette also shows the sidebar if it was hidden, except on tabs where the sidebar never shows (canvas, kanban, views and virtual tabs).
 - The sidebar updates automatically as you switch between notes, always reflecting the note you are currently editing.
-
----
-
-## Calendar
-
-The calendar is a left sidebar mode (alongside File Explorer and Type View). Click the calendar icon in the sidebar header to switch to it. It acts as a visual navigator for your periodic notes.
-
-![Calendar panel with dot indicators](screenshots/calendar.png)
-
-- **Dot indicators** appear below each day that has files created on that date (based on frontmatter `created` property or filesystem creation date), so you can see at a glance which days have activity.
-- **Click a day** to select it and view a list of files created on that date below the calendar. To open or create a daily note, click the **Daily Note** button in the calendar header.
-- **Click a week number** (the left column) to open or create the weekly note for that week.
-- **Click the month name** to open or create the monthly note.
-- **Click the quarter badge** (Q1, Q2, Q3, or Q4) to open or create the quarterly note.
-- Use the arrow buttons (< >) to navigate between months.
-- **Double-click the month name** to jump back to today.
-- **ISO week numbers** are shown on the left column. Weeks start on Monday.
-
-> [!TIP]
-> The calendar is the quickest way to navigate your periodic notes. See [Periodic Notes & Calendar](08-periodic-notes-and-calendar.md) for full details.
 
 ---
 
@@ -52,7 +34,7 @@ The Properties panel shows the YAML frontmatter of the current note as editable 
 
 ### Lifecycle Actions
 
-Lifecycle action buttons appear at the top of the Properties panel for any Markdown note: **Organize** / **To Inbox**, **Archive** / **Unarchive**, and **Favorite**. These toggle the note's `_organized`, `_archived`, and `_favorite` frontmatter flags. See [Types & Relationships](25-types-and-relationships.md) for details.
+Favorite, Organized, Archive / Restore and Delete live in the [note action bar](03-editor.md#note-action-bar) above the note, not in the Properties panel. They toggle the note's `_favorite`, `_organized` and `_archived` frontmatter flags and work with the right sidebar hidden. See [Types & Relationships](25-types-and-relationships.md) for details.
 
 ### Adding a property
 
@@ -113,9 +95,10 @@ Like Backlinks, the Outgoing Links panel is **collapsed by default** and fetches
 
 ## Tags
 
-The Tags view is a **virtual tab**, not a right sidebar panel. Open it from the Command Palette:
-`Cmd+P` then **Toggle Tags View**. It fills the main editor area, and it is the only place the tags
-browser is shown.
+The Tags view is a **virtual tab**, not a right sidebar panel. Open it with **Tags** on the rail
+(see [The Rail](01-getting-started.md#the-rail)), or from the Command Palette: `Cmd+P` then
+**Toggle Tags View**. It fills the main editor area, and it is the only place the tags browser is
+shown.
 
 It lists the tags used across your vault, organized in a hierarchical tree. Nested tags create a
 tree structure: `#work/meetings` shows as **work** > **meetings**. Both inline `#tags` in the note
@@ -123,8 +106,12 @@ body and the values of a frontmatter `tags:` property are counted, so a tag that
 with a `#` still appears in the tree.
 
 The **Hide rare tags** filter is **on by default**, so tags used fewer than 10 times are hidden
-until you toggle the filter icon off. The tag count in the header is the unfiltered total, so it
-does not change when the filter does.
+until you toggle the filter icon off. While the filter hides some tags, the header reads
+**Showing X of Y tags**, where X is the number of tags listed and Y the number of tags in the vault,
+followed by a **Show all** button that turns the filter off. With the filter off, or when it hides
+nothing, the header shows just the total, such as **12 tags**. When every tag is used fewer than
+10 times, the list reads "All Y tags are used fewer than 10 times." (or "The only tag is used
+fewer than 10 times." for a single tag) with a **Show all tags** button in place of the tree.
 
 ![Tags panel with hierarchical tree](screenshots/tags.png)
 
@@ -132,10 +119,27 @@ does not change when the filter does.
 
 - **Sort** - Toggle between A-Z (alphabetical) and by count (most used first).
 - **Hide rare tags** - The filter icon toggles hiding tags with fewer than 10 uses.
+- **Filter** - The **Filter tags** box lists only the tags whose full path contains what you type,
+  ignoring case and a leading `#` (`proj` finds both `#projects` and `#work/projects`). Parents of a
+  match open on their own and a matching tag keeps its subtags. The filter searches every tag, so
+  it also finds tags the rare-tag filter hides. While it is active the header reads **N matching
+  tags**, and "No tags match" appears when nothing does. Clearing the box brings back the full list
+  and the rare-tag filter as you left it.
 
 ### Clicking a tag
 
 Clicking a tag name opens the Search panel filtered to that tag. It sets the search query to `tag:tagname`, showing all notes that contain that tag.
+
+### Tags in the editor
+
+A `#tag` written in the note body shows as a pill in live preview, `#` included, with the same style
+for every tag. A nested tag such as `#area/sub` is one pill. A plain click puts the cursor in it, so
+the tag stays easy to edit. `Cmd+click` (`Ctrl+click` on Windows and Linux) opens Search with
+`tag:area/sub`, the same as clicking the tag here. Text the Tags view does not count as a tag is not
+styled: `foo#bar`, `#1984`, and anything in inline code, ```` ``` ```` code blocks, frontmatter or HTML
+comments. A few tags the Tags view counts are not styled either: tags in `~~~` code blocks, `$$`
+math blocks and HTML blocks, and a tag written right after inline code or an HTML comment with no
+space before the `#`.
 
 ### Tag colors
 
@@ -157,10 +161,7 @@ panel. The `#tags` written in a note body are not tinted.
 
 ## Customizing the Sidebar
 
-Go to **Settings > Sidebar** to:
-
-- Toggle each panel on or off individually: Properties, Backlinks, Outgoing Links, Table of Contents.
-- Enable or disable Folder Notes.
+Go to **Settings > Layout** to toggle each panel on or off individually: Properties, Backlinks, Outgoing links, Table of contents. You can also do it from the palette (`Cmd+P`): each panel has a toggle, e.g. **Toggle Backlinks Panel**.
 
 You can keep only the panels you use most, reducing visual clutter in the sidebar.
 

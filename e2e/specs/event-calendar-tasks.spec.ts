@@ -15,20 +15,16 @@ const FILES: Record<string, string> = {
 /** Writes the note to the E2E disk and tells the app the index changed. */
 async function seedTasks(page: Page): Promise<void> {
 	await page.evaluate(({ files }) => {
-		const e2e = (window as any).__e2e;
+		const e2e = window.__e2e;
 		e2e.fs.populate(files);
-		e2e.events.emit('vault-index-updated', {
-			changed: true,
-			affected: Object.keys(files),
-			version: e2e.vaultIndex.version,
-		});
+		e2e.events.emit('vault-index-updated', e2e.vaultIndex.rescanResult());
 	}, { files: FILES });
 }
 
 /** Seeds the note and opens the Calendar tab once the auto-opened daily note has landed. */
 async function openCalendar(page: Page): Promise<void> {
 	await seedTasks(page);
-	await expect(page.locator('[role="tab"]', { hasText: '2026-11-10.md' })).toBeVisible({ timeout: 10_000 });
+	await expect(page.locator('[role="tab"]', { hasText: '2026-11-10' })).toBeVisible({ timeout: 10_000 });
 	await openCommandPalette(page);
 	await page.locator('input[placeholder*="command"]:visible').first().fill('Toggle Calendar View');
 	await page.getByRole('option', { name: /Toggle Calendar View/ }).click();
@@ -59,7 +55,7 @@ test.describe('Event calendar dated tasks', () => {
 
 		await page.locator(`[data-task-lane-cell="${DUE_DAY}"] [data-calendar-task]`).click({ timeout: 10_000 });
 
-		await expect(page.locator('[role="tab"][aria-selected="true"]', { hasText: 'Home.md' })).toBeVisible();
+		await expect(page.locator('[role="tab"][aria-selected="true"]', { hasText: 'Home' })).toBeVisible();
 		await expect(page.locator('.cm-activeLine')).toContainText('Pay rent');
 	});
 });

@@ -1,46 +1,39 @@
 import { RangeSetBuilder } from '@codemirror/state';
 import type { EditorState } from '@codemirror/state';
 import { Decoration, type DecorationSet } from '@codemirror/view';
-import { findCollectionBlock } from '../parsers/collection-block';
-import { CollectionBlockWidget } from '../widgets/collection-block-widget';
-import { hiddenLineDeco } from '../styles';
+import { findAllCollectionBlocks } from '../parsers/collection-block';
+import { fencedBlockRenderers } from '../core/fenced-block-renderers';
+import { hideLines } from '../core/hide-lines';
 import { blockDecorator } from '../core/block-decorator';
-import { shouldShowSource } from '../core/should-show-source';
-import { getAllLines } from '../core/get-all-lines';
+import { revealPredicate } from '../core/reveal';
 
-/** Computes collection block decorations */
+/** Computes collection block decorations; none when no `collection` renderer is registered. */
 export function computeCollectionBlocks(state: EditorState): DecorationSet {
-	const lines = getAllLines(state);
+	const renderer = state.facet(fencedBlockRenderers).get('collection');
+	if (!renderer) return Decoration.none;
+	const isRevealed = revealPredicate(state);
 	const builder = new RangeSetBuilder<Decoration>();
-	let idx = 0;
 
-	while (idx < lines.length) {
-		const result = findCollectionBlock(lines, idx);
-		if (result) {
-			const { block, endIdx } = result;
+	for (const block of findAllCollectionBlocks(state)) {
+		// When cursor is inside, show raw YAML
+		if (isRevealed(block.openFenceFrom, block.closeFenceTo)) continue;
 
-			// When cursor is inside, show raw YAML
-			if (!shouldShowSource(state, block.openFenceFrom, block.closeFenceTo)) {
-				const widget = new CollectionBlockWidget(block.yamlContent);
+		const widget = renderer.widget(block.yamlContent);
 
-				// Opening fence line: replace with CollectionBlockWidget
-				builder.add(
-					block.openFenceFrom,
-					block.openFenceTo,
-					Decoration.replace({ widget }),
-				);
+		// Opening fence line: replace with the renderer's widget
+		builder.add(
+			block.openFenceFrom,
+			block.openFenceTo,
+			Decoration.replace({ widget }),
+		);
 
-				// Content lines + closing fence: hide
-				for (let i = idx + 1; i <= endIdx; i++) {
-					builder.add(lines[i].from, lines[i].from, hiddenLineDeco);
-					builder.add(lines[i].from, lines[i].to, Decoration.replace({}));
-				}
-			}
-
-			idx = endIdx + 1;
-		} else {
-			idx++;
-		}
+		// Content lines + closing fence: hide
+		hideLines(
+			builder,
+			state.doc,
+			state.doc.lineAt(block.openFenceTo).number + 1,
+			state.doc.lineAt(block.closeFenceTo).number,
+		);
 	}
 
 	return builder.finish();
@@ -48,7 +41,7 @@ export function computeCollectionBlocks(state: EditorState): DecorationSet {
 
 /**
  * ViewPlugin that manages collection block decorations independently.
- * Replaces ```collection code blocks with CollectionBlockWidget when cursor is outside.
+ * Replaces ```collection code blocks with the registered renderer's widget when cursor is outside.
  * Shows raw YAML when cursor is inside the block.
  */
 export const collectionBlockField = blockDecorator({

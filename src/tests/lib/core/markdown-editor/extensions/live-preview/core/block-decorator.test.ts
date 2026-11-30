@@ -73,7 +73,6 @@ describe('blockDecorator', () => {
 		const { counter, value } = mount({});
 		expect(counter.scans).toBe(1);
 		expect(value.decorations.size).toBe(1);
-		expect(value.lastCursorLine).toBe(1);
 	});
 
 	// Gate 1 — perf rule 4: viewport-only scroll never rebuilds.
@@ -85,17 +84,79 @@ describe('blockDecorator', () => {
 		expect(counter.scans).toBe(1);
 	});
 
-	// Gate 2 — perf rule 5: checkUpdateAction reads lastCursorLine.
-	it('rebuilds when the cursor changes line but not when it moves within one', () => {
-		const { view, counter, value } = mount({});
+	// Gate 1a — a forced rebuild or reconfigure that lands in the same update
+	// as a viewport change must pass the guard; checkUpdateAction rebuilds it.
+	it('rebuilds on a viewport-changing update carrying forceDecorationRebuild', () => {
+		const { view, value, counter } = mount({});
+
+		value.update?.({
+			view,
+			state: view.state,
+			startState: view.state,
+			docChanged: false,
+			selectionSet: false,
+			viewportChanged: true,
+			transactions: [{ reconfigured: false, effects: [forceDecorationRebuild.of(null)] }],
+		} as unknown as ViewUpdate);
+
+		expect(counter.scans).toBe(2);
+	});
+
+	it('rebuilds on a viewport-changing update carrying a reconfigure', () => {
+		const { view, value, counter } = mount({});
+
+		value.update?.({
+			view,
+			state: view.state,
+			startState: view.state,
+			docChanged: false,
+			selectionSet: false,
+			viewportChanged: true,
+			transactions: [{ reconfigured: true, effects: [] }],
+		} as unknown as ViewUpdate);
+
+		expect(counter.scans).toBe(2);
+	});
+
+	// Gate 1b — a selection move that also scrolls (ArrowDown at the viewport
+	// edge) must pass the guard so the reveal follows the cursor.
+	it('rebuilds when the selection moves to another line in a viewport-changing update', () => {
+		const { view, value, counter } = mount({});
+		const moved = view.state.update({
+			selection: EditorSelection.cursor(DOC.indexOf('line two')),
+		}).state;
+
+		value.update?.({
+			view,
+			state: moved,
+			startState: view.state,
+			docChanged: false,
+			selectionSet: true,
+			viewportChanged: true,
+			transactions: [{ reconfigured: false, effects: [] }],
+		} as unknown as ViewUpdate);
+
+		expect(counter.scans).toBe(2);
+	});
+
+	// Gate 2 — perf rule 5: checkUpdateAction compares the touched lines.
+	it('rebuilds when the touched lines change but not when the cursor moves within them', () => {
+		const { view, counter } = mount({});
 
 		view.dispatch({ selection: EditorSelection.cursor(4) }); // still line 1
 		expect(counter.scans).toBe(1);
-		expect(value.lastCursorLine).toBe(1);
 
 		view.dispatch({ selection: EditorSelection.cursor(DOC.indexOf('line two')) }); // line 2
 		expect(counter.scans).toBe(2);
-		expect(value.lastCursorLine).toBe(2);
+
+		// Extending the selection back to line 1 keeps the head on line 2 but
+		// adds line 1 to the touched set.
+		view.dispatch({ selection: EditorSelection.single(2, DOC.indexOf('line two')) });
+		expect(counter.scans).toBe(3);
+
+		// Collapsing onto the head line drops line 1 again.
+		view.dispatch({ selection: EditorSelection.cursor(DOC.indexOf('line two')) });
+		expect(counter.scans).toBe(4);
 	});
 
 	// Gate 3 — rebuildOn: effect-only transactions are 'none' to checkUpdateAction.
@@ -110,7 +171,7 @@ describe('blockDecorator', () => {
 		expect(without.counter.scans).toBe(1);
 	});
 
-	// Gate 4 — the narrower queryjs gate: doc/selection/forceDecorationRebuild only.
+	// Gate 4 — a narrower gate (doc/selection/forceDecorationRebuild only) runs first.
 	it('applies a narrower gate before checkUpdateAction', () => {
 		const queryjsGate: BlockDecoratorSpec['gate'] = (update) =>
 			update.docChanged ||

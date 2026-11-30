@@ -15,42 +15,29 @@ Periodic notes are great for:
 
 Each note can be created from a template with pre-filled content, so you never start from a blank page.
 
-## The Calendar Panel
+## The Days Navigator
 
-The calendar panel is a left sidebar mode. Click the calendar icon in the sidebar header to switch to it.
+Click **Days** in the rail (the calendar icon, between Types and Files). The Days navigator opens beside the note list:
 
-It displays a monthly calendar grid where you can navigate between months and years, create periodic notes, and see which days already have a daily note.
+- A month grid, with arrows for the previous and next month (`<` `>`) and year (`«` `»`). Click the month name to go back to today.
+- **Dot indicators**: small dots appear below each day that has Markdown notes whose note date is that day. A note's date is its frontmatter `date`, else its frontmatter `created`, else the file's creation date on disk. So a meeting note with `date: 2026-10-27` written on the 30th puts its dot on the 27th, and an imported note with only `created` keeps its `created` day. A dot does not mean the day has a daily note.
+- **Week numbers** (ISO) in the left column: click one to open or create that week's weekly note. Weeks start on the day set in **Settings → Calendar → Week starts on**.
+- **Periodic notes**: the week of the picked day, then the shown month, quarter and year. Click one to open it, or create it from its template.
+- **Open Calendar tab**: opens the [Calendar tab](27-calendar.md) on the picked day.
 
-**Dot indicators**: Small dots appear below days that have files created on that date (based on the frontmatter `created` property or filesystem creation date), giving you a quick visual overview of your vault activity.
+### Picking a Day
 
-![Calendar panel](screenshots/calendar.png)
+Until you pick a day, today is picked. Click a day to pick it: the note list then shows every note whose note date is that day (the line under its header reads `note date is <day>`). In the note list header:
 
-### Interactions
+- **Daily note** opens that day's daily note, creating it if it does not exist yet.
+- **New here** creates a note with `date: <day>` in its frontmatter, in the folder `Cmd+N` uses, and opens it.
 
-| Click target | What happens |
-|---|---|
-| A day cell | Selects the date and shows files created that day below the calendar |
-| Week number (left column) | Opens or creates the weekly note for that week |
-| Month name (header) | Opens or creates the monthly note |
-| Quarter badge (Q1-Q4) | Opens or creates the quarterly note |
-| ◀ / ▶ arrows | Navigate to previous/next month |
-| Year arrows | Navigate to previous/next year |
-| Double-click month name | Jump back to today |
-| Double-click a day | Opens the [Calendar tab](27-calendar.md) on that day, in the day view |
+Kokobrain remembers the picked day and opens on it after a restart. Clicking the month name drops the pick and goes back to today.
 
-### Selected Date
-
-When you click a day, a panel below the calendar shows:
-
-- A **"Daily note"** button to open or create that day's note
-- A list of all files created on that date, each clickable to open in the editor
-
-ISO week numbers appear on the left column. Weeks start on Monday (ISO convention).
-
-The calendar header also includes an **Open Calendar** button, a **Daily Note** button and a **Sidebar Mode Toggle** for quick access. **Open Calendar** opens the [Calendar tab](27-calendar.md) on the selected day (or today).
+The rail's **Today** item lists the notes dated today, and its header also has **Daily note**.
 
 > [!NOTE]
-> This panel is for periodic notes and the files created on each day. To plan events with times, use the [Calendar tab](27-calendar.md), which shows your Event notes on a day, week or month grid.
+> The Days navigator is for periodic notes and the notes dated each day. To plan events with times, use the [Calendar tab](27-calendar.md), which shows your Event notes on a day, week or month grid.
 
 You can also open or create today's daily note from the command palette: run **Open Daily Note** (under the "Daily Notes" category). If today's note does not exist yet, it is created from your configured daily template.
 
@@ -58,7 +45,7 @@ You can also open or create today's daily note from the command palette: run **O
 
 Open **Settings → Periodic Notes** to customize how periodic notes are generated.
 
-### Base Folder
+### Notes folder
 
 The root folder inside your vault where all periodic notes are stored.
 
@@ -104,7 +91,7 @@ Format strings use [dayjs tokens](https://day.js.org/docs/en/display/format) to 
 
 Given the following configuration:
 
-- **Base folder**: `_notes`
+- **Notes folder**: `_notes`
 - **Format**: `YYYY/MM-MMM/journal-DD-MM-YYYY`
 - **Date**: February 17, 2026
 
@@ -241,4 +228,4 @@ This means the navigation links in your templates (like the "Yesterday" and "Tom
 ## Next Steps
 
 - [Quick Capture & Templates](09-quick-notes-and-templates.md) -- Other ways to create structured notes
-- [Sidebar Panels](07-sidebar-panels.md) -- Calendar panel and properties
+- [Sidebar Panels](07-sidebar-panels.md) -- Properties, backlinks and the other right sidebar panels

@@ -1,5 +1,5 @@
 import { test, expect } from '../fixtures/test-vault';
-import { openSearch, openTreeItem } from '../fixtures/helpers';
+import { openSearch, openFile } from '../fixtures/helpers';
 import type { Page } from '@playwright/test';
 
 const KICKOFF = '/test-vault/Events/Kickoff.md';
@@ -15,27 +15,23 @@ const EVENT_FILES: Record<string, string> = {
 test.use({ clockTime: '2026-11-10T10:00:00+01:00', timezoneId: 'Europe/Berlin' });
 
 /**
- * Seeds the event notes and announces them the way Rust does, once the
- * auto-opened daily note has landed, so that tab cannot take the selection
- * from the Calendar later.
+ * Seeds the event notes and announces them as a full rescan, the way Rust
+ * does after `scan_vault_v2*`, once the auto-opened daily note has landed, so
+ * that tab cannot take the selection from the Calendar later.
  */
 async function seedEvents(page: Page): Promise<void> {
-	await expect(page.locator('[role="tab"]', { hasText: '2026-11-10.md' })).toBeVisible({ timeout: 10_000 });
+	await expect(page.locator('[role="tab"]', { hasText: '2026-11-10' })).toBeVisible({ timeout: 10_000 });
 	await page.evaluate(({ files }) => {
-		const e2e = (window as any).__e2e;
+		const e2e = window.__e2e;
 		e2e.fs.populate(files);
-		e2e.events.emit('vault-index-updated', {
-			changed: true,
-			affected: Object.keys(files).filter((p) => !p.endsWith('/')),
-			version: e2e.vaultIndex.version,
-		});
+		e2e.events.emit('vault-index-updated', e2e.vaultIndex.rescanResult());
 	}, { files: EVENT_FILES });
 }
 
 /** Asserts the Calendar is the active tab on the Kickoff week, with the Kickoff block focused and pulsing once. */
 async function expectKickoffFocused(page: Page): Promise<void> {
 	await expect(page.locator('[role="tab"][aria-selected="true"]', { hasText: 'Calendar' })).toBeVisible();
-	await expect(page.locator('[data-calendar-title]')).toHaveText('November, 2026');
+	await expect(page.locator('[data-calendar-title]')).toHaveText('November 2026');
 	await expect(page.locator('[data-calendar-subtitle]')).toContainText('Week 48');
 
 	const block = page.locator(`[data-day-column="2026-11-24"] [data-event-path="${KICKOFF}"]`);
@@ -73,7 +69,7 @@ test.describe('Event calendar: focus an event from search and backlinks', () => 
 
 	test('a backlink from an event note opens the Calendar on its day with the block focused and pulsing', async ({ vaultPage: page }) => {
 		await seedEvents(page);
-		await openTreeItem(page, 'Welcome.md');
+		await openFile(page, 'Welcome.md');
 		await page.locator('button', { has: page.locator('h2', { hasText: 'Backlinks' }) }).click();
 
 		const action = page.getByRole('button', { name: 'Show in Calendar' });

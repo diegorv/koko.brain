@@ -1,8 +1,9 @@
 import { readDir, exists, writeTextFile } from '@tauri-apps/plugin-fs';
-import { invoke } from '@tauri-apps/api/core';
+import { call } from '#lib/contracts/ipc.js';
 import { vaultStore } from '#lib/core/vault/vault.store.svelte.js';
-import { refreshTree } from '#lib/core/filesystem/fs.service.js';
+import { addToTree } from '#lib/core/filesystem/fs.service.js';
 import { openOrCreateNote } from '#lib/core/note-creator/note-creator.service.js';
+import { withUnorganizedFlag } from '#lib/core/note-creator/explicit-organization.logic.js';
 import { templatesStore } from './templates.store.svelte';
 import { settingsStore } from '#lib/core/settings/settings.store.svelte.js';
 import {
@@ -11,6 +12,7 @@ import {
 	type TemplateEntry,
 } from './templates.logic';
 import { error } from '#lib/utils/debug.js';
+import { resolveFilePath } from '#lib/utils/path.js';
 
 /**
  * Scans the _templates/ folder in the vault and populates the templates store.
@@ -49,7 +51,8 @@ export async function loadTemplates(): Promise<void> {
 /**
  * Creates a new file from a template.
  * Reads the template, processes `<% %>` expressions using the given file name as title,
- * writes the new file to the vault root, and opens it in the editor.
+ * writes the new file at the vault-relative name, and opens it in the editor.
+ * @throws {Error} When the name resolves outside the vault (e.g. `../Outside`)
  */
 export async function createFileFromTemplate(templatePath: string, fileName: string): Promise<void> {
 	const vaultPath = vaultStore.path;
@@ -57,12 +60,13 @@ export async function createFileFromTemplate(templatePath: string, fileName: str
 
 	const fullFileName = fileName.endsWith('.md') ? fileName : `${fileName}.md`;
 	const title = extractTitleFromPath(fullFileName);
-	const filePath = `${vaultPath}/${fullFileName}`;
+	const filePath = resolveFilePath(vaultPath, fullFileName);
 
 	await openOrCreateNote({
 		filePath,
 		templatePath,
 		title,
+		buildContent: settingsStore.explicitOrganization ? withUnorganizedFlag : undefined,
 	});
 }
 
@@ -102,10 +106,10 @@ export async function ensureTemplatesFolder(): Promise<void> {
 			// filter notices the new directory event when the watcher
 			// fires shortly after. The TS `mkdir` was identical in
 			// behaviour (recursive, no-op when present).
-			await invoke('create_folder', { path: folderPath });
+			await call('create_folder', { path: folderPath });
 		}
 
-		let created = false;
+		if (!folderExists) addToTree(folderPath, true);
 		for (const relPath of templatePaths) {
 			const absPath = `${vaultPath}/${relPath}`;
 			if (!(await exists(absPath))) {
@@ -114,12 +118,8 @@ export async function ensureTemplatesFolder(): Promise<void> {
 				// need Rust-side index updates: the watcher's later batch
 				// will pick them up.
 				await writeTextFile(absPath, '');
-				created = true;
+				addToTree(absPath);
 			}
-		}
-
-		if (!folderExists || created) {
-			await refreshTree();
 		}
 	} catch (err) {
 		error('TEMPLATES', 'Failed to create templates folder:', err);

@@ -161,6 +161,30 @@ describe('EventTimeGrid: timed blocks', () => {
 		expect(q(`[data-event-path="${P('Plain')}"]`)!.getAttribute('data-pending')).toBe('true');
 	});
 
+	it('gives a read-only block a lock, a default cursor and a name ending in "read-only"', () => {
+		seed([
+			event({ path: P('Trip'), title: 'Trip', date: '2026-11-10', readOnly: true }),
+			event({ path: P('Plain'), title: 'Plain', date: '2026-11-12' }),
+		]);
+		mountGrid();
+
+		const trip = q(`[data-event-path="${P('Trip')}"]`)!;
+		expect(trip.getAttribute('aria-label')).toBe('Trip, 09:00 – 10:00, read-only');
+		expect(trip.querySelector('[data-readonly-lock]')?.getAttribute('aria-hidden')).toBe('true');
+		// The lock is the only sign before a drag, so it draws at the chip's full text color.
+		expect(trip.querySelector('[data-readonly-lock]')!.getAttribute('class')).not.toMatch(/(^|\s)opacity-/);
+		expect(trip.className).toContain('cursor-default');
+		expect(trip.className).not.toContain('cursor-pointer');
+		// The content leaves room on the right so the lock does not cover the title.
+		expect(trip.querySelector('[data-event-content]')!.className).toContain('pr-4');
+
+		const plain = q(`[data-event-path="${P('Plain')}"]`)!;
+		expect(plain.getAttribute('aria-label')).toBe('Plain, 09:00 – 10:00');
+		expect(plain.querySelector('[data-readonly-lock]')).toBeNull();
+		expect(plain.querySelector('[data-event-content]')!.className).not.toContain('pr-4');
+		expect(plain.className).toContain('cursor-pointer');
+	});
+
 	it('gives writable blocks a bottom resize handle and read-only blocks none', () => {
 		seed([
 			event({ path: P('Trip'), title: 'Trip', date: '2026-11-10', readOnly: true }),
@@ -230,8 +254,8 @@ describe('EventTimeGrid: timed blocks', () => {
 		block.click();
 		flushSync();
 		expect(eventCalendarViewStore.popover?.path).toBe(P('Standup'));
-		expect(block.className).toContain('ring-primary/70');
-		expect(q(`[data-event-path="${P('Review')}"]`)!.className).not.toContain('ring-primary/70');
+		expect(block.classList).toContain('ring-primary');
+		expect(q(`[data-event-path="${P('Review')}"]`)!.classList).not.toContain('ring-primary');
 
 		eventCalendarViewStore.closePopover();
 		block.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
@@ -285,8 +309,60 @@ describe('EventTimeGrid: layout', () => {
 	});
 
 	it('scrolls to dayStartHour on mount', () => {
+		// The mount reads Date.now(): pin a morning on the shown week so the
+		// result does not depend on the real date. jsdom has no layout, so the
+		// clock sits before the start hour to keep the line out of the way.
+		vi.useFakeTimers({ toFake: ['Date'] });
+		vi.setSystemTime(new Date(2026, 10, 10, 7, 30));
+		try {
+			settingsStore.updateEventCalendar({ dayStartHour: 8 });
+			mountGrid();
+
+			expect(q('[data-time-grid]')!.scrollTop).toBe(512);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+});
+
+describe('EventTimeGrid: mount scroll to the now-line', () => {
+	// jsdom has no layout: give the scroller a 600 px viewport and the sticky
+	// header 90 px, so the visible body is 510 px.
+	beforeEach(() => {
+		vi.useFakeTimers({ toFake: ['Date'] });
+		vi.spyOn(Element.prototype, 'clientHeight', 'get').mockImplementation(function (this: Element) {
+			return this.hasAttribute('data-time-grid') ? 600 : 0;
+		});
+		vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockImplementation(function (this: HTMLElement) {
+			return this.hasAttribute('data-time-grid-header') ? 90 : 0;
+		});
 		settingsStore.updateEventCalendar({ dayStartHour: 8 });
+	});
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+		vi.useRealTimers();
+	});
+
+	it('reads the instant at mount, not a stale store clock, and opens with a late line a third down', () => {
+		eventCalendarViewStore.setNow(new Date(2026, 10, 10, 8, 0).getTime());
+		vi.setSystemTime(new Date(2026, 10, 10, 22, 15));
 		mountGrid();
+
+		// 22:15 is 1424 px down; a third of the 510 px body above it is 170 px.
+		expect(q('[data-time-grid]')!.scrollTop).toBe(1424 - 170);
+	});
+
+	it('keeps the start-hour scroll at a morning clock', () => {
+		vi.setSystemTime(new Date(2026, 10, 10, 9, 30));
+		mountGrid();
+
+		expect(q('[data-time-grid]')!.scrollTop).toBe(512);
+	});
+
+	it('keeps the start-hour scroll late in the evening when today is not visible', () => {
+		vi.setSystemTime(new Date(2026, 10, 10, 22, 15));
+		mountGrid(weekDays('2026-11-17', 1));
 
 		expect(q('[data-time-grid]')!.scrollTop).toBe(512);
 	});
@@ -311,6 +387,16 @@ describe('EventTimeGrid: accessibility and headers', () => {
 		expect(headers.map((h) => h.getAttribute('aria-pressed'))).toEqual(['false', 'true', 'false', 'false', 'false', 'false', 'false']);
 		expect(headers[1].getAttribute('aria-label')).toBe('Tuesday, November 10, 2026, selected, open day view');
 		expect(headers[2].getAttribute('aria-label')).toBe('Wednesday, November 11, 2026');
+	});
+
+	it('marks a today header that is not selected with weight and a ring, not hue alone', () => {
+		eventCalendarViewStore.setNow(new Date(2026, 10, 12, 10, 0).getTime());
+		mountGrid();
+		const number = (key: string) => q(`[data-day-header="${key}"]`)!.querySelector('span:last-child')!;
+		for (const cls of ['text-primary', 'font-semibold', 'ring-1', 'ring-inset', 'ring-primary']) {
+			expect(number('2026-11-12').classList, cls).toContain(cls);
+		}
+		expect(number('2026-11-11').classList).not.toContain('ring-primary');
 	});
 
 	it('selects a day on the first click and opens day view on the second', () => {
@@ -361,6 +447,21 @@ describe('EventTimeGrid: daily note action', () => {
 		expect(eventCalendarViewStore.view).toBe('week');
 	});
 
+	it('hides the action off today until its header is hovered or the button focused', () => {
+		unregister = eventCalendarDailyNoteStore.register(() => Promise.resolve());
+		mountGrid();
+
+		const other = q<HTMLButtonElement>('[data-daily-note="2026-11-12"]')!;
+		expect(other.classList.contains('opacity-0')).toBe(true);
+		expect(other.classList.contains('group-hover/day:opacity-100')).toBe(true);
+		expect(other.classList.contains('focus-visible:opacity-100')).toBe(true);
+		expect(other.closest('.group\\/day')?.contains(q('[data-day-header="2026-11-12"]'))).toBe(true);
+		expect(other.hasAttribute('title')).toBe(false);
+
+		const today = q<HTMLButtonElement>('[data-daily-note="2026-11-10"]')!;
+		expect(today.classList.contains('opacity-0')).toBe(false);
+	});
+
 	it('drops the action when the opener is unregistered', () => {
 		unregister = eventCalendarDailyNoteStore.register(() => Promise.resolve());
 		mountGrid();
@@ -387,7 +488,7 @@ describe('EventTimeGrid: all-day lane', () => {
 		chip.click();
 		flushSync();
 		expect(eventCalendarViewStore.popover?.path).toBe(P('Off'));
-		expect(chip.className).toContain('ring-primary/70');
+		expect(chip.classList).toContain('ring-primary');
 		expect(openFileInEditor).not.toHaveBeenCalled();
 	});
 
@@ -896,5 +997,58 @@ describe('EventTimeGrid: task lane', () => {
 		mountGrid(['2026-11-10']);
 
 		expect(qa('[data-calendar-task]').map((c) => c.textContent?.trim())).toEqual(['Gym']);
+	});
+});
+
+describe('EventTimeGrid: a discard releases pointer capture', () => {
+	const body = () => q('[data-time-grid-body]')!;
+	/** Pointer ids passed to `releasePointerCapture`. */
+	let released: number[];
+
+	/** Mounts the grid with jsdom's missing pointer-capture API stubbed on the body. */
+	function mountWithCapture() {
+		mountGrid();
+		const el = body();
+		el.getBoundingClientRect = () => ({ left: 0, top: 0, width: 700, height: 1440, right: 700, bottom: 1440, x: 0, y: 0, toJSON: () => ({}) });
+		const captured = new Set<number>();
+		el.setPointerCapture = (id: number) => void captured.add(id);
+		el.hasPointerCapture = (id: number) => captured.has(id);
+		el.releasePointerCapture = (id: number) => {
+			captured.delete(id);
+			released.push(id);
+		};
+	}
+
+	function press() {
+		body().dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, pointerType: 'mouse', pointerId: 7 }));
+		flushSync();
+	}
+
+	beforeEach(() => {
+		released = [];
+		target.setAttribute('data-event-calendar', '');
+	});
+
+	it('an Escape discard releases the gesture\'s pointer', () => {
+		mountWithCapture();
+		press();
+
+		document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+		flushSync();
+
+		expect(released).toEqual([7]);
+		expect(eventCalendarViewStore.gestureLive).toBe(false);
+	});
+
+	it('focus leaving the calendar releases the gesture\'s pointer', () => {
+		mountWithCapture();
+		const outside = document.body.appendChild(document.createElement('input'));
+		press();
+
+		outside.focus();
+		flushSync();
+
+		expect(released).toEqual([7]);
+		expect(eventCalendarViewStore.gestureLive).toBe(false);
 	});
 });

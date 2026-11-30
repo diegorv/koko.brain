@@ -5,16 +5,16 @@
 //! and uses `serde_json::Value` for arbitrary frontmatter so the
 //! TS-side `FrontmatterValue` recursive type maps directly. Tags are
 //! produced by `vault::parsing::extract_tags_strict` (Phase 1.3), which
-//! mirrors `tags.logic.ts::extractAllTags` exactly. The permissive
+//! mirrors `utils/tag-extraction.ts::extractAllTags` exactly. The permissive
 //! `search::fts_logic::extract_tags` keeps its own broader rules for FTS
 //! recall and intentionally diverges from this one.
 
 use crate::utils::fs::is_view_filename;
 use crate::vault::parsing::{
-	extract_outgoing_links, extract_tags_strict, extract_tasks, normalize_type_casing,
-	parse_frontmatter, parse_frontmatter_raw_yaml, strip_frontmatter,
+	extract_outgoing_links, extract_tags_strict, extract_tasks_and_headings,
+	normalize_type_casing, parse_frontmatter, parse_frontmatter_raw_yaml, strip_frontmatter,
 };
-use crate::vault::task::Task;
+use crate::vault::task::{Task, TaskHeading};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use std::collections::BTreeMap;
@@ -29,7 +29,8 @@ const SNIPPET_MAX_LEN: usize = 280;
 /// `position` is the byte offset of the opening `[[` in the original
 /// content (before any frontmatter or code-fence stripping), so callers
 /// that compute snippets can index directly into the note's raw bytes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, ts_rs::TS)]
+#[ts(export)]
 #[serde(rename_all = "camelCase")]
 pub struct WikiLink {
 	/// The wikilink target as written, after trimming surrounding whitespace
@@ -47,7 +48,8 @@ pub struct WikiLink {
 /// One outgoing wikilink already resolved against the `VaultIndex` —
 /// returned by `get_outgoing_links_v2` to the `OutgoingLinksPanel`.
 /// Mirrors `outgoing-links.types.ts::OutgoingLink`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[ts(export)]
 #[serde(rename_all = "camelCase")]
 pub struct OutgoingLink {
 	/// The wikilink target as written, after trimming the alias / heading.
@@ -56,7 +58,7 @@ pub struct OutgoingLink {
 	pub alias: Option<String>,
 	/// Optional heading or block reference following `#`. `None` when absent.
 	pub heading: Option<String>,
-	/// Absolute path the wikilink resolved to via the `by_path` cache.
+	/// Absolute path the wikilink resolved to via the `VaultIndex` resolution caches.
 	/// `None` for broken links (target file does not exist in the vault).
 	pub resolved_path: Option<String>,
 	/// Byte offset of the opening `[[` in the source content.
@@ -65,14 +67,15 @@ pub struct OutgoingLink {
 
 /// One per-note record returned by `get_all_property_records` — the
 /// projection consumed by the TS `collection.service` / kb-api. Mirrors
-/// the existing TS `NoteRecord` shape one-for-one (`name`, `basename`,
+/// the TS `PropertyIndexRecord` shape one-for-one (`name`, `basename`,
 /// `folder`, `ext`, `mtime` ms, `ctime` ms, `size`, `properties`).
 ///
 /// IMPORTANT: `mtime` and `ctime` are MILLISECONDS here (TS-side
 /// expectation) — the source `NoteEntry.modified_at` / `created_at` are
-/// SECONDS. The conversion happens in `commands::vault::all_records`.
+/// SECONDS. The conversion happens in `commands::vault::project_note_record`.
 /// Phase 8.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ts_rs::TS)]
+#[ts(export)]
 #[serde(rename_all = "camelCase")]
 pub struct NoteRecord {
 	/// Absolute filesystem path.
@@ -104,7 +107,8 @@ pub struct NoteRecord {
 /// One unlinked mention of a vault note in the active note's body —
 /// returned by `get_outgoing_unlinked_mentions_v2`. Mirrors
 /// `outgoing-links.types.ts::OutgoingUnlinkedMention`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[ts(export)]
 #[serde(rename_all = "camelCase")]
 pub struct OutgoingUnlinkedMention {
 	/// Note name (basename without `.md` / `.markdown`).
@@ -117,7 +121,8 @@ pub struct OutgoingUnlinkedMention {
 
 /// A backlink from a frontmatter relationship field.
 /// Carries the source entry info plus the relationship type label.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[ts(export)]
 #[serde(rename_all = "camelCase")]
 pub struct RelationshipBacklink {
 	/// Absolute path of the note that references the target.
@@ -134,7 +139,8 @@ pub struct RelationshipBacklink {
 /// `update_note_in_index`. The field set is fixed across the migration:
 /// every consumer command (`get_backlinks_v2`, `get_outgoing_links_v2`,
 /// etc.) returns slices or projections of this type.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default, ts_rs::TS)]
+#[ts(export)]
 #[serde(rename_all = "camelCase")]
 pub struct NoteEntry {
 	/// Absolute filesystem path. Frontend keeps absolute paths everywhere
@@ -142,7 +148,7 @@ pub struct NoteEntry {
 	/// path round-trips IPC without normalization.
 	pub path: String,
 	/// File name without the `.md` / `.markdown` extension. Equivalent to
-	/// `backlinks.logic.ts::getNoteName(path)`.
+	/// `wikilink-resolution.logic.ts::getNoteName(path)`.
 	pub title: String,
 	/// Parsed YAML frontmatter. Empty when the file has no frontmatter or
 	/// the frontmatter failed to parse. Values are stored as
@@ -176,15 +182,21 @@ pub struct NoteEntry {
 	/// the file.
 	pub snippet: String,
 	/// Markdown task list items in document order. Phase 7 — populated by
-	/// `vault::parsing::extract_tasks` at construction time. Empty Vec when
+	/// `vault::parsing::extract_tasks_and_headings` at construction time. Empty Vec when
 	/// the note has no tasks.
 	pub tasks: Vec<Task>,
+	/// The note's headings in document order, outside frontmatter and fenced
+	/// code, which `Task.heading` indexes into. Empty when the note has no
+	/// tasks, and then omitted on the wire.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub task_headings: Vec<TaskHeading>,
 	/// Document type from the `_type` frontmatter key (after alias resolution;
 	/// the bare `type` spelling resolves to `_type`).
 	/// Casing normalized: first letter uppercase, rest preserved.
 	/// `None` when the note has no type field.
 	pub is_a: Option<String>,
-	/// Lifecycle flag: note has been explicitly organized. Default `false`.
+	/// Lifecycle flag: note is organized. Only a YAML boolean `_organized: false`
+	/// makes it `false`; a missing or non-boolean `_organized` reads as `true`.
 	pub organized: bool,
 	/// Lifecycle flag: note is archived (hidden from default views). Default `false`.
 	pub archived: bool,
@@ -220,6 +232,10 @@ impl NoteEntry {
 	/// directly. Phase 8 — `scan_vault_v2` and `update_note_in_index` pass
 	/// these in from `fs::metadata`. The simpler `from_content` keeps
 	/// existing callers (and tests) working with default `0` values.
+	///
+	/// A `.view` path builds [`NoteEntry::from_view_frontmatter`] over the
+	/// whole file parsed as YAML, so no link, tag or task syntax inside the
+	/// view's YAML reaches the index.
 	pub fn from_content_full(
 		path: String,
 		content: &str,
@@ -227,15 +243,15 @@ impl NoteEntry {
 		created_at: i64,
 		size: u64,
 	) -> Self {
+		if is_view_filename(&path) {
+			let frontmatter = parse_frontmatter_raw_yaml(content);
+			return Self::from_view_frontmatter(path, frontmatter, modified_at, created_at, size);
+		}
 		let title = extract_title_from_path(&path);
-		let frontmatter = if is_view_filename(&path) {
-			parse_frontmatter_raw_yaml(content)
-		} else {
-			parse_frontmatter(content)
-		};
+		let frontmatter = parse_frontmatter(content);
 		let outgoing_links = extract_outgoing_links(content);
 		let tags = extract_tags_strict(content);
-		let tasks = extract_tasks(content);
+		let (tasks, task_headings) = extract_tasks_and_headings(content);
 		let is_a = extract_is_a(&frontmatter);
 		let organized = frontmatter
 			.get("_organized")
@@ -262,6 +278,7 @@ impl NoteEntry {
 			word_count,
 			snippet,
 			tasks,
+			task_headings,
 			is_a,
 			organized,
 			archived,
@@ -273,17 +290,46 @@ impl NoteEntry {
 		}
 	}
 
+	/// Builds the entry of a `.view`: its YAML keys, path, timestamps, size
+	/// and the lifecycle flags read from those keys. A view is no note, so
+	/// `is_a` is `None` and links, tags, tasks, relationships, `word_count`
+	/// and `snippet` stay empty.
+	///
+	/// `rename_note_inner` also calls it with a note's kept frontmatter
+	/// when a `.md` -> `.view` rename cannot re-read the file.
+	pub fn from_view_frontmatter(
+		path: String,
+		frontmatter: BTreeMap<String, JsonValue>,
+		modified_at: i64,
+		created_at: i64,
+		size: u64,
+	) -> Self {
+		Self {
+			title: extract_title_from_path(&path),
+			organized: frontmatter
+				.get("_organized")
+				.and_then(|v| v.as_bool())
+				.unwrap_or(true),
+			archived: extract_bool_flag(&frontmatter, "_archived"),
+			favorite: extract_bool_flag(&frontmatter, "_favorite"),
+			path,
+			frontmatter,
+			modified_at,
+			created_at,
+			size,
+			..Default::default()
+		}
+	}
+
 	/// Returns this entry re-keyed to `new_path`, recomputing the
 	/// path-derived `title`. Every other field is either parsed from the
 	/// note's content or read from filesystem metadata, so a rename or
 	/// move within one extension family needs no re-read and no re-parse.
 	///
-	/// One exception: `frontmatter` is path-dependent across the
-	/// `.md` / `.view` boundary, because `from_content_full` picks
-	/// `parse_frontmatter_raw_yaml` vs `parse_frontmatter` via
-	/// `is_view_filename`. A `.md` -> `.view` rename (or the reverse)
-	/// therefore carries frontmatter parsed in the previous mode until
-	/// the next save or full rescan re-reads the file.
+	/// Across the `.md` / `.view` boundary the whole entry is
+	/// path-dependent (`from_content_full` parses a `.view` as YAML only),
+	/// so `rename_note_inner` re-reads the file there instead of calling
+	/// this.
 	///
 	/// Used by `commands::vault::rename_note_inner` to re-key the
 	/// `VaultIndex` after a file or folder rename.
@@ -294,16 +340,19 @@ impl NoteEntry {
 	}
 }
 
-/// Extracts the title from a file path: filename without `.md` /
-/// `.markdown` suffix. Equivalent to
-/// `backlinks.logic.ts::getNoteName(path)`.
+/// Extracts the title from a file path: filename without its `.md` /
+/// `.markdown` / `.view` suffix, matched in any case like
+/// `utils::fs::is_markdown_filename`. Equivalent to
+/// `wikilink-resolution.logic.ts::getNoteName(path)` for those extensions.
 fn extract_title_from_path(path: &str) -> String {
 	let name = path.rsplit('/').next().unwrap_or(path);
-	name.strip_suffix(".md")
-		.or_else(|| name.strip_suffix(".markdown"))
-		.or_else(|| name.strip_suffix(".view"))
-		.or_else(|| name.strip_suffix(".VIEW"))
-		.unwrap_or(name)
+	let lower = name.to_ascii_lowercase();
+	// ASCII lowercasing keeps byte offsets, and the matched suffix is
+	// ASCII, so the cut falls on a char boundary of `name`.
+	[".md", ".markdown", ".view"]
+		.iter()
+		.find(|ext| lower.ends_with(*ext))
+		.map_or(name, |ext| &name[..name.len() - ext.len()])
 		.to_string()
 }
 
@@ -522,6 +571,7 @@ mod tests {
 			word_count: 215,
 			snippet: "This is the first paragraph.".to_string(),
 			tasks: Vec::new(),
+			task_headings: vec![TaskHeading { level: 2, text: "A".to_string(), line: 3 }],
 			is_a: None,
 			organized: false,
 			archived: false,
@@ -548,6 +598,7 @@ mod tests {
 			"wordCount",
 			"snippet",
 			"tasks",
+			"taskHeadings",
 			"isA",
 			"organized",
 			"archived",
@@ -619,7 +670,8 @@ mod tests {
 			size: 100,
 			word_count: 10,
 			snippet: "snip".to_string(),
-			tasks: Vec::new(),
+			tasks: vec![Task { text: "t".to_string(), heading: Some(0), ..Default::default() }],
+			task_headings: vec![TaskHeading { level: 1, text: "H".to_string(), line: 1 }],
 			is_a: None,
 			organized: false,
 			archived: false,
@@ -658,6 +710,13 @@ mod tests {
 	fn from_content_strips_markdown_extension_for_title() {
 		let entry = NoteEntry::from_content("/abs/Wiki Page.markdown".into(), "", 0);
 		assert_eq!(entry.title, "Wiki Page");
+	}
+
+	#[test]
+	fn title_strip_ignores_extension_case() {
+		assert_eq!(NoteEntry::from_content("/abs/Projects.View".into(), "", 0).title, "Projects");
+		assert_eq!(NoteEntry::from_content("/abs/Note.MD".into(), "", 0).title, "Note");
+		assert_eq!(NoteEntry::from_content("/abs/Wiki.Markdown".into(), "", 0).title, "Wiki");
 	}
 
 	#[test]
@@ -719,7 +778,7 @@ mod tests {
 		let content = format!("---\n---\n{line}");
 		let entry = NoteEntry::from_content("/n.md".into(), &content, 0);
 		assert!(entry.snippet.len() <= 280);
-		assert!(entry.snippet.len() > 0);
+		assert!(!entry.snippet.is_empty());
 		assert!(entry.snippet.is_char_boundary(entry.snippet.len()));
 	}
 
@@ -1025,5 +1084,44 @@ mod tests {
 			"/vault/note.md".into(), content, 0, 0, 50,
 		);
 		assert!(entry.frontmatter.is_empty());
+	}
+
+	/// View YAML that a note parse would read as links, tags, a task,
+	/// relationships and a type.
+	const VIEW_WITH_NOTE_SYNTAX: &str = "_rail: true\n_sidebar_label: Projects\n_archived: true\n_favorite: true\n_type: Event\n_belongs_to: \"[[Proj]]\"\nrelated: \"[[Other]]\"\nname: #Projects\n_color: #ff0000\nsource: \"[[Foo]]\"\nnotes: |\n  - [ ] x\n  more words here\nviews:\n  - type: table\n    name: All\n";
+
+	#[test]
+	fn from_content_full_view_carries_only_its_yaml_keys() {
+		for path in ["/vault/Projects.view", "/vault/Projects.View"] {
+			let entry = NoteEntry::from_content_full(path.into(), VIEW_WITH_NOTE_SYNTAX, 7, 5, 99);
+			assert_eq!(entry.path, path);
+			assert_eq!(entry.title, "Projects", "{path}");
+			assert!(entry.outgoing_links.is_empty(), "{path}: links {:?}", entry.outgoing_links);
+			assert!(entry.tags.is_empty(), "{path}: tags {:?}", entry.tags);
+			assert!(entry.tasks.is_empty(), "{path}: tasks {:?}", entry.tasks);
+			assert!(entry.belongs_to.is_empty(), "{path}");
+			assert!(entry.related_to.is_empty(), "{path}");
+			assert!(entry.has_many.is_empty(), "{path}");
+			assert!(entry.relationships.is_empty(), "{path}: {:?}", entry.relationships);
+			assert_eq!(entry.is_a, None, "{path}");
+			assert_eq!(entry.word_count, 0, "{path}");
+			assert_eq!(entry.snippet, "", "{path}");
+			assert_eq!((entry.modified_at, entry.created_at, entry.size), (7, 5, 99));
+			assert!(entry.organized, "{path}: a view without `_organized` is organized");
+			assert!(entry.archived, "{path}");
+			assert!(entry.favorite, "{path}");
+			assert_eq!(entry.frontmatter.get("_rail"), Some(&serde_json::json!(true)));
+			assert_eq!(
+				entry.frontmatter.get("_sidebar_label").and_then(|v| v.as_str()),
+				Some("Projects"),
+			);
+			assert_eq!(entry.frontmatter.get("_type").and_then(|v| v.as_str()), Some("Event"));
+		}
+	}
+
+	#[test]
+	fn from_content_full_view_reads_organized_false() {
+		let entry = NoteEntry::from_content_full("/vault/a.view".into(), "_organized: false\n", 0, 0, 0);
+		assert!(!entry.organized);
 	}
 }

@@ -1,24 +1,37 @@
 import { readTextFile } from '@tauri-apps/plugin-fs';
+import Kanban from '@lucide/svelte/icons/kanban';
 import { createFile } from '#lib/core/filesystem/fs.service.js';
 import { createEmptyKanbanBoard, serializeKanbanBoard, extractCardWikilinks } from './kanban.logic';
 import { kanbanStore } from './kanban.store.svelte';
 import { fsStore } from '#lib/core/filesystem/fs.store.svelte.js';
-import { flattenFileTree } from '#lib/features/quick-switcher/quick-switcher.logic.js';
-import { buildResolutionCache, resolveWikilinkCached } from '#lib/features/backlinks/backlinks.logic.js';
+import { vaultStore } from '#lib/core/vault/vault.store.svelte.js';
+import { flattenFileTree } from '#lib/core/filesystem/file-entries.logic.js';
+import { buildResolutionCache, resolveWikilinkCached } from '#lib/core/filesystem/wikilink-resolution.logic.js';
 import { stripFrontmatter } from '#lib/core/markdown-editor/extensions/live-preview/embed-resolver.logic.js';
+import { railRegistryStore } from '#lib/features/rail-shell/rail-registry.store.svelte.js';
 import { error } from '#lib/utils/debug.js';
 
 /**
  * Creates a new `.kanban` file with an empty board (To Do, In Progress, Done).
- * Returns the file path on success, or null on failure.
+ * Returns the file path; a failure propagates from `createFile`.
  */
-export async function createKanbanFile(parentPath: string): Promise<string | null> {
-	try {
-		return await createFile(parentPath, 'Untitled.kanban', serializeKanbanBoard(createEmptyKanbanBoard()));
-	} catch (err) {
-		error('KANBAN', 'Failed to create kanban file:', err);
-		return null;
-	}
+export async function createKanbanFile(parentPath: string): Promise<string> {
+	return createFile(parentPath, 'Untitled.kanban', serializeKanbanBoard(createEmptyKanbanBoard()));
+}
+
+/**
+ * Adds "New kanban board" to the Files navigator's folder menu: the rail
+ * shell may not import plugins (ADR 0003). Returns an unregister function;
+ * `initializeVault` registers it and `teardownVault` unregisters it.
+ */
+export function registerKanbanFolderCreator(): () => void {
+	return railRegistryStore.registerFolderCreator({
+		id: 'kanban',
+		label: 'New kanban board',
+		icon: Kanban,
+		fileName: 'Untitled.kanban',
+		create: createKanbanFile,
+	});
 }
 
 /** Resets all kanban state (called during vault teardown) */
@@ -58,7 +71,7 @@ export async function loadLinkedFileContent(cardText: string): Promise<string> {
 	try {
 		const allFilePaths = flattenFileTree(fsStore.fileTree).map((f) => f.path);
 		const cache = buildResolutionCache(allFilePaths);
-		const resolved = resolveWikilinkCached(target, cache);
+		const resolved = resolveWikilinkCached(target, cache, vaultStore.path);
 
 		if (!resolved) {
 			linkedContentCache.set(cardText, '');

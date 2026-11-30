@@ -2,8 +2,10 @@
 
 %%
 COMO TESTAR:
-- Copie todo o conteudo de queryjs-examples/ para a raiz do vault
-- Isso inclui: daily notes, meeting notes, weekly note, project notes, e a pasta __system/
+- Every block reads only notes in this folder and its subfolders (`` kb.pages(`"${kb.current().file.folder}"`) ``), so it lists the same notes whether this folder is its own vault or nested in a large one
+- The data comes from the fake notes in `data/`: 7 daily notes (2026-02-09..15), 3 meetings, 2 projects, 2 bugs, 1 backlog task
+- The counts below assume this folder holds only its own files: 39 notes (24 test notes + 15 in `data/`)
+- Sections 3 and 5 load their kb.view() script from `__system/queryjs/` at the vault root: a script path cannot be relative to the note (see help/examples/SCOPING.md), so copy that folder to the vault root for them
 - Abra ESTE arquivo no vault
 - Os blocos queryjs devem renderizar resultados inline
 %%
@@ -22,7 +24,7 @@ Aqui testamos o script inline para validar que a API funciona:
 
 ```queryjs
 // Versao simplificada do meeting-list usando whereTag()
-const meetings = kb.pages().whereTag('type/meeting')
+const meetings = kb.pages(`"${kb.current().file.folder}"`).whereTag('type/meeting')
 
 kb.header(3, `Todas as reunioes (${meetings.length})`)
 kb.list(meetings.file.link)
@@ -30,9 +32,8 @@ kb.list(meetings.file.link)
 
 %%
 ESPERADO:
-- Header h3 "Todas as reunioes (N)"
-- Lista com links clicaveis para meeting-standup-feb13, meeting-retro-feb13, meeting-planning-feb10
-- 3 meetings no total (se todos os exemplos estao no vault)
+- Header h3 "Todas as reunioes (3)"
+- Lista com links clicaveis para meeting-standup-feb13, meeting-retro-feb13, meeting-planning-feb10 (todas em data/)
 %%
 
 ## 2. Meeting List Completo (inline) — Filtro por data
@@ -40,7 +41,7 @@ ESPERADO:
 ```queryjs
 const targetDate = kb.date("2026-02-13");
 
-const resultado = kb.pages()
+const resultado = kb.pages(`"${kb.current().file.folder}"`)
     .whereTag('type/meeting')
     .whereDate('created', targetDate, targetDate);
 
@@ -100,7 +101,7 @@ const fields = [
 // getDaysInRange replaces manual loop
 const diasSemana = kb.getDaysInRange(weekStart, weekEnd);
 
-const allDaily = kb.pages('#type/journal/daily');
+const allDaily = kb.pages(`"${kb.current().file.folder}"`).whereTag('type/journal/daily');
 
 kb.paragraph(`Encontrados ${allDaily.length} daily notes com tag type/journal/daily`)
 
@@ -132,8 +133,8 @@ ESPERADO:
 - Texto "7 notas encontradas na semana de 2026-02-09"
 - Tabela com 7 linhas (Mon-Sun) e 7 colunas (Dia + 6 metricas)
 - Valores variam de 0 a 5
-- Wednesday (11/02) tem valores mais baixos
-- Thursday (12/02) tem valores mais altos
+- Wednesday (11/02) tem valores mais baixos (2, 2, 3, 3, 0, 0)
+- Thursday (12/02) tem valores mais altos (5, 5, 5, 5, 4, 5)
 %%
 
 ## 5. Weekly Tracking Chart via kb.view()
@@ -154,7 +155,7 @@ try {
 
 %%
 ESPERADO:
-- Se carregado de dentro do weekly-2026-W07.md (que tem created: 2026-02-09):
+- Se carregado de dentro do weekly-2026-W07.md (fica em help/examples/queryjs-features/, nao nesta pasta; tem created: 2026-02-09):
   - Radar chart com 7 datasets (um por dia)
   - Cores diferentes para cada dia (azul, verde, laranja, roxo, rosa, teal, amarelo)
   - Tabela "Weekly Averages" com barras visuais (blocos unicode)
@@ -211,7 +212,7 @@ ESPERADO:
 ## 7. DataArray — Proxy e Chaining
 
 ```queryjs
-const pages = kb.pages()
+const pages = kb.pages(`"${kb.current().file.folder}"`)
 
 kb.header(3, "DataArray Proxy e Chaining")
 kb.paragraph(`Total de paginas: ${pages.length}`)
@@ -225,7 +226,7 @@ const allTags = pages.file.tags.distinct()
 kb.paragraph(`Tags unicas: ${allTags.join(", ")}`)
 
 // Chaining complexo
-const projectPages = kb.pages('#type/project')
+const projectPages = kb.pages(`"${kb.current().file.folder}"`).whereTag('type/project')
     .sort(p => p.priority)
     .limit(5)
 
@@ -238,9 +239,9 @@ kb.table(
 
 %%
 ESPERADO:
-- Total de paginas: numero com todas as notas no vault
-- Basenames: lista separada por virgula com todos os nomes
-- Tags unicas: lista sem duplicatas de todas as tags do vault
+- Total de paginas: 39 (24 notas de teste + 15 em data/)
+- Basenames: lista separada por virgula com os 39 nomes
+- Tags unicas: as 19 tags desta pasta, sem duplicatas
 - Tabela de projetos ordenada por prioridade
   - project-kokobrain (priority: 1, status: active)
   - project-garden (priority: 3, status: planning)
@@ -249,7 +250,7 @@ ESPERADO:
 ## 8. Projetos Ativos — Filtro por Frontmatter
 
 ```queryjs
-const ativos = kb.pages()
+const ativos = kb.pages(`"${kb.current().file.folder}"`)
     .where(p => p.status === "active")
 
 kb.header(3, `Projetos Ativos (${ativos.length})`)
@@ -275,15 +276,15 @@ for (const p of ativos) {
 
 %%
 ESPERADO:
-- Header "Projetos Ativos (1)" (apenas project-kokobrain tem status: active)
-- Card estilizado com borda verde e badge "P1"
+- Header "Projetos Ativos (4)": o filtro e so status: active, entao alem de project-kokobrain entram bug-login-timeout, 18-frontmatter e 21-combined-stress
+- Cards estilizados com borda verde; badges: project-kokobrain "P1", bug-login-timeout "Phigh", 18-frontmatter "P3", 21-combined-stress sem badge
 - Demonstra kb.el() + DOM manipulation direta
 %%
 
 ## 9. GroupBy — Notas Agrupadas por Tag
 
 ```queryjs
-const meetings = kb.pages('#type/meeting')
+const meetings = kb.pages(`"${kb.current().file.folder}"`).whereTag('type/meeting')
 const grouped = meetings.groupBy(p => {
     const teamTag = p.file.tags.find(t => t.startsWith('team/'))
     return teamTag ? teamTag.replace('team/', '') : 'sem-time'
@@ -297,8 +298,8 @@ for (const group of grouped) {
 
 %%
 ESPERADO:
-- "Time: engineering (2)" com standup e retro
-- "Time: product (1)" com planning
+- "Time: product (1)" com planning (primeiro na ordem do indice)
+- "Time: engineering (2)" com retro e standup
 - Proxy .file.link funciona dentro de group.rows (DataArray)
 %%
 
@@ -306,7 +307,7 @@ ESPERADO:
 
 ```queryjs
 // Busca o daily de 13/02 que tem links para meetings
-const daily13 = kb.pages()
+const daily13 = kb.pages(`"${kb.current().file.folder}"`)
     .where(p => p.file.basename === "daily-2026-02-13")
     .first()
 
@@ -327,12 +328,13 @@ if (daily13) {
         kb.paragraph("Nenhum inlink encontrado")
     }
 } else {
-    kb.paragraph("daily-2026-02-13 nao encontrado no vault")
+    kb.paragraph("daily-2026-02-13 nao encontrado nesta pasta")
 }
 ```
 
 %%
 ESPERADO:
-- Outlinks de daily-2026-02-13: meeting-standup-feb13, meeting-retro-feb13
+- Outlinks (2) de daily-2026-02-13: meeting-standup-feb13, meeting-retro-feb13
+- Inlinks (2): as mesmas duas reunioes, que linkam de volta para o daily
 - Os outlinks dependem do backlinksStore ter indexado os [[wikilinks]] no conteudo
 %%

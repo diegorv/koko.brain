@@ -5,7 +5,7 @@ import {
 	extractHeadingsFromContent,
 	extractBlockIdsFromContent,
 } from '#lib/core/markdown-editor/extensions/wikilink/completion.logic.js';
-import type { FileEntry } from '#lib/features/quick-switcher/quick-switcher.logic.js';
+import type { FileEntry } from '#lib/core/filesystem/file-entries.logic.js';
 
 describe('detectWikilinkContext', () => {
 	it('returns null when cursor is not inside wikilink brackets', () => {
@@ -220,5 +220,15 @@ describe('extractBlockIdsFromContent', () => {
 	it('handles block ID with hyphen and underscore', () => {
 		const content = 'Line ^block-id_v2';
 		expect(extractBlockIdsFromContent(content)).toEqual(['block-id_v2']);
+	});
+
+	it('skips trailing block links and exponents', () => {
+		const content = '- Source: [[Meeting#^abc123]]\n![[Meeting#^abc123]]\nArea is 5 m^2\nReal ^real-id';
+		expect(extractBlockIdsFromContent(content)).toEqual(['real-id']);
+	});
+
+	it('handles CRLF line endings', () => {
+		const content = 'First ^one\r\nSecond ^two\r\n';
+		expect(extractBlockIdsFromContent(content)).toEqual(['one', 'two']);
 	});
 });

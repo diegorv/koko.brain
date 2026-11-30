@@ -10,7 +10,6 @@ describe('searchStore', () => {
 		expect(searchStore.query).toBe('');
 		expect(searchStore.results).toEqual([]);
 		expect(searchStore.isSearching).toBe(false);
-		expect(searchStore.isOpen).toBe(false);
 	});
 
 	it('setQuery updates query', () => {
@@ -29,30 +28,80 @@ describe('searchStore', () => {
 		expect(searchStore.isSearching).toBe(true);
 	});
 
-	it('setOpen updates open state', () => {
-		searchStore.setOpen(true);
-		expect(searchStore.isOpen).toBe(true);
+	it('searchError starts null, holds the set error and is cleared by reset', () => {
+		expect(searchStore.searchError).toBeNull();
+		searchStore.setSearchError('No model');
+		expect(searchStore.searchError).toBe('No model');
+		searchStore.setSearchError(null);
+		expect(searchStore.searchError).toBeNull();
+		searchStore.setSearchError('No model');
+		searchStore.reset();
+		expect(searchStore.searchError).toBeNull();
 	});
 
-	it('toggle flips isOpen', () => {
-		searchStore.toggle();
-		expect(searchStore.isOpen).toBe(true);
-		searchStore.toggle();
-		expect(searchStore.isOpen).toBe(false);
+	it('resultsCapped starts false, holds the set flag and is cleared by reset', () => {
+		expect(searchStore.resultsCapped).toBe(false);
+		searchStore.setResultsCapped('text', true);
+		expect(searchStore.resultsCapped).toBe(true);
+		searchStore.setResultsCapped('text', false);
+		expect(searchStore.resultsCapped).toBe(false);
+		searchStore.setResultsCapped('text', true);
+		searchStore.reset();
+		expect(searchStore.resultsCapped).toBe(false);
+	});
+
+	it('resultsCapped reads the flag of the current mode', () => {
+		searchStore.setResultsCapped('text', true);
+		searchStore.setMode('semantic');
+		expect(searchStore.resultsCapped).toBe(false);
+		searchStore.setResultsCapped('semantic', true);
+		searchStore.setMode('hybrid');
+		expect(searchStore.resultsCapped).toBe(false);
+		searchStore.setMode('text');
+		expect(searchStore.resultsCapped).toBe(true);
+	});
+
+	it('clearResultsCapped clears the flag of every mode', () => {
+		searchStore.setResultsCapped('text', true);
+		searchStore.setResultsCapped('hybrid', true);
+		searchStore.clearResultsCapped();
+		expect(searchStore.resultsCapped).toBe(false);
+		searchStore.setMode('hybrid');
+		expect(searchStore.resultsCapped).toBe(false);
+	});
+
+	it('focusRequest starts at 0, counts each requestFocus and resets to 0', () => {
+		expect(searchStore.focusRequest).toBe(0);
+		searchStore.requestFocus();
+		searchStore.requestFocus();
+		expect(searchStore.focusRequest).toBe(2);
+		searchStore.reset();
+		expect(searchStore.focusRequest).toBe(0);
+	});
+
+	it('handledFocusRequest starts at 0, catches up to focusRequest on markFocusHandled and resets to 0', () => {
+		expect(searchStore.handledFocusRequest).toBe(0);
+		searchStore.requestFocus();
+		searchStore.requestFocus();
+		expect(searchStore.handledFocusRequest).toBe(0);
+		searchStore.markFocusHandled();
+		expect(searchStore.handledFocusRequest).toBe(2);
+		searchStore.reset();
+		expect(searchStore.handledFocusRequest).toBe(0);
 	});
 
 	it('reset clears all state', () => {
 		searchStore.setQuery('test');
 		searchStore.setResults([{}] as any);
 		searchStore.setSearching(true);
-		searchStore.setOpen(true);
+		searchStore.requestFocus();
 
 		searchStore.reset();
 
 		expect(searchStore.query).toBe('');
 		expect(searchStore.results).toEqual([]);
 		expect(searchStore.isSearching).toBe(false);
-		expect(searchStore.isOpen).toBe(false);
+		expect(searchStore.focusRequest).toBe(0);
 	});
 
 	// --- Advanced search state ---
@@ -126,7 +175,7 @@ describe('searchStore', () => {
 	});
 
 	it('setIndexStats updates index stats', () => {
-		const stats = { totalDocuments: 42 };
+		const stats = { totalDocuments: 42, added: 2, updated: 1, removed: 0, unchanged: 39 };
 		searchStore.setIndexStats(stats);
 		expect(searchStore.indexStats).toEqual(stats);
 	});
@@ -170,7 +219,7 @@ describe('searchStore', () => {
 		searchStore.setHybridResults([
 			{ path: 'a.md', title: 'A', combinedScore: 0.5, snippet: '', source: 'text' },
 		]);
-		searchStore.setIndexStats({ totalDocuments: 10 });
+		searchStore.setIndexStats({ totalDocuments: 10, added: 0, updated: 0, removed: 0, unchanged: 10 });
 		searchStore.setIsIndexing(true);
 		searchStore.setSemanticStats({ totalChunks: 50, totalSources: 5, modelLoaded: true });
 		searchStore.setIsSemanticIndexing(true);

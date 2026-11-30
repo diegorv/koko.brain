@@ -22,7 +22,10 @@ function build(doc: string, cursor?: number): DecoSpec[] {
 	const result: DecoSpec[] = [];
 	const iter = set.iter();
 	while (iter.value) {
-		result.push({ from: iter.from, to: iter.to, class: (iter.value.spec as { class: string }).class });
+		// A point decoration spanning text is a `Decoration.replace`: the syntax is
+		// removed from the DOM, reported here as the `replace` sentinel class.
+		const cls = iter.value.point && iter.from < iter.to ? 'replace' : (iter.value.spec as { class: string }).class;
+		result.push({ from: iter.from, to: iter.to, class: cls });
 		iter.next();
 	}
 	return result;
@@ -35,7 +38,7 @@ describe('autolinkHandler — `<url>` autolinks', () => {
 		const doc = 'visit <https://example.com> here\n\nplain';
 		const decos = build(doc, doc.length);
 		const linkText = decos.find((d) => d.class === 'cm-lp-link');
-		const formatting = decos.filter((d) => d.class === 'cm-formatting-inline');
+		const formatting = decos.filter((d) => d.class === 'replace');
 		expect(linkText).toBeDefined();
 		expect(formatting).toHaveLength(2);
 	});
@@ -44,6 +47,12 @@ describe('autolinkHandler — `<url>` autolinks', () => {
 		const doc = 'visit <https://example.com> here';
 		const decos = build(doc, 10);
 		expect(decos.find((d) => d.class === 'cm-lp-link')).toBeUndefined();
+	});
+
+	it('shows source when the cursor is elsewhere on the autolink line', () => {
+		const doc = 'visit <https://example.com> here\nplain';
+		const decos = build(doc, 2); // cursor on "visit"
+		expect(decos).toEqual([]);
 	});
 });
 
@@ -60,7 +69,7 @@ describe('extendedAutolinkHandler — bare https://… URLs', () => {
 	it('does not double-decorate a URL inside [text](url)', () => {
 		// The Link covers `[label](https://example.com)`. The bare URL inside
 		// should NOT also be decorated by the extended autolink handler.
-		const doc = '[label](https://example.com)';
+		const doc = '[label](https://example.com)\nplain';
 		const decos = build(doc, doc.length);
 		// Without linkHandler registered, only extendedAutolinkHandler runs.
 		// It should still skip the URL because the Lezer Link node covers it.
@@ -69,7 +78,7 @@ describe('extendedAutolinkHandler — bare https://… URLs', () => {
 	});
 
 	it('does not double-decorate a URL inside <…>', () => {
-		const doc = 'visit <https://example.com> here';
+		const doc = 'visit <https://example.com> here\nplain';
 		const decos = build(doc, doc.length);
 		// The Autolink covers the URL — extended handler should skip.
 		// Only autolinkHandler emits cm-lp-link.

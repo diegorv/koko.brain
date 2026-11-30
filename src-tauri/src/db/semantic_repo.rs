@@ -94,6 +94,8 @@ pub fn delete_chunks_for_path(conn: &Connection, source_path: &str) -> Result<us
 }
 
 /// Inserts (or replaces) a single chunk with its embedding.
+// One parameter per bound column of the `chunks` row.
+#[allow(clippy::too_many_arguments)]
 pub fn insert_chunk(
 	conn: &Connection,
 	key: &str,
@@ -149,6 +151,21 @@ pub fn get_chunk_hashes_for_path(conn: &Connection, source_path: &str) -> Result
 		})
 		.collect();
 	Ok(map)
+}
+
+/// Returns the raw embedding bytes and `embedded_at` of the chunk stored
+/// under `key` with `content_hash`, or `None` when no such row exists. Used
+/// to copy a stored vector to a re-keyed chunk with the same hash. Matching
+/// the hash too means a row rewritten with other text since the caller read
+/// the hashes returns `None` instead of a vector for the wrong text.
+pub fn get_chunk_embedding(conn: &Connection, key: &str, content_hash: &str) -> Result<Option<(Vec<u8>, i64)>, String> {
+	conn.query_row(
+		"SELECT embedding, embedded_at FROM chunks WHERE key = ?1 AND content_hash = ?2",
+		[key, content_hash],
+		|row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?)),
+	)
+	.optional()
+	.map_err(|e| format!("Failed to read embedding for {}: {e}", key))
 }
 
 /// Loads all chunk rows with their raw embedding bytes.
@@ -241,6 +258,58 @@ pub fn delete_mtime(conn: &Connection, rel_path: &str) -> Result<usize, String> 
 		[format!("mtime:{}", rel_path)],
 	)
 	.map_err(|e| format!("Failed to delete mtime for {}: {e}", rel_path))
+}
+
+/// Re-keys the chunks and the `mtime:` key of the file at `from` and of every
+/// file under `from + '/'` to the same place under `to`. Embeddings, hashes
+/// and stored mtimes are kept: no chunk text depends on the path, so nothing
+/// needs re-embedding. Returns the number of chunk rows moved or dropped. Run
+/// it inside a transaction.
+///
+/// A chunk key is `<source_path>#<slug>-<line>` (`semantic::chunker`), so the
+/// key's prefix moves with `source_path`.
+///
+/// A file whose destination already has chunks (or an `mtime:` key) was
+/// re-indexed at the new path after the disk move, so that newer state is kept
+/// and the file's old rows are dropped instead of moved. Moving them would
+/// break the primary key and roll back the whole folder. `from` must differ
+/// from `to`, or every row would count as its own collision.
+pub fn rename_paths(conn: &Connection, from: &str, to: &str) -> Result<usize, String> {
+	// `substr` rather than LIKE: `%` and `_` are legal in file names, and LIKE
+	// folds ASCII case.
+	let dropped = conn
+		.execute(
+			"DELETE FROM chunks
+			WHERE (source_path = ?1 OR substr(source_path, 1, length(?1) + 1) = ?1 || '/')
+				AND ?2 || substr(source_path, length(?1) + 1) IN (SELECT source_path FROM chunks)",
+			[from, to],
+		)
+		.map_err(|e| format!("Failed to drop chunks shadowed by the rename destination: {e}"))?;
+	let moved = conn
+		.execute(
+			"UPDATE chunks
+			SET key = ?2 || substr(key, length(?1) + 1),
+				source_path = ?2 || substr(source_path, length(?1) + 1)
+			WHERE source_path = ?1 OR substr(source_path, 1, length(?1) + 1) = ?1 || '/'",
+			[from, to],
+		)
+		.map_err(|e| format!("Failed to rename chunks: {e}"))?;
+	let old_key = format!("mtime:{from}");
+	conn.execute(
+		"DELETE FROM semantic_meta
+		WHERE (key = ?1 OR substr(key, 1, length(?1) + 1) = ?1 || '/')
+			AND ?2 || substr(key, length(?1) + 1) IN (SELECT key FROM semantic_meta)",
+		[old_key.as_str(), format!("mtime:{to}").as_str()],
+	)
+	.map_err(|e| format!("Failed to drop mtime keys shadowed by the rename destination: {e}"))?;
+	conn.execute(
+		"UPDATE semantic_meta
+		SET key = ?2 || substr(key, length(?1) + 1)
+		WHERE key = ?1 OR substr(key, 1, length(?1) + 1) = ?1 || '/'",
+		[old_key.as_str(), format!("mtime:{to}").as_str()],
+	)
+	.map_err(|e| format!("Failed to rename mtime keys: {e}"))?;
+	Ok(dropped + moved)
 }
 
 /// Deletes mtime entries from semantic_meta for files no longer in the vault.
@@ -704,13 +773,13 @@ mod tests {
 		// outright instead of being truncated to a shorter vector.
 		let bad_emb: Vec<u8> = vec![0x00, 0x00, 0x80, 0x3F, 0xFF];
 		assert!(
-			crate::commands::semantic::deserialize_embedding(&bad_emb).is_none(),
+			crate::semantic::embedder::deserialize_embedding(&bad_emb).is_none(),
 			"len % 4 != 0 must be rejected"
 		);
 
 		// And a well-formed blob still round-trips.
 		let good_emb: Vec<u8> = vec![0x00, 0x00, 0x80, 0x3F];
-		let deserialized = crate::commands::semantic::deserialize_embedding(&good_emb)
+		let deserialized = crate::semantic::embedder::deserialize_embedding(&good_emb)
 			.expect("well-formed blob deserializes");
 		assert_eq!(deserialized.len(), 1);
 		assert!((deserialized[0] - 1.0_f32).abs() < f32::EPSILON);
@@ -737,6 +806,23 @@ mod tests {
 		let map = get_chunk_hashes_for_path(&conn, "a.md").unwrap();
 		assert_eq!(map.len(), 1, "corrupt row skipped, valid row kept");
 		assert_eq!(map.get("good").map(String::as_str), Some("hash-good"));
+	}
+
+	#[test]
+	fn get_chunk_embedding_returns_bytes_and_timestamp_or_none() {
+		let conn = setup();
+		insert_chunk(&conn, "k1", "a.md", "text", None, &[], 1, 2, "h", &[1, 2, 3, 4], 42).unwrap();
+
+		assert_eq!(get_chunk_embedding(&conn, "k1", "h").unwrap(), Some((vec![1, 2, 3, 4], 42)));
+		assert_eq!(get_chunk_embedding(&conn, "missing", "h").unwrap(), None);
+	}
+
+	#[test]
+	fn get_chunk_embedding_returns_none_when_the_row_hash_differs() {
+		let conn = setup();
+		insert_chunk(&conn, "k1", "a.md", "other text", None, &[], 1, 2, "h-new", &[1, 2, 3, 4], 42).unwrap();
+
+		assert_eq!(get_chunk_embedding(&conn, "k1", "h-old").unwrap(), None);
 	}
 
 	#[test]

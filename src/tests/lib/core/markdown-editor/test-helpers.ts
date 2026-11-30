@@ -1,10 +1,12 @@
 import { vi } from 'vitest';
 import { EditorSelection, EditorState, type Extension } from '@codemirror/state';
+import { EditorView, WidgetType } from '@codemirror/view';
 import { markdown } from '@codemirror/lang-markdown';
 import { ensureSyntaxTree } from '@codemirror/language';
 import { GFM } from '@lezer/markdown';
 import { MathExtension } from '#lib/core/markdown-editor/extensions/lezer/math-extension.js';
 import { HighlightExtension } from '#lib/core/markdown-editor/extensions/lezer/highlight-extension.js';
+import type { FencedBlockRenderer } from '#lib/core/markdown-editor/extensions/live-preview/core/fenced-block-renderers.js';
 
 /** Splits a multi-line string into line objects with text and absolute positions */
 export function makeLines(text: string) {
@@ -15,6 +17,34 @@ export function makeLines(text: string) {
 		pos += lineText.length + 1;
 	}
 	return result;
+}
+
+/** The default language set of `createMarkdownState`: markdown + GFM + the math and highlight Lezer extensions. */
+export function testMarkdown(): Extension {
+	return markdown({ extensions: [GFM, MathExtension, HighlightExtension] });
+}
+
+/** A widget that renders its block source as text; `eq()` compares the source only. */
+export class FakeBlockWidget extends WidgetType {
+	constructor(readonly source: string) {
+		super();
+	}
+
+	toDOM(): HTMLElement {
+		const el = document.createElement('div');
+		el.className = 'cm-test-fenced-block';
+		el.textContent = this.source;
+		return el;
+	}
+
+	eq(other: FakeBlockWidget): boolean {
+		return this.source === other.source;
+	}
+}
+
+/** A fenced-block renderer for `language` that builds `FakeBlockWidget`s. */
+export function fakeBlockRenderer(language: string): FencedBlockRenderer {
+	return { language, widget: (source) => new FakeBlockWidget(source) };
 }
 
 /**
@@ -32,9 +62,7 @@ export function createMarkdownState(
 ): EditorState {
 	const state = EditorState.create({
 		doc,
-		extensions: options.extensions ?? [
-			markdown({ extensions: [GFM, MathExtension, HighlightExtension] }),
-		],
+		extensions: options.extensions ?? [testMarkdown()],
 		selection: options.cursor !== undefined ? EditorSelection.single(options.cursor) : undefined,
 	});
 	// Both calls below are required, and neither replaces the other. EditorState.create parses
@@ -51,6 +79,48 @@ export function createMarkdownState(
 		);
 	}
 	return state.update({}).state;
+}
+
+/**
+ * Mounts an EditorView, in a fresh div under `document.body`, on a `createMarkdownState`
+ * state. The live-preview ViewPlugin decorators build their decorations in the constructor,
+ * so the parse is finished before `new EditorView` and the mounted view starts with
+ * decorations from the full tree. Repairing it afterwards (`ensureSyntaxTree` /
+ * `forceParsing` + an empty dispatch) also rebuilds them, because `checkUpdateAction`
+ * treats a replaced syntax tree as a rebuild, but only from that dispatch on.
+ * @param doc Document text.
+ * @param options Passed to `createMarkdownState`; `extensions` replaces its default language set.
+ */
+export function mountMarkdownView(
+	doc: string,
+	options: { extensions?: Extension[]; cursor?: number } = {},
+): EditorView {
+	return new EditorView({
+		state: createMarkdownState(doc, options),
+		parent: document.body.appendChild(document.createElement('div')),
+	});
+}
+
+/**
+ * Runs `fn` with `Date.now` frozen, so a parse CodeMirror runs inside it cannot exhaust its
+ * 20 ms budget. Wrap doc-change transactions in it (`state.update({ changes }).state` or
+ * `view.dispatch({ changes })`): `LanguageState.apply` parses the changed doc under that
+ * budget, and a loaded machine leaves the new state with a truncated tree. Read `.state`
+ * inside `fn`: a Transaction computes its state lazily, on first access. Finishing the
+ * parse after the transaction instead would need a forced decoration rebuild for a mounted
+ * view, which hides whether the doc change itself rebuilt. Nests inside `stepDateNow`.
+ * @param fn The transaction to run.
+ * @returns What `fn` returns.
+ */
+export function withFullParse<T>(fn: () => T): T {
+	const realNow = Date.now;
+	const frozen = realNow();
+	Date.now = () => frozen;
+	try {
+		return fn();
+	} finally {
+		Date.now = realNow;
+	}
 }
 
 /**

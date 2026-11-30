@@ -381,16 +381,66 @@ fn update_result_serializes_with_camel_case_keys() {
 		changed: true,
 		affected: vec!["/a.md".to_string(), "/b.md".to_string()],
 		version: 7,
+		..Default::default()
 	};
 	let json = serde_json::to_value(&result).unwrap();
 	assert_eq!(json["changed"], true);
 	assert_eq!(json["affected"][0], "/a.md");
 	assert_eq!(json["affected"][1], "/b.md");
 	assert_eq!(json["version"], 7);
+	assert_eq!(json["upserted"], serde_json::json!([]));
+	assert_eq!(json["removed"], serde_json::json!([]));
+	assert_eq!(json["fullRescan"], false);
 	let obj = json.as_object().unwrap();
 	for key in obj.keys() {
 		assert!(!key.contains('_'), "snake_case key leaked: {}", key);
 	}
+}
+
+#[test]
+fn update_reports_the_upserted_path() {
+	let mut idx = VaultIndex::default();
+	let result = idx.update_entry(entry_with_links("/v/note.md", &[]));
+	assert_eq!(result.upserted, vec!["/v/note.md".to_string()]);
+	assert!(result.removed.is_empty());
+	assert!(!result.full_rescan);
+}
+
+#[test]
+fn remove_reports_the_removed_path_only_when_it_was_indexed() {
+	let mut idx = VaultIndex::default();
+	idx.build(vec![entry_with_links("/v/note.md", &[])]);
+	let result = idx.remove_entry("/v/note.md");
+	assert_eq!(result.removed, vec!["/v/note.md".to_string()]);
+	assert!(result.upserted.is_empty());
+
+	let again = idx.remove_entry("/v/note.md");
+	assert!(again.removed.is_empty());
+}
+
+#[test]
+fn absorb_keeps_the_last_operation_per_path() {
+	let mut acc = UpdateResult {
+		changed: false,
+		affected: vec!["/v/x.md".to_string()],
+		version: 1,
+		upserted: vec!["/v/a.md".to_string()],
+		removed: vec!["/v/b.md".to_string()],
+		full_rescan: false,
+	};
+	acc.absorb(UpdateResult {
+		changed: true,
+		affected: vec!["/v/x.md".to_string(), "/v/y.md".to_string()],
+		version: 3,
+		upserted: vec!["/v/b.md".to_string()],
+		removed: vec!["/v/a.md".to_string()],
+		full_rescan: false,
+	});
+	assert!(acc.changed);
+	assert_eq!(acc.version, 3);
+	assert_eq!(acc.affected, vec!["/v/x.md".to_string(), "/v/y.md".to_string()]);
+	assert_eq!(acc.upserted, vec!["/v/b.md".to_string()]);
+	assert_eq!(acc.removed, vec!["/v/a.md".to_string()]);
 }
 
 #[test]
@@ -938,6 +988,7 @@ fn entry_with_tasks(path: &str, modified_at: i64, task_count: usize) -> NoteEntr
 			line_number: i + 1,
 			status: TaskStatus::Todo,
 			metadata: TaskMetadata::default(),
+			heading: None,
 		})
 		.collect();
 	NoteEntry {
@@ -1067,7 +1118,7 @@ fn lookup_all_tags_returns_alphabetical_with_counts() {
 fn lookup_all_tags_serializes_with_camel_case_keys() {
 	let mut idx = VaultIndex::default();
 	idx.build(vec![entry_with_tags("/v/a.md", &["work"])]);
-	let json = serde_json::to_value(&idx.lookup_all_tags()).unwrap();
+	let json = serde_json::to_value(idx.lookup_all_tags()).unwrap();
 	assert!(json[0].get("filePaths").is_some(), "filePaths missing");
 	assert!(json[0].get("name").is_some());
 	assert!(json[0].get("count").is_some());
@@ -1086,6 +1137,16 @@ fn lookup_all_tasks_filters_empty_and_sorts_by_mtime_desc() {
 	assert_eq!(groups.len(), 3, "b.md (no tasks) should be filtered");
 	let order: Vec<i64> = groups.iter().map(|g| g.modified_at).collect();
 	assert_eq!(order, vec![300, 200, 100]); // descending
+}
+
+#[test]
+fn lookup_all_tasks_carries_each_task_heading() {
+	let mut idx = VaultIndex::default();
+	let entry = NoteEntry::from_content("/v/h.md".to_string(), "- [ ] early\n## A\n- [ ] under a\n", 0);
+	idx.build(vec![entry]);
+	let groups = idx.lookup_all_tasks();
+	let headings: Vec<Option<u32>> = groups[0].tasks.iter().map(|t| t.heading).collect();
+	assert_eq!(headings, vec![None, Some(0)]);
 }
 
 // ---------- remove_entry ----------
@@ -1643,7 +1704,7 @@ fn three_phase_pipeline_matches_legacy_lookup_incoming_unlinked_mentions() {
 		idx.unlinked_mentions_candidates(&paths[0]);
 	let matched_paths = match_unlinked_mentions(&note_name, candidate_paths);
 	let mut three_phase = idx.lookup_entries(&matched_paths);
-	three_phase.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+	three_phase.sort_by_key(|a| a.title.to_lowercase());
 
 	assert_eq!(legacy.len(), three_phase.len());
 	assert_eq!(
@@ -1889,4 +1950,327 @@ fn lookup_relationship_backlinks_does_not_include_self() {
 	};
 	idx.build(vec![note]);
 	assert!(idx.lookup_relationship_backlinks("/v/self.md").is_empty());
+}
+
+// ============================================================================
+// VaultIndex::shape
+// ============================================================================
+
+#[test]
+fn shape_counts_notes_tasks_tag_tree_and_dirs() {
+	let mut idx = VaultIndex::default();
+	idx.build(vec![
+		entry_with_tags("/v/a.md", &["proj/alpha", "proj/beta", "solo"]),
+		entry_with_tags("/v/sub/b.md", &["proj/alpha/x"]),
+		entry_with_tasks("/v/sub/c.md", 0, 2),
+		entry_with_tasks("/v/other/d.md", 0, 0),
+	]);
+
+	let shape = idx.shape();
+
+	assert_eq!(shape.notes, 4);
+	assert_eq!(shape.notes_with_tasks, 1);
+	// Roots: proj, solo. Non-root nodes: proj/alpha, proj/beta, proj/alpha/x.
+	assert_eq!(shape.tag_roots, 2);
+	assert_eq!(shape.tag_pairs, 3);
+	// /v, /v/sub, /v/other.
+	assert_eq!(shape.dirs, 3);
+}
+
+#[test]
+fn shape_of_an_empty_index_is_all_zero() {
+	let shape = VaultIndex::default().shape();
+	assert_eq!((shape.notes, shape.notes_with_tasks, shape.tag_roots, shape.tag_pairs, shape.dirs), (0, 0, 0, 0, 0));
+}
+
+// --- Exact-file resolution for a target with an extension ------------------
+
+fn backlink_sources(idx: &VaultIndex, target: &str) -> Vec<String> {
+	idx.backlinks()
+		.get(target)
+		.map(|set| set.iter().cloned().collect())
+		.unwrap_or_default()
+}
+
+#[test]
+fn target_with_extension_credits_the_file_it_names() {
+	let mut idx = VaultIndex::default();
+	idx.build(vec![
+		entry_with_links("/v/a/foo.md", &[]),
+		entry_with_links("/v/b/foo.png", &[]),
+		entry_with_links("/v/source.md", &["foo.png"]),
+	]);
+	assert_eq!(idx.resolve("foo.png"), Some("/v/b/foo.png".to_string()));
+	assert_eq!(idx.resolve("FOO.PNG"), Some("/v/b/foo.png".to_string()));
+	assert_eq!(backlink_sources(&idx, "/v/b/foo.png"), vec!["/v/source.md"]);
+	assert!(backlink_sources(&idx, "/v/a/foo.md").is_empty());
+}
+
+#[test]
+fn bare_target_still_credits_the_note() {
+	let mut idx = VaultIndex::default();
+	idx.build(vec![
+		entry_with_links("/v/a/foo.md", &[]),
+		entry_with_links("/v/b/foo.png", &[]),
+		entry_with_links("/v/source.md", &["foo"]),
+	]);
+	assert_eq!(idx.resolve("foo"), Some("/v/a/foo.md".to_string()));
+	assert_eq!(backlink_sources(&idx, "/v/a/foo.md"), vec!["/v/source.md"]);
+	assert!(backlink_sources(&idx, "/v/b/foo.png").is_empty());
+}
+
+#[test]
+fn target_with_extension_and_no_such_file_falls_back_to_the_note_name() {
+	let mut idx = VaultIndex::default();
+	idx.build(vec![entry_with_links("/v/a/foo.md", &[])]);
+	assert_eq!(idx.resolve("foo.png"), Some("/v/a/foo.md".to_string()));
+}
+
+#[test]
+fn path_style_target_credits_the_path_suffix_match() {
+	let mut idx = VaultIndex::default();
+	idx.build(vec![
+		entry_with_links("/v/b/foo.md", &[]),
+		entry_with_links("/v/a/foo.md", &[]),
+		entry_with_links("/v/source.md", &["a/foo.md"]),
+	]);
+	assert_eq!(backlink_sources(&idx, "/v/a/foo.md"), vec!["/v/source.md"]);
+	assert!(backlink_sources(&idx, "/v/b/foo.md").is_empty());
+}
+
+#[test]
+fn path_style_target_takes_the_vault_relative_path_first() {
+	let mut idx = VaultIndex::default();
+	idx.build_with_root(
+		"/v",
+		vec![
+			entry_with_links("/v/x/b/foo.png", &[]),
+			entry_with_links("/v/b/foo.png", &[]),
+			entry_with_links("/v/source.md", &["b/foo.png"]),
+		],
+	);
+	assert_eq!(idx.resolve("B/Foo.png"), Some("/v/b/foo.png".to_string()));
+	assert_eq!(backlink_sources(&idx, "/v/b/foo.png"), vec!["/v/source.md"]);
+	assert!(backlink_sources(&idx, "/v/x/b/foo.png").is_empty());
+}
+
+#[test]
+fn path_style_target_without_a_root_takes_the_first_suffix_match() {
+	let mut idx = VaultIndex::default();
+	idx.build(vec![
+		entry_with_links("/v/x/b/foo.png", &[]),
+		entry_with_links("/v/b/foo.png", &[]),
+	]);
+	assert_eq!(idx.resolve("b/foo.png"), Some("/v/x/b/foo.png".to_string()));
+}
+
+#[test]
+fn rebuild_without_a_root_drops_the_previous_root() {
+	let mut idx = VaultIndex::default();
+	let entries = || vec![entry_with_links("/v/x/b/foo.png", &[]), entry_with_links("/v/b/foo.png", &[])];
+	idx.build_with_root("/v", entries());
+	idx.build(entries());
+	assert_eq!(idx.resolve("b/foo.png"), Some("/v/x/b/foo.png".to_string()));
+}
+
+#[test]
+fn inserting_the_named_file_moves_the_backlink_to_it() {
+	let mut idx = VaultIndex::default();
+	idx.build(vec![
+		entry_with_links("/v/a/foo.md", &[]),
+		entry_with_links("/v/source.md", &["foo.png"]),
+	]);
+	assert_eq!(backlink_sources(&idx, "/v/a/foo.md"), vec!["/v/source.md"]);
+
+	let result = idx.update_entry(entry_with_links("/v/b/foo.png", &[]));
+
+	assert_eq!(backlink_sources(&idx, "/v/b/foo.png"), vec!["/v/source.md"]);
+	assert!(!idx.backlinks().contains_key("/v/a/foo.md"));
+	assert!(result.affected.contains(&"/v/a/foo.md".to_string()));
+}
+
+#[test]
+fn inserting_the_named_file_keeps_a_backlink_another_link_still_earns() {
+	let mut idx = VaultIndex::default();
+	idx.build(vec![
+		entry_with_links("/v/a/foo.md", &[]),
+		entry_with_links("/v/source.md", &["foo.png", "foo"]),
+	]);
+
+	idx.update_entry(entry_with_links("/v/b/foo.png", &[]));
+
+	assert_eq!(backlink_sources(&idx, "/v/b/foo.png"), vec!["/v/source.md"]);
+	assert_eq!(backlink_sources(&idx, "/v/a/foo.md"), vec!["/v/source.md"]);
+}
+
+#[test]
+fn a_new_note_linking_itself_by_path_is_not_its_namesakes_backlink() {
+	let mut idx = VaultIndex::default();
+	idx.build(vec![entry_with_links("/v/a/foo.md", &[])]);
+
+	idx.update_entry(entry_with_links("/v/b/foo.md", &["b/foo.md"]));
+
+	assert!(idx.backlinks().is_empty());
+}
+
+#[test]
+fn removing_the_named_file_moves_the_backlink_back_to_the_note() {
+	let mut idx = VaultIndex::default();
+	idx.build(vec![
+		entry_with_links("/v/a/foo.md", &[]),
+		entry_with_links("/v/b/foo.png", &[]),
+		entry_with_links("/v/source.md", &["foo.png"]),
+	]);
+
+	let result = idx.remove_entry("/v/b/foo.png");
+
+	assert_eq!(backlink_sources(&idx, "/v/a/foo.md"), vec!["/v/source.md"]);
+	assert_eq!(idx.resolve("foo.png"), Some("/v/a/foo.md".to_string()));
+	assert!(result.affected.contains(&"/v/a/foo.md".to_string()));
+}
+
+#[test]
+fn removing_one_same_named_file_hands_the_exact_step_to_the_next() {
+	let mut idx = VaultIndex::default();
+	idx.build(vec![
+		entry_with_links("/v/x/foo.png", &[]),
+		entry_with_links("/v/y/foo.png", &[]),
+		entry_with_links("/v/source.md", &["foo.png"]),
+	]);
+
+	idx.remove_entry("/v/x/foo.png");
+
+	assert_eq!(idx.resolve("foo.png"), Some("/v/y/foo.png".to_string()));
+	assert_eq!(backlink_sources(&idx, "/v/y/foo.png"), vec!["/v/source.md"]);
+}
+
+#[test]
+fn a_view_is_no_source_of_tags_tasks_backlinks_or_relationships() {
+	let note = "---\n_belongs_to: \"[[Proj]]\"\n---\n#work [[Foo]]\n- [ ] do it\n";
+	let view = "_belongs_to: \"[[Proj]]\"\nname: #work\nsource: \"[[Foo]]\"\nnotes: |\n  - [ ] x\n";
+	let mut idx = VaultIndex::default();
+	idx.build(vec![
+		NoteEntry::from_content_full("/v/Proj.md".into(), "# Proj\n", 1, 0, 0),
+		NoteEntry::from_content_full("/v/Foo.md".into(), "# Foo\n", 1, 0, 0),
+		NoteEntry::from_content_full("/v/note.md".into(), note, 1, 0, 0),
+		NoteEntry::from_content_full("/v/Board.view".into(), view, 1, 0, 0),
+	]);
+
+	let tag_paths: Vec<String> =
+		idx.lookup_all_tags().into_iter().flat_map(|t| t.file_paths).collect();
+	assert_eq!(tag_paths, vec!["/v/note.md".to_string()]);
+
+	let task_paths: Vec<String> =
+		idx.lookup_all_tasks().into_iter().map(|g| g.file_path).collect();
+	assert_eq!(task_paths, vec!["/v/note.md".to_string()]);
+
+	let rel_sources: Vec<String> = idx
+		.lookup_relationship_backlinks("/v/Proj.md")
+		.into_iter()
+		.map(|b| b.source_path)
+		.collect();
+	assert_eq!(rel_sources, vec!["/v/note.md".to_string()]);
+
+	assert_eq!(backlink_sources(&idx, "/v/Foo.md"), vec!["/v/note.md"]);
+}
+
+// --- A view is never a link target (view-unification Issue 15) ---------------
+
+const VIEW: &str = "/v/Views/Projects.view";
+const NOTE: &str = "/v/Notes/Projects.md";
+const SRC: &str = "/v/src.md";
+
+#[test]
+fn build_view_before_note_resolves_the_note_and_credits_its_backlink() {
+	let mut idx = VaultIndex::default();
+	idx.build(vec![
+		entry_with_links(VIEW, &[]),
+		entry_with_links(NOTE, &[]),
+		entry_with_links(SRC, &["Projects"]),
+	]);
+	assert_eq!(idx.resolve("Projects"), Some(NOTE.to_string()));
+	assert_eq!(backlink_sources(&idx, NOTE), vec![SRC]);
+	assert!(backlink_sources(&idx, VIEW).is_empty());
+}
+
+#[test]
+fn update_entry_view_before_note_resolves_the_note_and_credits_its_backlink() {
+	let mut idx = VaultIndex::default();
+	idx.update_entry(entry_with_links(SRC, &["Projects"]));
+	idx.update_entry(entry_with_links(VIEW, &[]));
+	assert_eq!(idx.resolve("Projects"), None);
+	assert!(backlink_sources(&idx, VIEW).is_empty());
+
+	let result = idx.update_entry(entry_with_links(NOTE, &[]));
+	assert_eq!(idx.resolve("Projects"), Some(NOTE.to_string()));
+	assert_eq!(backlink_sources(&idx, NOTE), vec![SRC]);
+	assert!(backlink_sources(&idx, VIEW).is_empty());
+	assert!(!result.affected.contains(&VIEW.to_string()));
+}
+
+#[test]
+fn remove_entry_of_the_note_never_promotes_a_same_stem_view() {
+	let mut idx = VaultIndex::default();
+	idx.build(vec![
+		entry_with_links(NOTE, &[]),
+		entry_with_links(VIEW, &[]),
+		entry_with_links(SRC, &["Projects"]),
+	]);
+	let result = idx.remove_entry(NOTE);
+	assert_eq!(idx.resolve("Projects"), None);
+	assert!(idx.by_path().get("projects").is_none());
+	assert!(backlink_sources(&idx, VIEW).is_empty());
+	assert!(!result.affected.contains(&VIEW.to_string()));
+}
+
+#[test]
+fn a_target_naming_a_view_file_resolves_to_no_view() {
+	let mut idx = VaultIndex::default();
+	idx.build(vec![entry_with_links(VIEW, &[]), entry_with_links(SRC, &["Projects.view"])]);
+	assert_eq!(idx.resolve("Projects.view"), None);
+	assert_eq!(idx.resolve("Views/Projects.view"), None);
+	assert!(backlink_sources(&idx, VIEW).is_empty());
+
+	// With a note of the same stem, the basename fallback finds the note.
+	idx.update_entry(entry_with_links(NOTE, &[]));
+	assert_eq!(idx.resolve("Projects.view"), Some(NOTE.to_string()));
+}
+
+#[test]
+fn an_uppercase_view_extension_is_no_link_target_either() {
+	let upper = "/v/Views/Projects.View";
+	let mut idx = VaultIndex::default();
+	idx.build(vec![
+		entry_with_links(upper, &[]),
+		entry_with_links(NOTE, &[]),
+		entry_with_links(SRC, &["Projects"]),
+	]);
+	assert_eq!(idx.resolve("Projects"), Some(NOTE.to_string()));
+	assert_eq!(idx.resolve("Projects.View"), Some(NOTE.to_string()));
+	assert_eq!(backlink_sources(&idx, NOTE), vec![SRC]);
+
+	idx.remove_entry(NOTE);
+	assert_eq!(idx.resolve("Projects"), None);
+	assert_eq!(idx.resolve("Projects.View"), None);
+
+	let mut fresh = VaultIndex::default();
+	fresh.update_entry(entry_with_links(upper, &[]));
+	assert_eq!(fresh.resolve("Projects"), None);
+}
+
+#[test]
+fn outgoing_unlinked_mentions_never_name_a_view() {
+	let mut idx = VaultIndex::default();
+	idx.build(vec![entry_with_links(VIEW, &[]), entry_with_links(SRC, &[])]);
+	assert!(idx.lookup_outgoing_unlinked_mentions(SRC, "the Projects board").is_empty());
+}
+
+#[test]
+fn incoming_unlinked_mentions_never_come_from_a_view() {
+	let (_dir, idx, paths) = build_index_with_fixtures(&[
+		("Projects.md", "# Projects\n"),
+		("Board.view", "_sidebar_label: Projects\nfilters: \"_type == 'Project'\"\n"),
+	]);
+	assert!(idx.lookup_incoming_unlinked_mentions(&paths[0]).is_empty());
+	assert!(idx.unlinked_mentions_candidates(&paths[0]).candidate_paths.is_empty());
 }

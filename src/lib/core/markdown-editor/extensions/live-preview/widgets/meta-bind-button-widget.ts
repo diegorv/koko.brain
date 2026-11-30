@@ -1,5 +1,9 @@
 import { type EditorView, WidgetType } from '@codemirror/view';
-import { openFileInEditor } from '#lib/core/editor/editor.service.js';
+import { toast } from 'svelte-sonner';
+import { isSafeUrl } from '#lib/utils/sanitize-url.js';
+import { editorHost } from '../../../editor-host';
+import { findWikilinkInfoAtPosition } from '../../wikilink/decoration.logic';
+import { followWikilinkInfo } from '../wikilink-navigation';
 import {
 	type ButtonAction,
 	type ButtonConfig,
@@ -31,7 +35,7 @@ export class MetaBindButtonWidget extends WidgetType {
 			e.stopPropagation();
 			const actions = getButtonActions(this.config);
 			for (const action of actions) {
-				await executeButtonAction(action, view);
+				if (!(await executeButtonAction(action, view))) break;
 			}
 		});
 
@@ -70,75 +74,70 @@ export class MetaBindButtonErrorWidget extends WidgetType {
 	eq(other: MetaBindButtonErrorWidget) {
 		return this.error === other.error;
 	}
+
+	/**
+	 * Lets the editor handle a click on the box, which puts the cursor in the
+	 * fence and reveals the invalid YAML: the box is the mouse path to it.
+	 */
+	ignoreEvent() {
+		return false;
+	}
 }
 
 /**
- * Executes a single button action.
- * Uses dynamic imports to avoid circular dependencies and keep the widget lightweight.
+ * Executes a single button action. Navigation, note creation and opening a
+ * view go through the view's editor host.
+ * Returns `false` when an `updateMetadata` write was refused, an `open` link
+ * is empty, unparseable or an unsafe URL (with an error toast), a
+ * `createNote` opened nothing, or an `openView` names no file in the vault
+ * (with an error toast), which stops the rest of the button's actions.
  */
-async function executeButtonAction(action: ButtonAction, view: EditorView): Promise<void> {
+async function executeButtonAction(action: ButtonAction, view: EditorView): Promise<boolean> {
+	const host = view.state.facet(editorHost);
 	switch (action.type) {
 		case 'updateMetadata': {
-			const {
-				parseFrontmatterProperties,
-				setPropertyByBindTarget,
-				extractBody,
-				rebuildContent,
-			} = await import('#lib/features/properties/properties.logic.js');
-
-			const doc = view.state.doc.toString();
-			const properties = parseFrontmatterProperties(doc);
-			const body = extractBody(doc);
-
-			const updated = setPropertyByBindTarget(properties, action.bindTarget, action.value);
-
-			const newContent = rebuildContent(updated, body);
-			const frontmatterEnd = doc.length - body.length;
-			const newFrontmatter = newContent.slice(0, newContent.length - body.length);
-
-			view.dispatch({
-				changes: { from: 0, to: frontmatterEnd, insert: newFrontmatter },
-			});
-			break;
+			const { dispatchMetaBindUpdate } = await import('../widgets');
+			return dispatchMetaBindUpdate(view, action.bindTarget, action.value);
 		}
 
 		case 'open': {
-			const link = action.link;
+			const link = action.link.trim();
 			if (link.startsWith('[[') && link.endsWith(']]')) {
-				const target = link.slice(2, -2);
-				const { resolveWikilink } = await import('#lib/features/backlinks/backlinks.logic.js');
-				const { fsStore } = await import('#lib/core/filesystem/fs.store.svelte.js');
-				const { flattenFileTree } = await import('#lib/features/quick-switcher/quick-switcher.logic.js');
-				const files = flattenFileTree(fsStore.fileTree);
-				const resolvedPath = resolveWikilink(target, files.map((f) => f.path));
-				if (resolvedPath) {
-					await openFileInEditor(resolvedPath);
+				// The body-link parser, so `[[Note|alias]]`, `[[Note#Heading]]` and a
+				// missing note behave as they do from a wikilink in the note.
+				const info = findWikilinkInfoAtPosition(link, 0, 0);
+				if (!info || (!info.target && info.heading === null && info.blockId === null)) {
+					return refuseOpen(link, 'not a wikilink');
 				}
+				await followWikilinkInfo(view, info);
 			} else if (link.startsWith('http')) {
-				const { isSafeUrl } = await import('#lib/utils/sanitize-url.js');
-				if (isSafeUrl(link)) {
-					const { openUrl } = await import('@tauri-apps/plugin-opener');
-					await openUrl(link);
-				}
+				if (!isSafeUrl(link)) return refuseOpen(link, 'unsafe URL');
+				await host.openExternal(link);
+			} else {
+				return refuseOpen(link, link === '' ? 'empty link' : 'not a [[wikilink]] or http(s) URL');
 			}
 			break;
 		}
 
 		case 'createNote': {
-			const { openOrCreateNote } = await import('#lib/core/note-creator/note-creator.service.js');
-			const { vaultStore } = await import('#lib/core/vault/vault.store.svelte.js');
-			const { resolveFilePath } = await import('#lib/utils/path.js');
-
 			const relative = action.folderPath
 				? `${action.folderPath}/${action.fileName}`
 				: action.fileName;
-			const filePath = resolveFilePath(vaultStore.path!, relative);
+			// A button names its note's path exactly: no periodic-folder redirect.
+			return host.createNote(relative, undefined, { periodic: false });
+		}
 
-			await openOrCreateNote({
-				filePath,
-				title: action.fileName,
-			});
-			break;
+		case 'openView': {
+			if (await host.openView(action.path)) return true;
+			toast.error(`Button cannot open view "${action.path}": file not found`);
+			return false;
 		}
 	}
+	return true;
+}
+
+/** Reports an `open` action that cannot run and stops the button's actions. */
+function refuseOpen(link: string, reason: string): false {
+	toast.error(link === '' ? `Button cannot open: ${reason}` : `Button cannot open "${link}": ${reason}`);
+	return false;
 }

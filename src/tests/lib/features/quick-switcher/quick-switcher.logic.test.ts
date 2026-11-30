@@ -1,159 +1,75 @@
 import { describe, it, expect } from 'vitest';
-import {
-	flattenFileTree,
-	filterAndRank,
-	MAX_RESULTS,
-} from '#lib/features/quick-switcher/quick-switcher.logic.js';
-import type { FileTreeNode } from '#lib/core/filesystem/fs.types.js';
-import type { FileEntry } from '#lib/features/quick-switcher/quick-switcher.logic.js';
+import { createTargetLabel, matchSegments, parseCreatePath } from '#lib/features/quick-switcher/quick-switcher.logic.js';
 
-function makeFile(name: string, path: string): FileTreeNode {
-	return { name, path, isDirectory: false };
-}
-
-function makeDir(name: string, path: string, children: FileTreeNode[]): FileTreeNode {
-	return { name, path, isDirectory: true, children };
-}
-
-describe('flattenFileTree', () => {
-	it('returns empty array for empty tree', () => {
-		expect(flattenFileTree([])).toEqual([]);
+describe('parseCreatePath', () => {
+	it('puts a plain name in the vault root with .md appended', () => {
+		expect(parseCreatePath('Idea')).toEqual({ folder: '', name: 'Idea.md' });
 	});
 
-	it('flattens a flat list of files', () => {
-		const tree: FileTreeNode[] = [
-			makeFile('note.md', '/vault/note.md'),
-			makeFile('todo.md', '/vault/todo.md'),
-		];
-		const result = flattenFileTree(tree);
-		expect(result).toHaveLength(2);
-		expect(result[0]).toEqual({ name: 'note.md', nameWithoutExt: 'note', path: '/vault/note.md' });
-		expect(result[1]).toEqual({ name: 'todo.md', nameWithoutExt: 'todo', path: '/vault/todo.md' });
+	it('keeps a typed .md extension', () => {
+		expect(parseCreatePath('Idea.md')).toEqual({ folder: '', name: 'Idea.md' });
 	});
 
-	it('flattens nested directories', () => {
-		const tree: FileTreeNode[] = [
-			makeDir('folder', '/vault/folder', [
-				makeFile('nested.md', '/vault/folder/nested.md'),
-				makeDir('sub', '/vault/folder/sub', [
-					makeFile('deep.md', '/vault/folder/sub/deep.md'),
-				]),
-			]),
-			makeFile('root.md', '/vault/root.md'),
-		];
-		const result = flattenFileTree(tree);
-		expect(result).toHaveLength(3);
-		expect(result.map((f) => f.name)).toEqual(['nested.md', 'deep.md', 'root.md']);
+	it('splits a folder path into the target folder and the note name', () => {
+		expect(parseCreatePath('Area/Projects/Idea')).toEqual({ folder: 'Area/Projects', name: 'Idea.md' });
 	});
 
-	it('skips directories (only returns files)', () => {
-		const tree: FileTreeNode[] = [
-			makeDir('empty-folder', '/vault/empty-folder', []),
-			makeFile('file.md', '/vault/file.md'),
-		];
-		const result = flattenFileTree(tree);
-		expect(result).toHaveLength(1);
-		expect(result[0].name).toBe('file.md');
+	it('trims the query before splitting', () => {
+		expect(parseCreatePath('  Projects/Idea  ')).toEqual({ folder: 'Projects', name: 'Idea.md' });
 	});
 
-	it('handles files without extensions', () => {
-		const tree: FileTreeNode[] = [makeFile('Makefile', '/vault/Makefile')];
-		const result = flattenFileTree(tree);
-		expect(result[0].nameWithoutExt).toBe('Makefile');
+	it.each(['', '   '])('refuses an empty query %j', (query) => {
+		expect(parseCreatePath(query)).toHaveProperty('error');
 	});
 
-	it('handles files with multiple dots', () => {
-		const tree: FileTreeNode[] = [makeFile('my.note.md', '/vault/my.note.md')];
-		const result = flattenFileTree(tree);
-		expect(result[0].nameWithoutExt).toBe('my.note');
+	it.each(['Projects//Idea', 'Projects/', '/Idea', 'Projects/ /Idea'])('refuses %s, which has an empty segment', (query) => {
+		const result = parseCreatePath(query);
+		expect('error' in result && result.error).toContain('empty');
+	});
+
+	it.each(['./Idea', '../Idea', '.kokobrain/x', 'Projects/.hidden', '.Idea'])(
+		'refuses %s, which has a segment starting with "."',
+		(query) => {
+			const result = parseCreatePath(query);
+			expect('error' in result && result.error).toContain('"."');
+		},
+	);
+});
+
+describe('createTargetLabel', () => {
+	it('names the folder', () => {
+		expect(createTargetLabel('Area/Projects')).toBe('in Area/Projects');
+	});
+
+	it('names the vault root for an empty folder', () => {
+		expect(createTargetLabel('')).toBe('in vault root');
 	});
 });
 
-describe('filterAndRank', () => {
-	const files: FileEntry[] = [
-		{ name: 'alpha.md', nameWithoutExt: 'alpha', path: '/vault/alpha.md' },
-		{ name: 'beta.md', nameWithoutExt: 'beta', path: '/vault/beta.md' },
-		{ name: 'gamma.md', nameWithoutExt: 'gamma', path: '/vault/gamma.md' },
-		{ name: 'delta.md', nameWithoutExt: 'delta', path: '/vault/delta.md' },
-	];
-
-	it('returns all files sorted alphabetically for empty query', () => {
-		const result = filterAndRank('', files, []);
-		expect(result.map((f) => f.nameWithoutExt)).toEqual(['alpha', 'beta', 'delta', 'gamma']);
+describe('matchSegments', () => {
+	it('groups adjacent matched characters into one run', () => {
+		expect(matchSegments('Welcome', [0, 1, 2])).toEqual([
+			{ text: 'Wel', match: true },
+			{ text: 'come', match: false },
+		]);
 	});
 
-	it('puts recent files first for empty query', () => {
-		const result = filterAndRank('', files, ['/vault/gamma.md', '/vault/alpha.md']);
-		expect(result[0].nameWithoutExt).toBe('gamma');
-		expect(result[1].nameWithoutExt).toBe('alpha');
-		expect(result[2].nameWithoutExt).toBe('beta');
-		expect(result[3].nameWithoutExt).toBe('delta');
+	it('alternates runs for scattered matches, keeping the text intact', () => {
+		const segments = matchSegments('Meeting Notes', [0, 9, 10]);
+		expect(segments).toEqual([
+			{ text: 'M', match: true },
+			{ text: 'eeting N', match: false },
+			{ text: 'ot', match: true },
+			{ text: 'es', match: false },
+		]);
+		expect(segments.map((s) => s.text).join('')).toBe('Meeting Notes');
 	});
 
-	it('filters by fuzzy match', () => {
-		const result = filterAndRank('alp', files, []);
-		expect(result).toHaveLength(1);
-		expect(result[0].nameWithoutExt).toBe('alpha');
+	it('returns the whole text unmatched when there are no positions', () => {
+		expect(matchSegments('Welcome', [])).toEqual([{ text: 'Welcome', match: false }]);
 	});
 
-	it('returns empty array when nothing matches', () => {
-		const result = filterAndRank('xyz', files, []);
-		expect(result).toHaveLength(0);
-	});
-
-	it('ranks exact prefix matches higher', () => {
-		const testFiles: FileEntry[] = [
-			{ name: 'damp.md', nameWithoutExt: 'damp', path: '/vault/damp.md' },
-			{ name: 'delta.md', nameWithoutExt: 'delta', path: '/vault/delta.md' },
-			{ name: 'documentation.md', nameWithoutExt: 'documentation', path: '/vault/documentation.md' },
-		];
-		const result = filterAndRank('de', testFiles, []);
-		expect(result[0].nameWithoutExt).toBe('delta');
-	});
-
-	it('respects recent files priority with search query', () => {
-		const result = filterAndRank('a', files, ['/vault/gamma.md']);
-		// Both alpha and gamma match 'a'; gamma is recent
-		const names = result.map((f) => f.nameWithoutExt);
-		expect(names).toContain('alpha');
-		expect(names).toContain('gamma');
-		expect(names).toContain('delta');
-	});
-
-	describe('result cap', () => {
-		function makeFiles(count: number): FileEntry[] {
-			return Array.from({ length: count }, (_, i) => {
-				const name = `file-${String(i).padStart(5, '0')}`;
-				return { name: `${name}.md`, nameWithoutExt: name, path: `/vault/${name}.md` };
-			});
-		}
-
-		it('caps empty-query results at MAX_RESULTS', () => {
-			const many = makeFiles(MAX_RESULTS + 50);
-			const result = filterAndRank('', many, []);
-			expect(result).toHaveLength(MAX_RESULTS);
-		});
-
-		it('empty-query keeps all recents and fills remainder up to MAX_RESULTS', () => {
-			const many = makeFiles(MAX_RESULTS + 50);
-			const recents = [many[140].path, many[120].path, many[100].path];
-			const result = filterAndRank('', many, recents);
-			expect(result).toHaveLength(MAX_RESULTS);
-			expect(result[0].path).toBe(recents[0]);
-			expect(result[1].path).toBe(recents[1]);
-			expect(result[2].path).toBe(recents[2]);
-			// Remainder is alphabetical from the non-recent set.
-			const recentSet = new Set(recents);
-			for (const entry of result.slice(3)) {
-				expect(recentSet.has(entry.path)).toBe(false);
-			}
-		});
-
-		it('caps fuzzy-query results at MAX_RESULTS', () => {
-			// Every name contains "file" so every entry fuzzy-matches.
-			const many = makeFiles(MAX_RESULTS + 50);
-			const result = filterAndRank('file', many, []);
-			expect(result).toHaveLength(MAX_RESULTS);
-		});
+	it('returns no segments for empty text', () => {
+		expect(matchSegments('', [])).toEqual([]);
 	});
 });
