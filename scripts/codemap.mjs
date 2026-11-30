@@ -6,7 +6,7 @@
  *
  * The code map generator entry (spec sections 11 and F13).
  *
- *   node scripts/codemap.mjs [build]           writes codemap/ (on main or with CI=true only)
+ *   node scripts/codemap.mjs [build]           writes codemap/ (git-ignored, local to the checkout)
  *   node scripts/codemap.mjs --out <dir>       writes the map to <dir>
  *   node scripts/codemap.mjs --stale [--out <dir>]
  *                                              exit 0 when the map's inputs hash matches the tree, else 1
@@ -18,9 +18,8 @@
  * matches; `--no-cache` builds from scratch and leaves the file alone.
  *
  * The output folder is replaced only when it is missing, empty apart from
- * `.git`, or holds a code map `INDEX.md`. Git and the `CI` variable decide
- * whether an in-place build may write and what `--stale` prints, never the
- * bytes written.
+ * `.git`, or holds a code map `INDEX.md`. Git decides what `--stale` prints,
+ * never the bytes written.
  */
 import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
@@ -297,34 +296,18 @@ function stale(root, outAbs, out) {
 }
 
 /**
- * A folder's path through symlinks, lowercased so a case variant on a
- * case-insensitive file system compares equal: the real path of its nearest
- * existing ancestor joined with the rest.
- */
-function canonicalPath(abs) {
-	let base = abs;
-	const rest = [];
-	while (!existsSync(base) && dirname(base) !== base) {
-		rest.unshift(basename(base));
-		base = dirname(base);
-	}
-	return join(realpathSync(base), ...rest).toLowerCase();
-}
-
-/**
  * The generator command line.
  *
  * @param {string[]} argv arguments after the script path
- * @param {{root?: string, env?: Record<string, string | undefined>, cwd?: string,
- *   out?: (text: string) => void, err?: (text: string) => void}} [io] the repo
- *   to map (default: this script's repo), the environment (`CI`), the folder
- *   a relative `--out` resolves against, and the stdout and stderr writers
+ * @param {{root?: string, cwd?: string, out?: (text: string) => void,
+ *   err?: (text: string) => void}} [io] the repo to map (default: this
+ *   script's repo), the folder a relative `--out` resolves against, and the
+ *   stdout and stderr writers
  * @returns {number} the exit code: 0 written, current or found, 1 stale,
- *   failed, no match or ambiguous, 2 usage error or in-place write refused
+ *   failed, no match or ambiguous, 2 usage error
  */
 export function main(argv, io = {}) {
 	const root = io.root ?? REPO;
-	const env = io.env ?? process.env;
 	const cwd = io.cwd ?? process.cwd();
 	const out = io.out ?? ((s) => process.stdout.write(s));
 	const err = io.err ?? ((s) => process.stderr.write(s));
@@ -347,14 +330,8 @@ export function main(argv, io = {}) {
 			return 2;
 		}
 	}
-	const inPlace = resolve(root, OUT);
-	const outAbs = outArg === null ? inPlace : resolve(cwd, outArg);
+	const outAbs = outArg === null ? resolve(root, OUT) : resolve(cwd, outArg);
 	if (staleMode) return stale(root, outAbs, out);
-	const writesInPlace = outAbs === inPlace || canonicalPath(outAbs) === canonicalPath(inPlace);
-	if (writesInPlace && env.CI !== 'true' && gitOut(root, ['rev-parse', '--abbrev-ref', 'HEAD'])?.trim() !== 'main') {
-		err('codemap/ is written by CI on main; use q (live) or --out <dir>\n');
-		return 2;
-	}
 	try {
 		const t0 = performance.now();
 		const inputs = readInputs(root);
