@@ -511,7 +511,6 @@ describe('q commands (test 48)', () => {
 			let stderr = '';
 			const code = main(['q', 'sym', 'loadTags'], {
 				root,
-				env: {},
 				out: (s: string) => {
 					stdout += s;
 				},
@@ -791,7 +790,6 @@ describe('q model cache (test 54)', () => {
 		let stderr = '';
 		const code = main(['q', ...argv], {
 			root,
-			env: {},
 			out: (s: string) => {
 				stdout += s;
 			},

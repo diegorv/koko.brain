@@ -1,6 +1,6 @@
 import { beforeAll, describe, expect, it } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import ts from 'typescript';
@@ -3218,12 +3218,11 @@ function git(cwd: string, ...args: string[]) {
 }
 
 /** Runs `main` and captures its stdout, stderr and exit code. */
-function runMain(argv: string[], opts: { root: string; env?: Record<string, string>; cwd?: string }) {
+function runMain(argv: string[], opts: { root: string; cwd?: string }) {
 	let stdout = '';
 	let stderr = '';
 	const code = main(argv, {
 		root: opts.root,
-		env: opts.env ?? {},
 		cwd: opts.cwd ?? opts.root,
 		out: (s: string) => {
 			stdout += s;
@@ -3929,45 +3928,21 @@ describe('write safety (test 46)', () => {
 	});
 });
 
-describe('in-place refusal (test 47)', () => {
-	it('writes codemap/ only on main or with CI=true; --out always writes', () => {
+describe('build target (test 47)', () => {
+	it('writes codemap/ in place on any branch without CI, and --out writes elsewhere', () => {
 		const root = writeTree('codemap-branch-', GOLDEN);
 		const out = mkdtempSync(join(tmpdir(), 'codemap-branch-out-'));
 		try {
 			git(root, 'init', '-q', '-b', 'feat');
 			git(root, 'commit', '-q', '--allow-empty', '-m', 'empty');
-			const refused = runMain(['build'], { root });
-			expect(refused.code).toBe(2);
-			expect(refused.stderr).toContain('codemap/ is written by CI on main; use q (live) or --out <dir>');
-			expect(existsSync(join(root, 'codemap'))).toBe(false);
-			expect(runMain(['--out', 'codemap'], { root }).code).toBe(2);
+			const built = runMain(['build'], { root });
+			expect(built.code).toBe(0);
+			expect(existsSync(join(root, 'codemap/INDEX.md'))).toBe(true);
 			expect(runMain(['--out', out], { root }).code).toBe(0);
 			expect(existsSync(join(out, 'INDEX.md'))).toBe(true);
-			expect(runMain([], { root, env: { CI: 'true' } }).code).toBe(0);
-			expect(existsSync(join(root, 'codemap/INDEX.md'))).toBe(true);
-			rmSync(join(root, 'codemap'), { recursive: true });
-			git(root, 'checkout', '-q', '-b', 'main');
-			expect(runMain([], { root }).code).toBe(0);
-			expect(existsSync(join(root, 'codemap/INDEX.md'))).toBe(true);
 		} finally {
 			rmSync(root, { recursive: true, force: true });
 			rmSync(out, { recursive: true, force: true });
-		}
-	});
-
-	it('refuses an --out that names <repo>/codemap through another case or a symlink', () => {
-		const root = writeTree('codemap-alias-', GOLDEN);
-		try {
-			git(root, 'init', '-q', '-b', 'feat');
-			git(root, 'commit', '-q', '--allow-empty', '-m', 'empty');
-			expect(runMain(['--out', 'CODEMAP'], { root }).code).toBe(2);
-			expect(runMain(['--out', './src/../codemap'], { root }).code).toBe(2);
-			mkdirSync(join(root, 'codemap'));
-			symlinkSync(join(root, 'codemap'), join(root, 'link'));
-			expect(runMain(['--out', 'link'], { root }).code).toBe(2);
-			expect(readdirSync(join(root, 'codemap'))).toEqual([]);
-		} finally {
-			rmSync(root, { recursive: true, force: true });
 		}
 	});
 
