@@ -346,6 +346,14 @@ describe('livePreviewStyles queryjs tables and buttons', () => {
 	});
 });
 
+describe('livePreviewStyles markdown table', () => {
+	it('stops the editor line wrapping from shrinking a short column to one letter', () => {
+		const rule = exactRule('.cm-lp-table');
+		expect(rule).toContain('overflow-wrap: break-word;');
+		expect(rule).toContain('word-break: normal;');
+	});
+});
+
 describe('livePreviewStyles collection block table', () => {
 	it('ends a long text cell in an ellipsis inside a bounded span', () => {
 		const rule = exactRule('.cm-lp-collection-text');
