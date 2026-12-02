@@ -178,8 +178,8 @@ importers:
         specifier: ^3.12.4
         version: 3.12.4
       '@kokobrain/mod-core':
-        specifier: git+https://github.com/diegorv/koko.brain-mods.git#fdfcc9032ccdef3cd7f0d33cb71edeec8cc69b5c&path:/packages/mod-core
-        version: git+https://github.com/diegorv/koko.brain-mods.git#fdfcc9032ccdef3cd7f0d33cb71edeec8cc69b5c&path:/packages/mod-core
+        specifier: link:packages/mod-core
+        version: link:packages/mod-core
       '@lezer/common':
         specifier: ^1.5.6
         version: 1.5.6
@@ -521,10 +521,6 @@ packages:
 
   '@jridgewell/trace-mapping@0.3.31':
     resolution: {integrity: sha512-zzNR+SdQSDJzc8joaeP8QQoCQr8NuYx2dIIytl1QeBEZHJ9uW6hebsrYgbz8hJwUQao3TWCMtmfV8Nu1twOLAw==}
-
-  '@kokobrain/mod-core@git+https://github.com/diegorv/koko.brain-mods.git#fdfcc9032ccdef3cd7f0d33cb71edeec8cc69b5c&path:/packages/mod-core':
-    resolution: {commit: fdfcc9032ccdef3cd7f0d33cb71edeec8cc69b5c, path: /packages/mod-core, repo: https://github.com/diegorv/koko.brain-mods.git, type: git}
-    version: 0.1.0
 
   '@kurkle/color@0.6.6':
     resolution: {integrity: sha512-Bd1NjGyoe27ExXRIBu13YymFP6k/wFxpUkX97Z3RlofLFV43nECB2G8vETZzcZzz2Ct2oRzwYElX65lxyi5UNg==}
@@ -2640,8 +2636,6 @@ snapshots:
     dependencies:
       '@jridgewell/resolve-uri': 3.1.3
       '@jridgewell/sourcemap-codec': 1.6.0
-
-  '@kokobrain/mod-core@git+https://github.com/diegorv/koko.brain-mods.git#fdfcc9032ccdef3cd7f0d33cb71edeec8cc69b5c&path:/packages/mod-core': {}
 
   '@kurkle/color@0.6.6': {}
 

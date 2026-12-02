@@ -78,7 +78,7 @@
   },
   "devDependencies": {
     "@internationalized/date": "^3.12.4",
-    "@kokobrain/mod-core": "git+https://github.com/diegorv/koko.brain-mods.git#fdfcc9032ccdef3cd7f0d33cb71edeec8cc69b5c&path:/packages/mod-core",
+    "@kokobrain/mod-core": "link:packages/mod-core",
     "@lezer/common": "^1.5.6",
     "@lucide/svelte": "^1.79.0",
     "@playwright/test": "^1.64.1",

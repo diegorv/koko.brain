@@ -44,7 +44,7 @@ Primary validation pipeline for code changes.
 
 `changes` uses [`dorny/paths-filter`](https://github.com/dorny/paths-filter) with two filters:
 
-- `frontend`: `src/**`, `static/**`, `pnpm-lock.yaml`, `package.json`, `tsconfig.json`, `vite.config.*`, `tailwind.config.*`, `postcss.config.*`, `components.json`, `e2e/**`, `.github/actions/setup/**`, `.github/workflows/ci.yml`
+- `frontend`: `src/**`, `packages/**`, `vitest.config.ts`, `static/**`, `pnpm-lock.yaml`, `package.json`, `tsconfig.json`, `vite.config.*`, `tailwind.config.*`, `postcss.config.*`, `components.json`, `e2e/**`, `.github/actions/setup/**`, `.github/workflows/ci.yml`
 - `rust`: `src-tauri/**`, `src/lib/contracts/generated/**`, `.cargo/**`, `.github/actions/setup/**`, `.github/workflows/ci.yml`
 
 The Playwright E2E suite lives in a separate workflow ([`e2e.yml`](#e2e-e2eyml)) so it can evolve independently — different runner needs (Playwright browser cache), different cadence (heavier than `pnpm vitest`), and a different invocation contract (`bash scripts/e2e.sh`).

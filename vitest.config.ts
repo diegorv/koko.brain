@@ -13,7 +13,7 @@ export default defineConfig({
 		conditions: ['browser'],
 	},
 	test: {
-		include: ['src/tests/**/*.test.ts'],
+		include: ['src/tests/**/*.test.ts', 'packages/*/test/**/*.test.ts'],
 		// The code map generator's tests are slow and time out under local load,
 		// so local runs skip them; GitHub Actions sets CI=true.
 		exclude: [...configDefaults.exclude, ...(process.env.CI ? [] : ['src/tests/lib/architecture/codemap.test.ts'])],
