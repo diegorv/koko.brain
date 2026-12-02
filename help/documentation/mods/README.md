@@ -164,6 +164,7 @@ Use the most stable tier that does the job. When you must use raw access, keep i
 | Call an external API | [Network and platform](11-network-and-platform.md) (`fetchText`) |
 | Type-check `main.js`, use TypeScript or packages | [Types, build and test](12-types-build-and-test.md#type-checking-a-plain-mainjs), [building from TypeScript](12-types-build-and-test.md#building-a-mod-from-typescript) |
 | Test a mod | [Types, build and test: testing in vitest](12-types-build-and-test.md#testing-in-vitest) |
+| Use the app's shared helpers and test fakes | [Types, build and test: @kokobrain/mod-core](12-types-build-and-test.md#shared-helpers-kokobrainmod-core) |
 | Look up one member's signature or error | [API reference](13-api-reference.md) |
 | Copy a proven recipe | [Cookbook](14-cookbook.md) |
 | Understand an error message or find a log | [Errors and debugging](15-errors-and-debugging.md) ([message catalog](15-errors-and-debugging.md#error-message-catalog)) |
@@ -185,7 +186,7 @@ Use the most stable tier that does the job. When you must use raw access, keep i
 | [09-raw-app.md](09-raw-app.md) | `ctx.app` member by member: signatures, side effects, failures, the CodeMirror view, frontmatter, daily and typed notes |
 | [10-querying-the-index.md](10-querying-the-index.md) | `ctx.kb()`: snapshot and lag, the QueryJS subset for mods, page fields, absolute paths, scoping and cost |
 | [11-network-and-platform.md](11-network-and-platform.md) | `fetch` and the exact allowed hosts, browser APIs, clipboard, timers, main-thread limits |
-| [12-types-build-and-test.md](12-types-build-and-test.md) | JSDoc type checking with the `.d.ts`, a standalone esbuild setup, the bundle guard, testing with a fake `ctx` |
+| [12-types-build-and-test.md](12-types-build-and-test.md) | JSDoc type checking with the `.d.ts`, a standalone esbuild setup, the bundle guard, the shared `@kokobrain/mod-core` package, testing with a fake `ctx` |
 | [13-api-reference.md](13-api-reference.md) | Every `ctx` and run member in one place: signature, return, rejections, tier |
 | [14-cookbook.md](14-cookbook.md) | Complete plain-JS recipes: daily-note append, carry tasks, reports, batches with confirm and Stop, frontmatter, pickers, shortcuts, fetch |
 | [15-errors-and-debugging.md](15-errors-and-debugging.md) | Every error message, where errors surface, log tags and trace records, devtools, a debugging workflow |

@@ -458,11 +458,16 @@ export const livePreviewStyles = EditorView.baseTheme({
 		fontSize: '6px',
 		borderTop: 'none',
 	},
+	// Resets the editor's `overflow-wrap: anywhere` (CodeMirror line wrapping): it drops each
+	// cell's min-content width to one letter, so the auto layout squeezes a short column until
+	// its header stacks letter by letter. `break-word` still splits a token wider than the column.
 	'.cm-lp-table': {
 		width: '100%',
 		borderCollapse: 'collapse',
 		margin: '-4px 0',
 		fontSize: TABLE_FONT_SIZE,
+		overflowWrap: 'break-word',
+		wordBreak: 'normal',
 	},
 	'.cm-lp-table-line': {
 		fontSize: TABLE_FONT_SIZE,
