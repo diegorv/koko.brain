@@ -172,6 +172,8 @@ What a check reports, for example:
 
 Write the mod in TypeScript, split it into files, use npm packages, and let esbuild bundle everything into one `main.js` that follows the loader rules. Nothing here needs any repository but your own.
 
+[`typescript-starter`](../../examples/mods/typescript-starter/) is this setup ready to copy, with [`@kokobrain/mod-core`](#shared-helpers-kokobrainmod-core) in place of the copied declaration file and the hand-written fake. Its three scripts are the ones below, byte for byte.
+
 ### Keep the project outside the vault
 
 Put the project anywhere outside the vault (for example `~/dev/my-mods/`) and let the build write only `main.js` and `manifest.json` into `<vault>/_system/mods/<id>/`. Inside the vault, `node_modules` and your sources would be thousands of files the app's file tree, watcher and index walk, and `.md` files in them would show up in search and QueryJS results.
@@ -510,7 +512,7 @@ export default {
 } satisfies Mod;
 ```
 
-`fakeCtx` and `fakeRun` replace a hand-written fake in tests. `fakeCtx` models what the app's own mods use and throws `fakeCtx: <member> is not modelled` for the rest; pass vault files with `fakeCtx({ files: { 'note.md': 'text' } })` and dialog answers with `answers`. `test/today.test.ts`:
+[`typescript-starter`](../../examples/mods/typescript-starter/) is a whole project set up this way. `fakeCtx` and `fakeRun` replace a hand-written fake in tests. `fakeCtx` models what the app's own mods use and throws `fakeCtx: <member> is not modelled` for the rest; pass vault files with `fakeCtx({ files: { 'note.md': 'text' } })` and dialog answers with `answers`. `test/today.test.ts`:
 
 ```ts
 import { expect, it } from 'vitest';

@@ -11,7 +11,7 @@
     "dev": "vite dev",
     "build": "vite build",
     "preview": "vite preview",
-    "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --tsgo && tsc -p packages/mod-core",
+    "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --tsgo && tsc -p packages/mod-core && tsc -p help/examples/mods/typescript-starter",
     "check:watch": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --tsgo --watch",
     "tauri": "tauri",
     "tauri:build:fast": "tauri build --no-bundle -- --profile release-fast",

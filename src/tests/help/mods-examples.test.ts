@@ -18,8 +18,10 @@ import type { ModActionV1, ModContextV1, ModRailButtonV1, ModRunV1 } from '#lib/
  */
 
 const EXAMPLES = join(process.cwd(), 'help/examples/mods');
+// The TypeScript starter is a source project with no main.js of its own; its
+// tests run from its own folder and mods-typescript-starter.test.ts.
 const FOLDERS = readdirSync(EXAMPLES, { withFileTypes: true })
-	.filter((entry) => entry.isDirectory())
+	.filter((entry) => entry.isDirectory() && entry.name !== 'typescript-starter')
 	.map((entry) => entry.name)
 	.sort();
 /** Absolute vault root the fake app reports */

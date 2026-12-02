@@ -4,6 +4,8 @@
 
 `src/lib/plugins/mods/contract/mod-api.v1.ts` is a type-only re-export for host code, not another editable definition. `src/tests/lib/plugins/mods/mod-api-contract.test.ts` compares the contract with the real context implementation, and `src/tests/help/mods-types.test.ts` pins `help/examples/mods/kokobrain-mod.d.ts` to it. The contract stays a `.ts` file so `skipLibCheck` does not exempt it as a declaration file; `tsconfig.json` includes `packages`, so `pnpm check` checks the whole package, and `vitest.config.ts` runs its tests from `packages/mod-core/test/`. `pnpm check` also runs `tsc -p packages/mod-core` with the stricter options of the mods workspace (`noUncheckedIndexedAccess`, `lib` ES2022 and DOM, no ambient types), because consumers' `tsc` checks the installed `.ts` sources with their own options.
 
+`help/examples/mods/typescript-starter` uses the package the way a mod author does. `pnpm check` type-checks it with its own `tsconfig.json`, and vitest runs its tests, both against `packages/mod-core` here, so a package change that breaks it fails here. CI skips changes under `help/**`, so after editing only the starter run both locally. `src/tests/help/mods-typescript-starter.test.ts` keeps its scripts identical to the ones printed in `help/documentation/mods/12-types-build-and-test.md`.
+
 The package must stay installable on its own: Git consumers get only its folder, so it imports nothing outside it and has no dependencies, lifecycle scripts or build step.
 
 ## Installing it in a mod project

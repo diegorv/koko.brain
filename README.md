@@ -177,7 +177,7 @@ Kokobrain is written entirely with [Claude Code](https://docs.anthropic.com/en/d
 
 ## 📄 License
 
-Licensed under the [GNU Affero General Public License v3.0 or later](LICENSE), except `packages/mod-core` (the mod contract and helpers), which is under the [BSD Zero Clause License](packages/mod-core/LICENSE): use it in your mods however you want, with no conditions.
+Licensed under the [GNU Affero General Public License v3.0 or later](LICENSE), except `packages/mod-core` (the mod contract and helpers) and `help/examples/mods/typescript-starter` (a mod project to copy), which are under the [BSD Zero Clause License](packages/mod-core/LICENSE): use them in your mods however you want, with no conditions.
 
 <!-- Badge reference definitions -->
 
