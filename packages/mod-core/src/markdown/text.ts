@@ -41,7 +41,9 @@ export interface OpenTask {
 }
 
 // The same list markers as the index's task parsers. `[>]` is the forwarded mark, which the index reads as completed.
-const OPEN_TASK = /^(\s*(?:[-*+]|\d+\.) )\[([ /])\]\s+(\S.*?)\s*$/;
+// The text must end on a non-space, so `\s*` can only start right after one. With `(\S.*?)\s*$` the lazy text
+// stops at every space of a run inside the text and `\s*` rescans the rest of that run, which is quadratic.
+const OPEN_TASK = /^(\s*(?:[-*+]|\d+\.) )\[([ /])\]\s+(\S(?:.*\S)?)\s*$/;
 
 /** The parts of a line that is an open task with text, else null */
 export function parseOpenTask(line: string): OpenTask | null {

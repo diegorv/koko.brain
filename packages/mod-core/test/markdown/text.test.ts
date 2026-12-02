@@ -102,6 +102,16 @@ describe('parseOpenTask', () => {
 		expect(parseOpenTask('[ ] x')).toBeNull();
 		expect(parseOpenTask('')).toBeNull();
 	});
+
+	// A pattern whose text group and trailing `\s*` can both take the same whitespace backtracks
+	// quadratically on this line (CodeQL js/polynomial-redos) and takes over a second.
+	it('reads a task with a long run of spaces inside its text in linear time', () => {
+		const text = `a${' '.repeat(50_000)}b`;
+		const start = performance.now();
+		const task = parseOpenTask(`- [ ] ${text}`);
+		expect(performance.now() - start).toBeLessThan(100);
+		expect(task?.text).toBe(text);
+	});
 });
 
 describe('forwardTask', () => {
