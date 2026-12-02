@@ -33,3 +33,7 @@ pnpm add -D '@kokobrain/mod-core@github:diegorv/koko.brain#<full-sha>&path:/pack
 ```
 
 No npm or GitHub Packages publication is required. The host links this folder directly (`link:packages/mod-core`). The package has no dependencies and no install or build lifecycle scripts. See the host's `docs/MOD-CORE.md` for how changes are made and adopted.
+
+## License
+
+[BSD Zero Clause License](LICENSE) (`0BSD`): use, copy, modify and distribute it for any purpose, with or without the copyright notice. The rest of the host repository is AGPL-3.0-or-later.
