@@ -462,6 +462,69 @@ The app reloads the mod about half a second after the files change. A reload wai
 
 `MODS_OUT=... npm run watch` keeps esbuild running and rebuilds a mod whenever one of its source files changes. Each rebuild goes through the same check and install, so a broken edit prints the error and leaves the installed mod alone. Stop it with Ctrl+C. The manifest is read at each rebuild but is not watched: after editing only `manifest.json`, save a source file or run the build again.
 
+## Shared helpers: @kokobrain/mod-core
+
+The app's own mods are built on one package, `@kokobrain/mod-core`, and yours can use it too. It is optional: everything above works without it.
+
+| Entry | What it has |
+|-------|-------------|
+| `@kokobrain/mod-core` | `Mod` and `ModContext` (the contract only, like `ModV1`) and every contract type |
+| `@kokobrain/mod-core/contract` | The contract v1 types, the same as part 1 of the declaration file |
+| `@kokobrain/mod-core/unstable` | `Mod` and `ModCtx` with `ctx.labs`, `ctx.app` and `ctx.kb()`, and the raw app types. No compatibility promise |
+| `@kokobrain/mod-core/notes` | Note queries, link resolution that matches the app's, safe editor writes, parent pickers and report upserts |
+| `@kokobrain/mod-core/markdown` | Wikilinks, sections, task text, frontmatter properties and generated blocks |
+| `@kokobrain/mod-core/dates` | Local calendar formatting and arithmetic, such as `localDate` |
+| `@kokobrain/mod-core/paths` | Absolute to vault-relative paths, `toVaultPath` |
+| `@kokobrain/mod-core/errors` | Readable text from thrown values: `errorMessage`, `writeFailureText` |
+| `@kokobrain/mod-core/testing` | `fakeCtx`, `fakeRun` and `fakePage` for vitest. Tests only |
+
+### Installing it
+
+It is not on npm. It lives in `packages/mod-core` of the app's public repository and installs from Git with pnpm, pinned to a full commit SHA:
+
+```sh
+pnpm add -D '@kokobrain/mod-core@github:diegorv/koko.brain#<full-sha>&path:/packages/mod-core'
+```
+
+- **Pin a commit on `main`.** `git ls-remote https://github.com/diegorv/koko.brain refs/heads/main` prints the latest one. Do not pin a branch name: the package changes with the app, and a branch would move under your build.
+- **One download per commit.** pnpm fetches the whole repository at that commit (tens of megabytes) and keeps only the package folder. Later installs of the same commit come from pnpm's store.
+- **TypeScript source.** The package ships `.ts` files, not compiled JavaScript. esbuild and vitest compile them like your own, and `tsc` checks them with your `tsconfig.json`; the options above are the ones the app checks the package with. It has no dependencies of its own.
+- **License.** BSD Zero Clause (`0BSD`): copy, change, bundle and share it however you want, with or without the notice.
+
+### Using it
+
+A helper you import is inlined into `main.js` like any other import, so the bundle carries only what you use, and `import type` disappears. `mods/today/src/index.ts`:
+
+```ts
+import type { Mod } from '@kokobrain/mod-core';
+import { localDate } from '@kokobrain/mod-core/dates';
+
+export default {
+	onload(ctx) {
+		ctx.addAction({
+			id: 'today',
+			title: 'Show today',
+			run: () => ctx.notify(`Today is ${localDate(new Date())}`),
+		});
+	},
+} satisfies Mod;
+```
+
+`fakeCtx` and `fakeRun` replace a hand-written fake in tests. `fakeCtx` models what the app's own mods use and throws `fakeCtx: <member> is not modelled` for the rest; pass vault files with `fakeCtx({ files: { 'note.md': 'text' } })` and dialog answers with `answers`. `test/today.test.ts`:
+
+```ts
+import { expect, it } from 'vitest';
+import { fakeCtx, fakeRun } from '@kokobrain/mod-core/testing';
+import mod from '../mods/today/src/index';
+
+it('shows the date', async () => {
+	const ctx = fakeCtx();
+	await mod.onload(ctx);
+	await ctx.actions.get('today')?.run('', fakeRun());
+	expect(ctx.notices[0]?.message).toMatch(/^Today is \d{4}-\d{2}-\d{2}$/);
+});
+```
+
 ## Testing in vitest
 
 A mod is a function of `ctx`: give it a fake `ctx` and a fake `run`, call the action, and assert on what the fakes recorded. No app is needed.
