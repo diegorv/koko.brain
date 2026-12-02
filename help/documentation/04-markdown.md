@@ -421,7 +421,7 @@ fn main() {
 }
 ````
 
-Supported languages include: `javascript`, `typescript`, `jsx`, `tsx`, `python`, `rust`, `go`, `java`, `kotlin`, `swift`, `c`, `cpp`, `csharp`, `php`, `ruby`, `sql`, `html`, `css`, `scss`, `json`, `yaml`, `toml`, `xml`, `markdown`, `bash`, `shell`, `powershell`, `dockerfile`, `graphql`, `lua`, `elixir`, `haskell`, `scala`, `diff`, `ini`, `makefile`, `r`, `perl`, `objectivec`, `arduino`, and more.
+Supported languages include: `javascript`, `typescript`, `jsx`, `tsx`, `python`, `rust`, `go`, `java`, `kotlin`, `swift`, `c`, `cpp`, `csharp`, `php`, `ruby`, `sql`, `html`, `css`, `scss`, `json`, `yaml`, `toml`, `xml`, `markdown`, `bash`, `shell`, `powershell`, `dockerfile`, `graphql`, `lua`, `elixir`, `haskell`, `scala`, `clojure` (also `clj` and `edn`), `diff`, `ini`, `makefile`, `r`, `perl`, `objectivec`, `arduino`, and more.
 
 In live preview, code blocks show a **language switcher dropdown** in the header (change syntax highlighting without editing the fence) and a **Copy button** for quick clipboard copy.
 
