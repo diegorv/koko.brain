@@ -1,0 +1,4 @@
+# esbuild downloads its platform binary in an install script, which pnpm
+# runs only for packages allowed here.
+allowBuilds:
+  esbuild: true
