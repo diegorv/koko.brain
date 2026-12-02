@@ -1,0 +1,24 @@
+{
+	"name": "@kokobrain/mod-core",
+	"version": "0.1.0",
+	"private": true,
+	"type": "module",
+	"description": "Kokobrain mod contracts, helpers and test support.",
+	"license": "AGPL-3.0-or-later",
+	"exports": {
+		".": "./src/index.ts",
+		"./contract": "./src/contract/mod-api.v1.ts",
+		"./notes": "./src/notes/index.ts",
+		"./markdown": "./src/markdown/index.ts",
+		"./dates": "./src/dates/index.ts",
+		"./paths": "./src/paths/index.ts",
+		"./errors": "./src/errors/index.ts",
+		"./unstable": "./src/unstable/index.ts",
+		"./testing": "./src/testing/index.ts"
+	},
+	"files": [
+		"src",
+		"README.md",
+		"LICENSE"
+	]
+}

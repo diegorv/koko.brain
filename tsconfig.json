@@ -19,7 +19,8 @@
     }
   },
   // Kit 3's generated parent declares no include/exclude, so they live here.
-  // `src` covers src/tests.
-  "include": ["src", "vite.config.js", "e2e"],
+  // `src` covers src/tests. `packages` holds the mod contract, which must be
+  // checked as source.
+  "include": ["src", "packages", "vite.config.js", "e2e"],
   "exclude": ["src/service-worker"]
 }
