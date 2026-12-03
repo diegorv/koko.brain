@@ -19,7 +19,7 @@ vi.mock('svelte-sonner', () => ({
 }));
 
 vi.mock('@tauri-apps/plugin-opener', () => ({
-	revealItemInDir: vi.fn(() => Promise.resolve()),
+	revealItemsInDir: vi.fn(() => Promise.resolve()),
 }));
 
 // The system clipboard is a side-effect boundary.
@@ -31,7 +31,7 @@ Object.defineProperty(globalThis, 'navigator', {
 });
 
 import { toast } from 'svelte-sonner';
-import { revealItemInDir } from '@tauri-apps/plugin-opener';
+import { revealItemsInDir } from '@tauri-apps/plugin-opener';
 import { createFile } from '#lib/core/filesystem/fs.service.js';
 import { openFileInEditor } from '#lib/core/editor/editor.service.js';
 import {
@@ -71,12 +71,12 @@ describe('revealNote', () => {
 	it('reveals the note in the system file explorer without a toast', async () => {
 		await revealNote(PATH);
 
-		expect(revealItemInDir).toHaveBeenCalledWith(PATH);
+		expect(revealItemsInDir).toHaveBeenCalledWith(PATH);
 		expect(toast.error).not.toHaveBeenCalled();
 	});
 
 	it('shows an error toast when the reveal fails', async () => {
-		vi.mocked(revealItemInDir).mockRejectedValueOnce(new Error('not found'));
+		vi.mocked(revealItemsInDir).mockRejectedValueOnce(new Error('not found'));
 
 		await revealNote(PATH);
 

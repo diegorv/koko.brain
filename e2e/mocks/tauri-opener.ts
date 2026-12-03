@@ -6,7 +6,7 @@ if (typeof window !== 'undefined') {
 	(window as any).__e2e.opener = { urls: openedUrls };
 }
 
-export async function revealItemInDir(_path: string): Promise<void> {
+export async function revealItemsInDir(_paths: string | string[]): Promise<void> {
 	// no-op in E2E tests
 }
 

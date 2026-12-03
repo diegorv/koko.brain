@@ -7,8 +7,8 @@
 	 * - Settings → Update → Current version row
 	 * - +page.svelte (welcome screen footer)
 	 *
-	 * The pill colour reflects the build channel itself (from
-	 * `__APP_CHANNEL__`), NOT the user's chosen updater channel — the
+	 * The pill reflects the build itself (from `__APP_CHANNEL__`, or ALPHA
+	 * when `__BUILD_BADGE__` says so), NOT the user's chosen updater channel — the
 	 * two are independent (a Nightly build can be set to follow Stable
 	 * updates and vice versa). The pill therefore always shows what
 	 * the user is actually running, while the channel toggle in
@@ -30,14 +30,20 @@
 		stable: 'bg-success/20 text-success-tint-fg',
 		nightly: 'bg-warning/20 text-warning-tint-fg',
 		preview: 'bg-type-purple/20 text-type-purple-tint-fg',
+		alpha: 'bg-type-orange/20 text-type-orange-tint-fg',
 		dev: 'bg-primary/20 text-primary-tint-fg',
 	};
 
-	// Both inputs are fixed at build time, so the badge is effectively a
+	// The Tauri 3 alpha builds ship on the stable updater channel, so the
+	// channel alone would label them STABLE. vitest has no Vite defines, hence
+	// the typeof guard.
+	const isAlphaBuild = typeof __BUILD_BADGE__ !== 'undefined' && __BUILD_BADGE__ === 'ALPHA';
+
+	// All inputs are fixed at build time, so the badge is effectively a
 	// compile-time constant. `containerClass` reacts to the `variant` prop
 	// via `$derived` so consumers that change the variant at runtime would
 	// still re-render correctly.
-	const buildKind = import.meta.env.DEV ? 'dev' : __APP_CHANNEL__;
+	const buildKind = import.meta.env.DEV ? 'dev' : isAlphaBuild ? 'alpha' : __APP_CHANNEL__;
 
 	const containerClass = $derived(
 		variant === 'footer'

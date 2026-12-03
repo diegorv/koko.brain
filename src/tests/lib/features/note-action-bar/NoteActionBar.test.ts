@@ -27,7 +27,7 @@ vi.mock('svelte-sonner', () => ({
 	toast: { error: vi.fn(), success: vi.fn() },
 }));
 vi.mock('@tauri-apps/plugin-opener', () => ({
-	revealItemInDir: vi.fn(() => Promise.resolve()),
+	revealItemsInDir: vi.fn(() => Promise.resolve()),
 }));
 
 // The system clipboard is a side-effect boundary.
@@ -70,7 +70,7 @@ import { writeTextFile, exists, rename, readDir, readTextFile } from '@tauri-app
 import { invoke } from '@tauri-apps/api/core';
 import { toast } from 'svelte-sonner';
 import { ask } from '@tauri-apps/plugin-dialog';
-import { revealItemInDir } from '@tauri-apps/plugin-opener';
+import { revealItemsInDir } from '@tauri-apps/plugin-opener';
 import NoteActionBar from '#lib/features/note-action-bar/NoteActionBar.svelte';
 import { editorStore } from '#lib/core/editor/editor.store.svelte.js';
 import { resetEditor } from '#lib/core/editor/editor.service.js';
@@ -497,14 +497,14 @@ describe('NoteActionBar', () => {
 		button(/Reveal in Finder/).click();
 		await settle();
 
-		expect(revealItemInDir).toHaveBeenCalledWith(PATH);
+		expect(revealItemsInDir).toHaveBeenCalledWith(PATH);
 	});
 
 	it('Reveal in Finder shows an error toast when the reveal fails', async () => {
 		openNote('Body\n');
 		render();
 		resizeBar(WIDE);
-		vi.mocked(revealItemInDir).mockRejectedValueOnce(new Error('not found'));
+		vi.mocked(revealItemsInDir).mockRejectedValueOnce(new Error('not found'));
 
 		button(/Reveal in Finder/).click();
 		await settle();

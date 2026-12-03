@@ -63,23 +63,6 @@
       ]
     },
     {
-      "identifier": "fs:allow-read-text-file",
-      "allow": [
-        {
-          "path": "$DOCUMENT/kokobrain-vaults/**"
-        },
-        {
-          "path": "$DOCUMENT/kokobrain-vaults/**/.kokobrain/**"
-        },
-        {
-          "path": "$HOME/kokobrain-vaults/**"
-        },
-        {
-          "path": "$HOME/kokobrain-vaults/**/.kokobrain/**"
-        }
-      ]
-    },
-    {
       "identifier": "fs:allow-read-file",
       "allow": [
         {
@@ -97,7 +80,7 @@
       ]
     },
     {
-      "identifier": "fs:allow-write-text-file",
+      "identifier": "fs:allow-write-file",
       "allow": [
         {
           "path": "$DOCUMENT/kokobrain-vaults/**"

@@ -25,7 +25,7 @@ vi.mock('@tauri-apps/plugin-fs', async () => {
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async () => []) }));
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => {}) }));
 vi.mock('@tauri-apps/plugin-dialog', () => ({ ask: vi.fn(async () => true) }));
-vi.mock('@tauri-apps/plugin-opener', () => ({ revealItemInDir: vi.fn() }));
+vi.mock('@tauri-apps/plugin-opener', () => ({ revealItemsInDir: vi.fn() }));
 
 import { editorStore } from '#lib/core/editor/editor.store.svelte.js';
 import { onContentChange } from '#lib/core/editor/editor.service.js';

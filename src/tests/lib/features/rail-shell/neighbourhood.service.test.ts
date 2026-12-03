@@ -16,7 +16,7 @@ vi.mock('@tauri-apps/plugin-fs', () => ({
 	copyFile: vi.fn(),
 	readDir: vi.fn(),
 }));
-vi.mock('@tauri-apps/plugin-opener', () => ({ revealItemInDir: vi.fn() }));
+vi.mock('@tauri-apps/plugin-opener', () => ({ revealItemsInDir: vi.fn() }));
 vi.mock('#lib/core/trash/trash.service.js', () => ({ moveToTrash: vi.fn() }));
 vi.mock('#lib/core/editor/editor.service.js', () => ({ closeTabsForDeletedPath: vi.fn(() => []) }));
 vi.mock('#lib/utils/log.service.js', () => ({ appendLog: vi.fn() }));

@@ -1,5 +1,5 @@
 import { readTextFile, writeTextFile, mkdir, remove, rename, exists, copyFile, readDir } from '@tauri-apps/plugin-fs';
-import { revealItemInDir } from '@tauri-apps/plugin-opener';
+import { revealItemsInDir } from '@tauri-apps/plugin-opener';
 import { call } from '#lib/contracts/ipc.js';
 import type { FileTreeNode, FolderOrderMap } from './fs.types';
 import { fsStore } from './fs.store.svelte';
@@ -364,7 +364,7 @@ export async function duplicateItem(itemPath: string, isDirectory: boolean): Pro
 /** Opens the system file explorer with the given item selected */
 export async function revealInSystemExplorer(itemPath: string): Promise<void> {
 	try {
-		await revealItemInDir(itemPath);
+		await revealItemsInDir(itemPath);
 	} catch (err) {
 		error('FS', 'Failed to reveal in system explorer:', err);
 	}

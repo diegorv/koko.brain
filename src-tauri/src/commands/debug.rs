@@ -1,6 +1,7 @@
 use crate::utils::{logger, main_heartbeat, resource_usage};
 use std::sync::Mutex;
 use sysinfo::{Pid, System};
+use tauri::Manager;
 
 /// Cached `System` instance to avoid re-allocating on every call.
 /// `sysinfo` recommends reusing the instance for better performance.

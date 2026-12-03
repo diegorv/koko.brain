@@ -38,7 +38,7 @@ vi.mock('#lib/features/event-calendar/event-calendar.service.js', async (importO
 }));
 
 import { invoke } from '@tauri-apps/api/core';
-import { exists, mkdir, readDir, readTextFile, remove, rename, writeTextFile, watch } from '@tauri-apps/plugin-fs';
+import { exists, mkdir, readDir, readTextFile, remove, rename, writeTextFile, watch, type Watcher } from '@tauri-apps/plugin-fs';
 import { registerAppPorts, unregisterAppPorts } from '#lib/app/boot.js';
 import { initializeVault, teardownVault } from '#lib/app/lifecycle/app-lifecycle.service.js';
 import { rebuildAllIndexes } from '#lib/app/lifecycle/watcher-handler.service.js';
@@ -91,7 +91,7 @@ function installMocks(): void {
 	vi.mocked(readDir).mockResolvedValue([]);
 	vi.mocked(rename).mockResolvedValue(undefined);
 	vi.mocked(remove).mockResolvedValue(undefined);
-	vi.mocked(watch).mockResolvedValue(() => {});
+	vi.mocked(watch).mockResolvedValue({ close: async () => {} } as unknown as Watcher);
 }
 
 /** Number of `readTextFile` calls for `path`. */

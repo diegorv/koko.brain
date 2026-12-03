@@ -27,7 +27,7 @@ vi.mock('@tauri-apps/plugin-fs', () => ({
 	copyFile: vi.fn(),
 	readDir: vi.fn(),
 }));
-vi.mock('@tauri-apps/plugin-opener', () => ({ revealItemInDir: vi.fn() }));
+vi.mock('@tauri-apps/plugin-opener', () => ({ revealItemsInDir: vi.fn() }));
 vi.mock('@tauri-apps/plugin-dialog', () => ({ ask: vi.fn() }));
 vi.mock('#lib/core/trash/trash.service.js', () => ({ moveToTrash: vi.fn() }));
 vi.mock('#lib/core/editor/editor.service.js', () => ({
@@ -50,7 +50,7 @@ import { toast } from 'svelte-sonner';
 import { invoke } from '@tauri-apps/api/core';
 import { exists, readDir, readTextFile, rename, writeTextFile } from '@tauri-apps/plugin-fs';
 import { ask } from '@tauri-apps/plugin-dialog';
-import { revealItemInDir } from '@tauri-apps/plugin-opener';
+import { revealItemsInDir } from '@tauri-apps/plugin-opener';
 import { moveToTrash } from '#lib/core/trash/trash.service.js';
 import { getAllIconPacks, getIconsForPack } from '#lib/features/file-icons/file-icons.icon-data.js';
 import { fileIconsStore } from '#lib/features/file-icons/file-icons.store.svelte.js';
@@ -486,7 +486,7 @@ describe('FilesNavigator folder menu', () => {
 	it('reveals the folder in Finder', async () => {
 		render();
 		await choose(row(PERSONAL), 'Reveal in Finder');
-		await vi.waitFor(() => expect(revealItemInDir).toHaveBeenCalledWith(PERSONAL));
+		await vi.waitFor(() => expect(revealItemsInDir).toHaveBeenCalledWith(PERSONAL));
 	});
 
 	it.each([
