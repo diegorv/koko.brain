@@ -171,8 +171,8 @@ importers:
         specifier: ^3.3.1
         version: 3.3.1(tailwind-merge@3.7.1)(tailwindcss@4.3.5)
       virtua:
-        specifier: ^0.54.2
-        version: 0.54.2(svelte@5.59.1(@typescript-eslint/types@8.58.0))
+        specifier: ^0.56.0
+        version: 0.56.0(svelte@5.59.1(@typescript-eslint/types@8.58.0))
       yaml:
         specifier: 2.9.1
         version: 2.9.1
@@ -2045,20 +2045,23 @@ packages:
     resolution: {integrity: sha512-vIYxrBCC/N/K+Js3qSN88go7kIfNPssr/hHCesKCQNAjmgvYS2oqr69kIufEG+O4+PfezOH4EbIeHCfFov8ZgQ==}
     hasBin: true
 
-  virtua@0.54.2:
-    resolution: {integrity: sha512-lYCAxyXCGkhXVvuKv8a+LklZquy0E9dIObYcOUyo6nP4VSvLeiIsiz94mA3ZKYuM5egkke5RIi2nXi5OIATc7A==}
+  virtua@0.56.0:
+    resolution: {integrity: sha512-KwXPzgT98ZsBn6qhv+OQDnsp7D/UvGmfkaa1dsOF7RGXef7LdlAHdYo0SxOMPQhHlZQBZnOZxjE1uvvBVKLF6Q==}
     peerDependencies:
       '@angular/common': '>=20.0.0'
       '@angular/core': '>=20.0.0'
+      '@solidjs/web': '>=2.0'
       react: '>=16.14.0'
       react-dom: '>=16.14.0'
-      solid-js: '>=1.0'
+      solid-js: '>=2.0'
       svelte: '>=5.0'
       vue: '>=3.2'
     peerDependenciesMeta:
       '@angular/common':
         optional: true
       '@angular/core':
+        optional: true
+      '@solidjs/web':
         optional: true
       react:
         optional: true
@@ -4066,7 +4069,7 @@ snapshots:
 
   uuid@11.1.1: {}
 
-  virtua@0.54.2(svelte@5.59.1(@typescript-eslint/types@8.58.0)):
+  virtua@0.56.0(svelte@5.59.1(@typescript-eslint/types@8.58.0)):
     optionalDependencies:
       svelte: 5.59.1(@typescript-eslint/types@8.58.0)
 
