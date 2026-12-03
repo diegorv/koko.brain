@@ -140,6 +140,9 @@ importers:
       feather-icons:
         specifier: ^4.29.2
         version: 4.29.2
+      highlight.js:
+        specifier: ^11.11.2
+        version: 11.11.2
       katex:
         specifier: ^0.19.1
         version: 0.19.1

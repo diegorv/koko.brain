@@ -65,4 +65,12 @@ describe('highlightCode', () => {
 		const result = highlightCode('.btn { color: red; }', 'css');
 		expect(result.html).toContain('hljs-');
 	});
+
+	it.each(['clojure', 'clj', 'edn'])('highlights Clojure data under the %s tag', (language) => {
+		const code = '{:policy-version 3 :tags #{"a" "b"} :at #inst "2026-04-13T10:00:00Z"}';
+		const result = highlightCode(code, language);
+		expect(result.html).toContain('<span class="hljs-symbol">:policy-version</span>');
+		expect(result.html).toContain('<span class="hljs-number">3</span>');
+		expect(result.html).toContain('<span class="hljs-string">"2026-04-13T10:00:00Z"</span>');
+	});
 });

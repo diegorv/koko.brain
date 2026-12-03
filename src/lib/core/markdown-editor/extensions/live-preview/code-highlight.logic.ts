@@ -1,8 +1,9 @@
 import { createLowlight } from 'lowlight';
 import { common } from 'lowlight';
+import clojure from 'highlight.js/lib/languages/clojure';
 import type { Root, Element, Text } from 'hast';
 
-const lowlight = createLowlight(common);
+const lowlight = createLowlight({ ...common, clojure });
 
 /** Escapes HTML special characters to prevent injection */
 function escapeHtml(text: string): string {
