@@ -9,6 +9,7 @@ This document describes every GitHub Actions workflow in `.github/workflows/`, w
 - [Secret Scan](#secret-scan-secretsyml)
 - [Security](#security-securityyml)
 - [Privacy](#privacy-privacyyml)
+- [Sonar](#sonar-sonaryml)
 - [Release](#release-releaseyml)
 - [Main checks](#main-checks-main-checksyml)
 - [Nightly](#nightly-nightlyyml)
@@ -194,6 +195,36 @@ Add `// privacy-ok` (or `# privacy-ok`, `/* privacy-ok */`) to any line that is 
 - Runtime traffic. It is a static text scan, not a network monitor. A function that dynamically constructs a URL from variables will not be caught.
 - Files outside `src/` and `src-tauri/src/` (e.g. `e2e/`, `scripts/`, `docs/`).
 - Calls made through transitive npm/Cargo dependencies. The scope is first-party source only.
+
+---
+
+## Sonar (`sonar.yml`)
+
+SonarQube Cloud analysis ([project](https://sonarcloud.io/project/overview?id=diegorv_koko.brain)) with the coverage of the vitest and cargo test suites. Replaces the project's Automatic Analysis, which cannot import coverage. The two cannot run side by side, so Automatic Analysis stays off in the project's Administration > Analysis Method. Scanner settings live in `sonar-project.properties`.
+
+**Triggers**
+
+- `push` to `main` and `pull_request` against `main`, skipped when only docs (`**/*.md`, `.scratch/**`, `docs/**`, `help/**`, `LICENSE`) changed
+- `workflow_dispatch`
+
+A new push to a PR cancels its older run; on `main` a running analysis is never cancelled, so `main` always ends up with one.
+
+**Jobs**
+
+| Job ID | Runner | What it does |
+|---|---|---|
+| `analyze` | ubuntu-24.04 | Full-history checkout (Sonar blames lines to find new code), Tauri Linux libs, setup action, `svelte-kit sync`, then `pnpm vitest run` with v8 coverage (`coverage/frontend/lcov.info`) and `cargo llvm-cov` over `src-tauri` (`coverage/rust.lcov`). `SonarSource/sonarqube-auth-action` trades the job's OIDC token for a 30-minute project token (no `SONAR_TOKEN` secret; needs "secretless analysis for GitHub Actions" on in the SonarQube Cloud organization), then `sonarqube-scan-action` uploads the analysis. Timeout 60 minutes. |
+
+**What Sonar tests**
+
+- Code smells, bugs, security hotspots and duplication across the repository, as reported in SonarQube Cloud.
+- Line coverage of `src/`, `packages/`, the tested `scripts/` and `src-tauri/src/` by the vitest and cargo test suites.
+
+**What Sonar does NOT test**
+
+- Merge gating: the job is not part of `PR success` and the scan does not wait for the Quality Gate. A failing test fails the job, but CI is the gate for tests.
+- Coverage of macOS-gated Rust code (compiled out on Linux) or of the Playwright E2E suite.
+- Pull requests from forks: they get no OIDC token, so the run fails at the token step.
 
 ---
 
