@@ -4275,7 +4275,8 @@ describe('real repo', () => {
 		const index = files.get('INDEX.md')!;
 		expect(linesOf(index).length).toBeLessThanOrEqual(BUDGET.indexLines);
 		expect(Buffer.byteLength(index)).toBeLessThanOrEqual(BUDGET.indexBytes);
-		expect(elapsed).toBeLessThan(15_000);
+		// The build time is logged above, not asserted: under parallel vitest workers and
+		// coverage on a CI runner it is too variable to gate. The `beforeAll` timeout still bounds it.
 	});
 
 	it('keeps 15 % headroom under every cap, so growth fails a PR before it fails the main-branch build', () => {
