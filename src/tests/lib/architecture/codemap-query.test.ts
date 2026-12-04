@@ -885,7 +885,10 @@ describe('q model cache (test 54)', () => {
 			for (const [name, bytes] of Object.entries(damaged)) {
 				writeFileSync(file, bytes);
 				expect(run(root, 'file', VIEW), name).toEqual(want);
-				expect(readFileSync(file).equals(good), name).toBe(true);
+				// The rewritten file is checked by loading it, not byte for byte: `v8.serialize`
+				// writes equal data in different bytes (an array is packed in one build, holey in another).
+				expect(cachedModel(root).hit, name).toBe(true);
+				expect(run(root, 'file', VIEW), name).toEqual(want);
 			}
 		} finally {
 			rmSync(root, { recursive: true, force: true });
