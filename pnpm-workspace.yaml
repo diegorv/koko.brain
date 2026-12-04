@@ -77,6 +77,14 @@ overrides:
   # deprecated upstream ("accidentally published with breaking changes").
   # Hold mermaid's copy on 0.18.10; drop this once mermaid moves to ^0.19.
   'mermaid>katex': '0.18.10'
+  # @codemirror/view 6.44 breaks four E2E tests: the meta-bind inline
+  # selects in live preview stop rendering past the first one
+  # (e2e/specs/live-preview/meta-bind.spec.ts) and a "/" typed in the
+  # editor does not land as text (e2e/specs/rail-shell.spec.ts). An
+  # override, not just the package.json range, because the other
+  # @codemirror packages ask for `^6` and would pull 6.44 back in. Drop
+  # this with .scratch/npm-deps/issues/01-codemirror-view-6-44.md.
+  '@codemirror/view': '6.43.15'
 
 # Dependencies allowed to run install/build scripts. pnpm 11 (see
 # package.json#packageManager) replaced the v10 `onlyBuiltDependencies`
