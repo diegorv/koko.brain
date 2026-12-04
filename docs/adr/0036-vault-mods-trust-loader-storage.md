@@ -6,6 +6,10 @@ status: active
 date: 2026-11-06
 ---
 
+## Amendment (2026-12-02): `@kokobrain/mod-core` lives in this repository
+
+The Trust bullet below names the mods workspace as the canonical source of `@kokobrain/mod-core/contract`. The whole package, contract and helpers, now lives in `packages/mod-core/` of this repository. The host links it (`link:packages/mod-core` in `package.json`) and mods install it from Git by commit SHA, so this repository no longer depends on a private one. `src/lib/plugins/mods/contract/mod-api.v1.ts` still re-exports the contract. See `docs/MOD-CORE.md`.
+
 ## Amendment (2026-11-06): a mod's data lives in `.kokobrain/mods/<id>/`
 
 The Storage decision below still holds for a mod's code. Its data no longer belongs next to it. Habits kept `data.json` in `_system/mods/habits/`, the code folder, and a mod that reached `.kokobrain/` through `ctx.vault.write` would run the after-save path on every write (vault-wide invalidation, a file history row, an Auto Move timer), because the skip there only covers `isModCodePath`.

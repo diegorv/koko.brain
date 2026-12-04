@@ -45,6 +45,7 @@ export const COMMON_LANGUAGES: readonly string[] = [
 	'elixir',
 	'haskell',
 	'scala',
+	'clojure',
 ];
 
 /** Position info for the code block's language tag (or null when fence has no tag). */

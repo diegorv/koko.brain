@@ -1,0 +1,17 @@
+{
+	// The options of the mods workspace, whose `tsc` checks this package's `.ts`
+	// sources after installing it: stricter than the host's own `tsconfig.json`.
+	"compilerOptions": {
+		"strict": true,
+		"noUncheckedIndexedAccess": true,
+		"target": "ES2022",
+		"module": "ESNext",
+		"moduleResolution": "bundler",
+		"lib": ["ES2022", "DOM"],
+		"types": [],
+		"noEmit": true,
+		"verbatimModuleSyntax": true,
+		"skipLibCheck": true
+	},
+	"include": ["src", "test"]
+}

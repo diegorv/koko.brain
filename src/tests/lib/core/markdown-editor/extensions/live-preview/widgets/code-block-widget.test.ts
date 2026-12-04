@@ -135,6 +135,21 @@ describe('CodeBlockWidget — language switcher', () => {
 		expect(COMMON_LANGUAGES).toContain('rust');
 	});
 
+	it('offers clojure as a regular option and highlights the block', () => {
+		const { dom } = mountWithRange({
+			doc: '```clojure\n{:a 1}\n```',
+			code: '{:a 1}',
+			language: 'clojure',
+			languageFrom: 3,
+			languageTo: 10,
+			openFenceTo: 10,
+		});
+		const select = dom.querySelector<HTMLSelectElement>('.cm-lp-codeblock-lang-select');
+		expect(select?.options[0].value).toBe('plaintext');
+		expect(select?.value).toBe('clojure');
+		expect(dom.querySelector('.cm-lp-codeblock-pre .hljs-symbol')?.textContent).toBe(':a');
+	});
+
 	it('eq() returns false when sourceRange shifts even if code/language match', () => {
 		const a = new CodeBlockWidget('x', 'js', { languageFrom: 3, languageTo: 5, openFenceTo: 5 });
 		const b = new CodeBlockWidget('x', 'js', { languageFrom: 100, languageTo: 102, openFenceTo: 102 });

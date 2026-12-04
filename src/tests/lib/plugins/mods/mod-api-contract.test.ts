@@ -1,5 +1,7 @@
 // @vitest-environment jsdom
+import { realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { resolve } from 'node:path';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 
 vi.mock('svelte-sonner', () => ({
@@ -237,8 +239,10 @@ function makeContext(): ModContext {
 }
 
 describe('mod API contract v1', () => {
-	it('consumes the installed TypeScript contract rather than unchecked declarations', () => {
-		expect(createRequire(import.meta.url).resolve('@kokobrain/mod-core/contract')).toMatch(/node_modules\/.*\/src\/contract\/mod-api\.v1\.ts$/);
+	it('consumes the TypeScript contract in packages/mod-core rather than unchecked declarations', () => {
+		expect(realpathSync(createRequire(import.meta.url).resolve('@kokobrain/mod-core/contract'))).toBe(
+			realpathSync(resolve('packages/mod-core/src/contract/mod-api.v1.ts')),
+		);
 	});
 
 	beforeEach(() => {

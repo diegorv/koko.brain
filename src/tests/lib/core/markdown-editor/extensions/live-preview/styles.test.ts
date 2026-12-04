@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 
+import { highlightCode } from '#lib/core/markdown-editor/extensions/live-preview/code-highlight.logic.js';
 import {
 	CODE_BLOCK_FONT_SIZE,
 	TABLE_FONT_SIZE,
@@ -346,6 +347,14 @@ describe('livePreviewStyles queryjs tables and buttons', () => {
 	});
 });
 
+describe('livePreviewStyles markdown table', () => {
+	it('stops the editor line wrapping from shrinking a short column to one letter', () => {
+		const rule = exactRule('.cm-lp-table');
+		expect(rule).toContain('overflow-wrap: break-word;');
+		expect(rule).toContain('word-break: normal;');
+	});
+});
+
 describe('livePreviewStyles collection block table', () => {
 	it('ends a long text cell in an ellipsis inside a bounded span', () => {
 		const rule = exactRule('.cm-lp-collection-text');
@@ -376,5 +385,27 @@ describe('livePreviewStyles collection block table', () => {
 			'.cm-lp-collection-table tr:hover',
 			'.cm-lp-collection-table tr:nth-child(even)',
 		]);
+	});
+});
+
+describe('livePreviewStyles code block tokens', () => {
+	const clojure = [
+		'{:policy-version 3 :tags #{"a" "b"} :at #inst "2026-04-13T10:00:00Z"}',
+		'(defn greet [name] (str "Hello, " name)) ; comment',
+		'(def x #"re+") \\a nil true ::ns/kw',
+	].join('\n');
+
+	it('colors every token class a Clojure block emits', () => {
+		const classes = [...new Set(highlightCode(clojure, 'clojure').html.match(/hljs-[\w.]+/g))];
+		expect(classes).toEqual(expect.arrayContaining(['hljs-symbol', 'hljs-regex', 'hljs-character']));
+		for (const cls of classes) {
+			expect(exactRule(`.cm-lp-codeblock .${cls}`) ?? '', cls).toMatch(/color: var\(--lp-syntax-[a-z]+\);/);
+		}
+	});
+
+	it('colors Clojure keywords, characters and regexes as source mode does', () => {
+		expect(exactRule('.cm-lp-codeblock .hljs-symbol')).toContain('color: var(--lp-syntax-builtin);');
+		expect(exactRule('.cm-lp-codeblock .hljs-character')).toContain('color: var(--lp-syntax-string);');
+		expect(exactRule('.cm-lp-codeblock .hljs-regex')).toContain('color: var(--lp-syntax-string);');
 	});
 });

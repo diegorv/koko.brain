@@ -123,7 +123,6 @@ jobs:
       - name: Setup environment
         uses: ./.github/actions/setup
         with:
-          mods-repo-read-token: ${{ secrets.MODS_REPO_READ_TOKEN }}
           rust-cache-key: macos-preview-aarch64
 
       - name: Compute preview version

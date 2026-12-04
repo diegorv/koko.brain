@@ -1,0 +1,10 @@
+{
+	"id": "daily-log",
+	"name": "Daily log",
+	"version": "0.1.0",
+	"description": "Appends a timestamped line to today's daily note",
+	"color": {
+		"light": "#2563eb",
+		"dark": "#60a5fa"
+	}
+}

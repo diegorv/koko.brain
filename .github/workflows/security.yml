@@ -22,10 +22,6 @@ on:
     - cron: "30 12 * * *"
   workflow_dispatch:
   workflow_call:
-    secrets:
-      MODS_REPO_READ_TOKEN:
-        description: "Read-only access to diegorv/koko.brain-mods"
-        required: true
 concurrency:
   group: security-${{ github.ref }}
   cancel-in-progress: true
@@ -41,7 +37,6 @@ jobs:
       - name: Setup environment
         uses: ./.github/actions/setup
         with:
-          mods-repo-read-token: ${{ secrets.MODS_REPO_READ_TOKEN }}
           rust: "false"
 
       - name: Audit dependencies (quarantine-aware)
@@ -59,7 +54,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
 
-      - uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
+      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
         with:
           tool: cargo-audit@0.23.0
 

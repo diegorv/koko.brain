@@ -1,0 +1,19 @@
+{
+	"name": "my-mods",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"build": "node scripts/build.mjs",
+		"watch": "node scripts/build.mjs --watch",
+		"check-bundle": "node scripts/check-bundle.mjs",
+		"typecheck": "tsc -p tsconfig.json",
+		"test": "vitest run"
+	},
+	"devDependencies": {
+		"@kokobrain/mod-core": "github:diegorv/koko.brain#c992040fcde5cf1693b497429dcb260bc35cc5b5&path:/packages/mod-core",
+		"@types/node": "26.6.6",
+		"esbuild": "0.28.2",
+		"typescript": "7.0.2",
+		"vitest": "5.1.0"
+	}
+}

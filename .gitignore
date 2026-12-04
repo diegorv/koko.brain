@@ -9,8 +9,13 @@ node_modules
 vite.config.js.timestamp-*
 vite.config.ts.timestamp-*
 references
+# Code map: each checkout builds its own with `node scripts/codemap.mjs`
+/codemap
 
 # Playwright
 test-results/
 playwright-report/
 .playwright-mcp/
+
+# Coverage reports written by .github/workflows/sonar.yml
+/coverage
