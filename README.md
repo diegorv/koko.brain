@@ -12,6 +12,9 @@ Plain Markdown files on your disk, a fast editor, and search that never leaves y
 [![Platform][platform-badge]][platform-url]
 [![License][license-badge]][license-url]
 [![CI][ci-badge]][ci-url]
+[![Quality Gate][sonar-gate-badge]][sonar-url]
+[![Coverage][sonar-coverage-badge]][sonar-url]
+[![Security Rating][sonar-security-badge]][sonar-url]
 [![Built with Claude Code][claude-badge]][claude-url]
 
 [**Download**](#-download) &nbsp;·&nbsp;
@@ -142,6 +145,7 @@ The workflows that guard `main` and the release builds. A release, Stable or pre
 | **Commit policy** | [![Commit policy][commit-policy-badge]][commit-policy-url] | Flags a `fix:` commit that changes app code without a test or a `Test-Exempt:` trailer |
 | **Security** | [![Security][security-badge]][security-url] | `pnpm audit`, `cargo audit` and the 5-day supply-chain quarantine, plus OSV-Scanner (report only) and a daily full-history gitleaks scan |
 | **CodeQL** | [![CodeQL][codeql-badge]][codeql-url] | GitHub code scanning of TypeScript, Rust, Python and the workflows |
+| **Sonar** | [![Quality Gate][sonar-gate-badge]][sonar-url] | SonarQube Cloud analysis with the coverage of the Vitest and `cargo test` suites, on pushes to `main` and PRs that are not docs only |
 | **Privacy** | [![Privacy][privacy-badge]][privacy-url] | Fails on any external network call that is not on its allowlist; [PRIVACY.md](PRIVACY.md) explains each one |
 | **Dependabot** | [![Dependabot][dependabot-badge]][dependabot-url] | Dependency update PRs |
 | **Release** | [![Release][release-badge]][release-url] | Signed Stable and pre-release builds |
@@ -191,6 +195,10 @@ Licensed under the [GNU Affero General Public License v3.0 or later](LICENSE), e
 [security-url]: https://github.com/diegorv/koko.brain/actions/workflows/security.yml
 [codeql-badge]: https://img.shields.io/badge/CodeQL-enabled-2ea44f?logo=github&logoColor=white
 [codeql-url]: https://github.com/diegorv/koko.brain/security/code-scanning
+[sonar-gate-badge]: https://sonarcloud.io/api/project_badges/measure?project=diegorv_koko.brain&metric=alert_status
+[sonar-coverage-badge]: https://sonarcloud.io/api/project_badges/measure?project=diegorv_koko.brain&metric=coverage
+[sonar-security-badge]: https://sonarcloud.io/api/project_badges/measure?project=diegorv_koko.brain&metric=security_rating
+[sonar-url]: https://sonarcloud.io/summary/new_code?id=diegorv_koko.brain
 [privacy-badge]: https://img.shields.io/github/actions/workflow/status/diegorv/koko.brain/privacy.yml?label=Privacy&logo=github&logoColor=white
 [privacy-url]: https://github.com/diegorv/koko.brain/actions/workflows/privacy.yml
 [release-badge]: https://img.shields.io/github/actions/workflow/status/diegorv/koko.brain/release.yml?event=push&label=Release&logo=github&logoColor=white
