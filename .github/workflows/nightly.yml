@@ -236,7 +236,7 @@ jobs:
           EXPECTED_VERSION="${{ steps.ver.outputs.nightly_version }}"
           RAW=""
           for attempt in 1 2 3 4 5; do
-            if FETCHED=$(curl --fail --silent --show-error --location "$URL"); then
+            if FETCHED=$(curl --proto '=https' --fail --silent --show-error --location "$URL"); then
               GOT_VERSION=$(printf '%s' "$FETCHED" | jq -r '.version')
               if [ "$GOT_VERSION" = "$EXPECTED_VERSION" ]; then
                 RAW="$FETCHED"
