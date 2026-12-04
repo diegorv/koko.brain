@@ -1,0 +1,110 @@
+name: Sonar
+
+# SonarQube Cloud analysis of the repository (sonar-project.properties), with
+# the coverage of the vitest and cargo tests. It replaces the project's
+# Automatic Analysis, which cannot import coverage; the two cannot run side by
+# side, so Automatic Analysis stays off in the project's Administration >
+# Analysis Method.
+#
+# Secretless: sonarqube-auth-action trades the job's GitHub OIDC token for a
+# 30-minute token scoped to this project, so no SONAR_TOKEN secret exists. It
+# needs "secretless analysis for GitHub Actions" turned on in the SonarQube
+# Cloud organization. A pull request from a fork gets no OIDC token, so its
+# run fails at that step.
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**/*.md"
+      - ".scratch/**"
+      - "docs/**"
+      - "help/**"
+      - "LICENSE"
+  pull_request:
+    branches: [main]
+    paths-ignore:
+      - "**/*.md"
+      - ".scratch/**"
+      - "docs/**"
+      - "help/**"
+      - "LICENSE"
+  workflow_dispatch:
+
+# A new push to a PR cancels its older run. On main a running analysis is
+# never cancelled: pushes land faster than the Rust coverage build finishes,
+# so cancelling would leave main with no analysis at all. GitHub keeps only
+# the newest pending run, so the commits in between are skipped, not queued.
+concurrency:
+  group: sonar-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  analyze:
+    name: SonarQube Cloud (analysis + coverage)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      # Full history: Sonar blames each line to tell new code from old.
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Install Tauri Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libxdo-dev \
+            libssl-dev \
+            libsoup-3.0-dev \
+            build-essential \
+            pkg-config
+
+      # The setup action installs the llvm-tools component cargo-llvm-cov uses.
+      - name: Setup environment
+        uses: ./.github/actions/setup
+        with:
+          rust-targets: ""
+
+      - uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
+        with:
+          tool: cargo-llvm-cov@0.9.2
+
+      # tsconfig.json extends the generated $app/tsconfig; ci.yml gets it from
+      # `pnpm check`, which this job does not run.
+      - name: Generate SvelteKit types
+        run: pnpm exec svelte-kit sync
+
+      - name: Frontend tests with coverage
+        run: >-
+          pnpm vitest run
+          --coverage.enabled
+          --coverage.reporter=lcovonly
+          --coverage.reportsDirectory=coverage/frontend
+
+      # cargo-llvm-cov leaves src-tauri/tests/ out of the report by default.
+      # macOS-gated code (ci.yml's rust-fonts-macos job) is compiled out here,
+      # so it gets no coverage line either way.
+      - name: Rust tests with coverage
+        run: >-
+          cargo llvm-cov
+          --manifest-path src-tauri/Cargo.toml
+          --locked
+          --lcov
+          --output-path coverage/rust.lcov
+
+      - name: Get a SonarQube Cloud token
+        uses: SonarSource/sonarqube-auth-action@b372e2c2930aadfcc4f4399446da1e12772709ad # v1.2
+
+      - name: SonarQube Cloud scan
+        uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
