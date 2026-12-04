@@ -75,7 +75,6 @@ jobs:
       - name: Setup environment
         uses: ./.github/actions/setup
         with:
-          mods-repo-read-token: ${{ secrets.MODS_REPO_READ_TOKEN }}
           # Own cache slot. The Tauri 3 dependency tree differs from main's,
           # so sharing `macos-release-aarch64` with nightly.yml / release.yml
           # would make the workflows overwrite each other's cache.
