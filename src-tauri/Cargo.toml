@@ -28,8 +28,8 @@ tauri-build = { version = "=3.0.0-alpha.4", features = [] }
 #
 # No `macos-private-api` feature: alpha.5 dropped it from both `tauri` and
 # `tauri-runtime-wry` (transparent windows are no longer feature-gated).
-tauri = { version = "=3.0.0-alpha.5", features = ["protocol-asset"] }
-tauri-runtime-wry = "=3.0.0-alpha.5"
+tauri = { version = "=3.0.0-alpha.6", features = ["protocol-asset"] }
+tauri-runtime-wry = "=3.0.0-alpha.6"
 tauri-plugin-opener = "=3.0.0-alpha.3"
 tauri-plugin-fs = "=3.0.0-alpha.3"
 tauri-plugin-dialog = "=3.0.0-alpha.4"
