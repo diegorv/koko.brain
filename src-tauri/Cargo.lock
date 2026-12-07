@@ -2663,7 +2663,7 @@ dependencies = [
 
 [[package]]
 name = "kokobrain"
-version = "5.0.4"
+version = "5.0.5"
 dependencies = [
  "arboard",
  "chrono",
