@@ -90,7 +90,7 @@
     "@tauri-apps/cli": "^2.13.0",
     "@types/d3-drag": "^3.0.7",
     "@types/d3-force": "^3.0.10",
-    "@types/d3-selection": "^3.0.13",
+    "@types/d3-selection": "^3.0.14",
     "@types/d3-zoom": "^3.0.9",
     "@types/feather-icons": "^4.29.4",
     "@types/hast": "^3.0.5",
