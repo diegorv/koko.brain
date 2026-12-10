@@ -38,6 +38,7 @@ export function buildEditorTheme(
 				caretColor: 'var(--editor-fg)',
 				padding: '16px clamp(24px, 5vw, 80px)',
 				userSelect: 'text',
+				minWidth: '0',
 				...(contentWidth > 0 && {
 					maxWidth: `${contentWidth}px`,
 					marginLeft: 'auto',

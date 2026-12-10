@@ -64,3 +64,28 @@ test.describe('Live Preview - Code Blocks', () => {
 		expect(count).toBeGreaterThanOrEqual(2);
 	});
 });
+
+test.describe('Live Preview - Code Block Width', () => {
+	const LONG_LINE = 'const path = "/a/very/long/path"; '.repeat(20);
+
+	test('a code line wider than the editor scrolls inside the block', async ({ lpPage: page }) => {
+		await openMarkdownFile(page, 'wide.md', `\`\`\`plaintext\n${LONG_LINE}\n\`\`\`\n\nPlain text at the end.\n`);
+		await clickOnLine(page, 'Plain text at the end');
+		await expect(page.locator('.cm-lp-codeblock')).toBeVisible();
+		const widths = await page.evaluate(() => {
+			const scroller = document.querySelector('.cm-scroller')!;
+			const pre = document.querySelector('.cm-lp-codeblock-pre')!;
+			return {
+				scrollerClient: scroller.clientWidth,
+				scrollerScroll: scroller.scrollWidth,
+				blockRight: document.querySelector('.cm-lp-codeblock')!.getBoundingClientRect().right,
+				scrollerRight: scroller.getBoundingClientRect().right,
+				preClient: pre.clientWidth,
+				preScroll: pre.scrollWidth,
+			};
+		});
+		expect(widths.scrollerScroll).toBeLessThanOrEqual(widths.scrollerClient);
+		expect(widths.blockRight).toBeLessThanOrEqual(widths.scrollerRight);
+		expect(widths.preScroll).toBeGreaterThan(widths.preClient);
+	});
+});
