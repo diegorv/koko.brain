@@ -57,7 +57,7 @@ overrides:
   # floor but cap below 2 until SvelteKit supports it.
   cookie: '>=0.7.0 <2'
   # Keep a single undici copy on the patched 8.x line. jsdom asks for
-  # `^8.9.0` while @doist/todoist-sdk@15 asks for `^7.29.0`; without this
+  # `^8.9.0` while @todoist/sdk asks for `^7.29.0`; without this
   # the SDK would pull a second copy from the 7.x line. 8.10.2 is the 8.x
   # fix for undici's 2026-09-04 security release (GHSA-vp8m-p9jh-q5pm,
   # GHSA-w293-vg96-wgc3, GHSA-rfgv-xxqx-mfg5 and eight more, listed on
