@@ -67,11 +67,11 @@ overrides:
   # imports undici under Node when no `customFetch` is given, and the
   # Tauri bridge always passes one (todoist-client.ts).
   undici: '^8.10.2'
-  # @doist/todoist-sdk pins `zod` to the exact version 4.3.6, which carries
-  # GHSA-mrhx-c7xc-m3w5 (high, memory exhaustion validating oversized
-  # constrained collections; fixed in 4.6.6). Floor at the fix, capped at
-  # `^4` so a zod major is a deliberate bump. Drop this once the SDK
-  # declares a patched zod itself.
+  # @todoist/sdk pins `zod` to an exact version (4.6.6 in 24.2.2), so
+  # without this override zod would only move when the SDK republishes.
+  # The floor is the GHSA-mrhx-c7xc-m3w5 fix (high, memory exhaustion
+  # validating oversized constrained collections), which an older SDK pin
+  # (4.3.6) lacked. Capped at `^4` so a zod major is a deliberate bump.
   zod: '^4.6.6'
   # mermaid 12 declares katex `^0.18.0`, whose newest release, 0.18.11, is
   # deprecated upstream ("accidentally published with breaking changes").
