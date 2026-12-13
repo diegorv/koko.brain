@@ -160,8 +160,8 @@ importers:
         specifier: ^12.4.1
         version: 12.4.1
       simple-icons:
-        specifier: ^16.39.0
-        version: 16.39.0
+        specifier: ^16.40.0
+        version: 16.40.0
       svelte-sonner:
         specifier: ^1.2.3
         version: 1.2.3(svelte@5.59.2(@typescript-eslint/types@8.58.0))
@@ -1936,8 +1936,8 @@ packages:
     engines: {node: '>=10'}
     hasBin: true
 
-  simple-icons@16.39.0:
-    resolution: {integrity: sha512-LHSABBcOUtTnBTclT0cNigYQkcYrJQONMD3E3FTIfkg3i2BOH7y8U8dYJapwxODMLgK5QRNlmKGzLZF1gLE6mQ==}
+  simple-icons@16.40.0:
+    resolution: {integrity: sha512-mR75mzXiX1woDbERaCYfDOn9/AuneWb0c4N+fLjqi5foLEz7HT4nYJfXZD1p8qwbFRVYvMAGHkc7ME4TnDCQyA==}
     engines: {node: '>=0.12.18'}
 
   sirv@3.0.2:
@@ -3976,7 +3976,7 @@ snapshots:
 
   semver@7.8.6: {}
 
-  simple-icons@16.39.0: {}
+  simple-icons@16.40.0: {}
 
   sirv@3.0.2:
     dependencies:
