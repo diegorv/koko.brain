@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { createCommand, TodoistRequestError, TodoistSyncError } from '@doist/todoist-sdk';
+import { createCommand, TodoistRequestError, TodoistSyncError } from '@todoist/sdk';
 import { createFakeTodoist, type FakeTodoist } from '../../../fixtures/todoist-sync.fake';
 
 const { fake } = vi.hoisted(() => ({ fake: { current: null as FakeTodoist | null } }));

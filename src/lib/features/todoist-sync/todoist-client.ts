@@ -1,4 +1,4 @@
-import { TodoistApi } from '@doist/todoist-sdk';
+import { TodoistApi } from '@todoist/sdk';
 import { createTauriFetchAdapter } from './tauri-fetch-adapter';
 
 /**

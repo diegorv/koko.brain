@@ -9,7 +9,7 @@ vi.mock('#lib/features/todoist-sync/tauri-fetch-adapter.js', () => ({
 }));
 
 import { createTodoistClient } from '#lib/features/todoist-sync/todoist-client.js';
-import { TodoistApi } from '@doist/todoist-sdk';
+import { TodoistApi } from '@todoist/sdk';
 
 describe('createTodoistClient', () => {
 	it('returns a TodoistApi instance', () => {

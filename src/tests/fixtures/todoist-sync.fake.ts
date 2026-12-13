@@ -1,6 +1,6 @@
 /**
  * A fake Todoist Sync API (`POST https://api.todoist.com/api/v1/sync`) for
- * tests that run the real `@doist/todoist-sdk` through the real plugin-http
+ * tests that run the real `@todoist/sdk` through the real plugin-http
  * fetch adapter. Plug it in as the `@tauri-apps/plugin-http` `fetch` mock:
  *
  * ```ts
