@@ -188,8 +188,8 @@ importers:
         specifier: ^1.5.7
         version: 1.5.7
       '@lucide/svelte':
-        specifier: ^1.84.0
-        version: 1.84.0(svelte@5.59.2(@typescript-eslint/types@8.58.0))
+        specifier: ^1.89.0
+        version: 1.89.0(svelte@5.59.2(@typescript-eslint/types@8.58.0))
       '@playwright/test':
         specifier: ^1.65.1
         version: 1.65.1
@@ -595,8 +595,8 @@ packages:
   '@lezer/yaml@1.0.4':
     resolution: {integrity: sha512-2lrrHqxalACEbxIbsjhqGpSW8kWpUKuY6RHgnSAFZa6qK62wvnPxA8hGOwOoDbwHcOFs5M4o27mjGu+P7TvBmw==}
 
-  '@lucide/svelte@1.84.0':
-    resolution: {integrity: sha512-MdC8yG6N0Qc0vYlPa44KnFQ7Uaduy+YVsaNQy31C1gMvXTjyUTGvw/WlGfJLdnC11FM0jN4XSqPiwb1dZj9piw==}
+  '@lucide/svelte@1.89.0':
+    resolution: {integrity: sha512-O1343lq1/N/Iwi8z43ceUpa/7ZatvZYJf7EZNfCgQKlQ4pDXjpsDnEScpQDkDT8zFWCGdCYu+sET1503f/5nAw==}
     peerDependencies:
       svelte: ^5
 
@@ -2784,7 +2784,7 @@ snapshots:
       '@lezer/highlight': 1.2.5
       '@lezer/lr': 1.4.13
 
-  '@lucide/svelte@1.84.0(svelte@5.59.2(@typescript-eslint/types@8.58.0))':
+  '@lucide/svelte@1.89.0(svelte@5.59.2(@typescript-eslint/types@8.58.0))':
     dependencies:
       svelte: 5.59.2(@typescript-eslint/types@8.58.0)
 
