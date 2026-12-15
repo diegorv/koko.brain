@@ -135,6 +135,12 @@ describe('buildEditorTheme', () => {
 		});
 	});
 
+	describe('content width', () => {
+		it('lets the content shrink below its widest line, so wide widgets scroll inside themselves', () => {
+			expect(themeRule('.cm-content')).toMatch(/min-width: 0;/);
+		});
+	});
+
 	describe('tooltip chrome', () => {
 		it('rounds and lifts every tooltip like an app menu', () => {
 			const rule = themeRule('.cm-tooltip');

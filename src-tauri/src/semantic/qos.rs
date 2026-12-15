@@ -130,8 +130,9 @@ impl ort::environment::ThreadManager for UtilityQosThreadManager {
 		std::thread::Builder::new()
 			.name("ort-embedder".to_string())
 			.spawn(move || {
-				// A dedicated worker: keep utility for its whole life.
-				std::mem::forget(enter_utility_qos());
+				// A dedicated worker: keep utility for its whole life. The
+				// guard outlives `work()` and only restores as the thread ends.
+				let _qos = enter_utility_qos();
 				if current_qos_class() == Some(QOS_CLASS_UTILITY) {
 					UTILITY_WORKERS_STARTED.fetch_add(1, Ordering::Relaxed);
 				}

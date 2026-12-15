@@ -57,7 +57,7 @@ overrides:
   # floor but cap below 2 until SvelteKit supports it.
   cookie: '>=0.7.0 <2'
   # Keep a single undici copy on the patched 8.x line. jsdom asks for
-  # `^8.9.0` while @doist/todoist-sdk@15 asks for `^7.29.0`; without this
+  # `^8.9.0` while @todoist/sdk asks for `^7.29.0`; without this
   # the SDK would pull a second copy from the 7.x line. 8.10.2 is the 8.x
   # fix for undici's 2026-09-04 security release (GHSA-vp8m-p9jh-q5pm,
   # GHSA-w293-vg96-wgc3, GHSA-rfgv-xxqx-mfg5 and eight more, listed on
@@ -67,16 +67,24 @@ overrides:
   # imports undici under Node when no `customFetch` is given, and the
   # Tauri bridge always passes one (todoist-client.ts).
   undici: '^8.10.2'
-  # @doist/todoist-sdk pins `zod` to the exact version 4.3.6, which carries
-  # GHSA-mrhx-c7xc-m3w5 (high, memory exhaustion validating oversized
-  # constrained collections; fixed in 4.6.6). Floor at the fix, capped at
-  # `^4` so a zod major is a deliberate bump. Drop this once the SDK
-  # declares a patched zod itself.
+  # @todoist/sdk pins `zod` to an exact version (4.6.6 in 24.2.2), so
+  # without this override zod would only move when the SDK republishes.
+  # The floor is the GHSA-mrhx-c7xc-m3w5 fix (high, memory exhaustion
+  # validating oversized constrained collections), which an older SDK pin
+  # (4.3.6) lacked. Capped at `^4` so a zod major is a deliberate bump.
   zod: '^4.6.6'
   # mermaid 12 declares katex `^0.18.0`, whose newest release, 0.18.11, is
   # deprecated upstream ("accidentally published with breaking changes").
   # Hold mermaid's copy on 0.18.10; drop this once mermaid moves to ^0.19.
   'mermaid>katex': '0.18.10'
+  # @codemirror/view 6.44 breaks four E2E tests: the meta-bind inline
+  # selects in live preview stop rendering past the first one
+  # (e2e/specs/live-preview/meta-bind.spec.ts) and a "/" typed in the
+  # editor does not land as text (e2e/specs/rail-shell.spec.ts). An
+  # override, not just the package.json range, because the other
+  # @codemirror packages ask for `^6` and would pull 6.44 back in. Drop
+  # this with .scratch/npm-deps/issues/01-codemirror-view-6-44.md.
+  '@codemirror/view': '6.43.15'
 
 # Dependencies allowed to run install/build scripts. pnpm 11 (see
 # package.json#packageManager) replaced the v10 `onlyBuiltDependencies`

@@ -1,4 +1,4 @@
-import { TodoistSyncError, type SyncCommand, type TodoistApi } from '@doist/todoist-sdk';
+import { TodoistSyncError, type SyncCommand, type TodoistApi } from '@todoist/sdk';
 import { ask } from '@tauri-apps/plugin-dialog';
 import { call } from '#lib/contracts/ipc.js';
 import type {

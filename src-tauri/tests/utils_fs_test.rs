@@ -605,13 +605,19 @@ const OVER_LIMIT: usize = 1024 * 1024;
 #[cfg(unix)]
 fn run_child(child: &str, dir: &std::path::Path, size_limit: bool) {
 	let limit = if size_limit { "trap '' XFSZ; ulimit -f 1; " } else { "" };
-	let output = std::process::Command::new("sh")
+	let mut command = std::process::Command::new("sh");
+	command
 		.arg("-c")
 		.arg(format!("{limit}exec \"$0\" --exact {child} --ignored"))
 		.arg(std::env::current_exe().unwrap())
-		.env(CHILD_DIR, dir)
-		.output()
-		.unwrap();
+		.env(CHILD_DIR, dir);
+	if size_limit {
+		// Under `cargo llvm-cov` the child writes a coverage profile at exit, and the size
+		// limit cuts it into a file `llvm-profdata merge` rejects, failing the whole report.
+		// The limit does not apply to `/dev/null`, which is not a regular file.
+		command.env("LLVM_PROFILE_FILE", "/dev/null");
+	}
+	let output = command.output().unwrap();
 	let stdout = String::from_utf8_lossy(&output.stdout);
 	// Without "1 passed", a renamed child would match nothing and exit 0.
 	assert!(
