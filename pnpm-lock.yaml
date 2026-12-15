@@ -106,8 +106,8 @@ importers:
         specifier: ^2.14.1
         version: 2.14.1
       '@todoist/sdk':
-        specifier: ^24.2.2
-        version: 24.2.2(type-fest@5.10.0)
+        specifier: ^24.3.0
+        version: 24.3.0(type-fest@5.10.0)
       '@xyflow/svelte':
         specifier: ^1.7.1
         version: 1.7.1(svelte@5.60.2(@typescript-eslint/types@8.58.0))
@@ -990,8 +990,8 @@ packages:
   '@tauri-apps/plugin-updater@2.14.1':
     resolution: {integrity: sha512-Hr7nlBm1wT6xbwzjZ/S36YULazu8MNlj5vvOwMl47fXI7HTa5Bjl1PbDEwVHaZTAKzE1VZsUy35UqnbrQxmYQw==}
 
-  '@todoist/sdk@24.2.2':
-    resolution: {integrity: sha512-JFq+I7qsmq9YIf4d4COpuH80+freSdjWBFHujKtIyzzwtpPMO9bc15G9vwoVWDG9rSZ5zbFgslvEUsbvGH3oOw==}
+  '@todoist/sdk@24.3.0':
+    resolution: {integrity: sha512-2ATZFxEig2WlkR1KiliLYkS1jMPfDlsEvW92OBkV8A6xzmgxY4c8WTKsVQYHz6YjuFqEp5ZuQUJuZYgduhB+GA==}
     engines: {node: '>=24', npm: '>=11'}
     peerDependencies:
       type-fest: ^4.12.0 || ^5.5.0
@@ -3070,7 +3070,7 @@ snapshots:
     dependencies:
       '@tauri-apps/api': 2.13.0
 
-  '@todoist/sdk@24.2.2(type-fest@5.10.0)':
+  '@todoist/sdk@24.3.0(type-fest@5.10.0)':
     dependencies:
       '@doist/sdk-kmp': 0.6.0
       camelcase: 6.3.0

@@ -52,7 +52,7 @@
     "@tauri-apps/plugin-opener": "^2.7.3",
     "@tauri-apps/plugin-process": "^2.4.0",
     "@tauri-apps/plugin-updater": "^2.14.1",
-    "@todoist/sdk": "^24.2.2",
+    "@todoist/sdk": "^24.3.0",
     "@xyflow/svelte": "^1.7.1",
     "bits-ui": "^2.24.0",
     "chart.js": "^4.6.3",
