@@ -1,4 +1,4 @@
-import { revealItemInDir } from '@tauri-apps/plugin-opener';
+import { revealItemsInDir } from '@tauri-apps/plugin-opener';
 import { toast } from 'svelte-sonner';
 import { openFileInEditor } from '#lib/core/editor/editor.service.js';
 import { createFile } from '#lib/core/filesystem/fs.service.js';
@@ -22,7 +22,7 @@ export function toggleWideNotes(): void {
  */
 export async function revealNote(path: string): Promise<void> {
 	try {
-		await revealItemInDir(path);
+		await revealItemsInDir(path);
 	} catch (err) {
 		error('NOTE-ACTION-BAR', 'Reveal in Finder failed:', err);
 		toast.error(`Could not reveal "${basename(path)}" in Finder.`);

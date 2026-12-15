@@ -17,7 +17,7 @@ vi.mock('@tauri-apps/plugin-fs', () => ({
 	copyFile: vi.fn(),
 	readDir: vi.fn(),
 }));
-vi.mock('@tauri-apps/plugin-opener', () => ({ revealItemInDir: vi.fn() }));
+vi.mock('@tauri-apps/plugin-opener', () => ({ revealItemsInDir: vi.fn() }));
 vi.mock('#lib/utils/log.service.js', () => ({ appendLog: vi.fn() }));
 
 import { invoke } from '@tauri-apps/api/core';

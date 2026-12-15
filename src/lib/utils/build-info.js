@@ -11,6 +11,9 @@
  * @property {string} gitHash - Short git sha for the build (e.g. "34158e03").
  * @property {string} commitCount - Commits since the stable tag `pkgVersion`. Only used for nightly and preview builds.
  * @property {ReleaseChannel} channel - Active release channel.
+ * @property {string} [versionOverride] - Full version computed by CI (e.g. the
+ *   Tauri 3 alpha workflow's `X.Y.Z-tauri3-alpha.<count>.<sha>`). Wins over the
+ *   channel rule when non-empty, so the UI shows the same version as the bundle.
  */
 
 /**
@@ -45,7 +48,10 @@
  * @returns {string}
  */
 export function resolveVersion(inputs) {
-	const { pkgVersion, gitHash, commitCount, channel } = inputs;
+	const { pkgVersion, gitHash, commitCount, channel, versionOverride } = inputs;
+	if (versionOverride) {
+		return versionOverride;
+	}
 	if (channel === 'nightly' || channel === 'preview') {
 		if (pkgVersion.includes('-')) {
 			return `${pkgVersion}.${channel}.${commitCount}.${gitHash}`;
@@ -73,7 +79,8 @@ export function resolveVersion(inputs) {
  */
 export function formatBuildInfo(inputs) {
 	const version = resolveVersion(inputs);
-	const shaSegment = inputs.channel === 'stable' ? `(${inputs.gitHash}) ` : '';
+	const hashInVersion = inputs.channel !== 'stable' || !!inputs.versionOverride;
+	const shaSegment = hashInVersion ? '' : `(${inputs.gitHash}) `;
 	return `${version} ${shaSegment}(${inputs.buildTime})`;
 }
 
@@ -104,7 +111,7 @@ export function parseReleaseChannel(value) {
  * `dev` is not a release channel: it marks a run from the Vite dev server, which
  * the updater never targets, so it stays out of `ReleaseChannel`.
  *
- * @param {ReleaseChannel | 'dev'} channel
+ * @param {ReleaseChannel | 'alpha' | 'dev'} channel
  * @returns {string}
  */
 export function channelLabel(channel) {
@@ -164,4 +171,17 @@ export function parseChangelog(gitLogOutput) {
 export function changelogBaseCommand(pkgVersion) {
 	const exclude = pkgVersion.includes('-') ? '' : " --exclude '*-*'";
 	return `git describe --tags --abbrev=0 --match '[0-9]*'${exclude} HEAD^`;
+}
+
+/**
+ * Badge label for a build: `ALPHA` when the version is an alpha prerelease
+ * (the Tauri 3 alpha builds run on the stable updater channel, so the channel
+ * alone would label them STABLE), otherwise the channel label.
+ *
+ * @param {ReleaseChannel} channel
+ * @param {string} version - Resolved version string (see `resolveVersion`).
+ * @returns {string}
+ */
+export function buildLabel(channel, version) {
+	return /-(.*[.-])?alpha([.-]|$)/.test(version) ? 'ALPHA' : channelLabel(channel);
 }

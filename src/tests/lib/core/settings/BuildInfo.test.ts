@@ -10,9 +10,11 @@ describe('BuildInfo chip', () => {
 	let component: Record<string, unknown> | null = null;
 
 	/** Mounts the widget for a build and returns its chip element. */
-	function renderChip(opts: { dev: boolean; channel: 'stable' | 'nightly' | 'preview' }): HTMLElement {
+	function renderChip(opts: { dev: boolean; channel: 'stable' | 'nightly' | 'preview'; badge?: string }): HTMLElement {
 		vi.stubEnv('DEV', opts.dev);
 		globals.__APP_CHANNEL__ = opts.channel;
+		if (opts.badge === undefined) delete globals.__BUILD_BADGE__;
+		else globals.__BUILD_BADGE__ = opts.badge;
 		const target = document.body.appendChild(document.createElement('div'));
 		component = mount(BuildInfo, { target });
 		flushSync();
@@ -36,6 +38,18 @@ describe('BuildInfo chip', () => {
 		expect(renderChip({ dev: false, channel: 'nightly' }).textContent).toBe('NIGHTLY');
 		cleanup();
 		expect(renderChip({ dev: false, channel: 'preview' }).textContent).toBe('PREVIEW');
+	});
+
+	it('labels an alpha build ALPHA although it ships on the stable channel', () => {
+		const chip = renderChip({ dev: false, channel: 'stable', badge: 'ALPHA' });
+
+		expect(chip.textContent).toBe('ALPHA');
+		expect(chip.classList).toContain('bg-type-orange/20');
+		expect(chip.classList).toContain('text-type-orange-tint-fg');
+	});
+
+	it('labels a build by its channel when the badge define is not ALPHA', () => {
+		expect(renderChip({ dev: false, channel: 'nightly', badge: 'NIGHTLY' }).textContent).toBe('NIGHTLY');
 	});
 
 	it('labels a dev server run as DEV whatever the channel define says', () => {

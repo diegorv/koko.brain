@@ -37,9 +37,9 @@ function permissionScope(identifier: string): string[] {
 	return permission?.allow.map((a) => a.path) ?? [];
 }
 
-/** The path globs of the `fs:allow-read-text-file` permission. */
+/** The path globs of the `fs:allow-read-file` permission. */
 function fsReadScope(): string[] {
-	return permissionScope('fs:allow-read-text-file');
+	return permissionScope('fs:allow-read-file');
 }
 
 /** The globs of `app.security.assetProtocol.scope`. */
@@ -126,11 +126,12 @@ describe('plugin-fs imports are granted', () => {
 		mkdir: 'fs:allow-mkdir',
 		readDir: 'fs:allow-read-dir',
 		readFile: 'fs:allow-read-file',
-		readTextFile: 'fs:allow-read-text-file',
+		// Tauri 3: the text helpers call `read_file` / `write_file`.
+		readTextFile: 'fs:allow-read-file',
 		remove: 'fs:allow-remove',
 		rename: 'fs:allow-rename',
 		stat: 'fs:allow-stat',
-		writeTextFile: 'fs:allow-write-text-file',
+		writeTextFile: 'fs:allow-write-file',
 	};
 
 	/** A static named import from `@tauri-apps/plugin-fs`, capturing the braces' contents. */
@@ -209,8 +210,7 @@ describe('plugin-fs imports are granted', () => {
 		expect(missing).toEqual([]);
 	});
 
-	it('scopes fs:allow-read-file exactly like fs:allow-read-text-file', () => {
-		expect(permissionScope('fs:allow-read-file')).toEqual(permissionScope('fs:allow-read-text-file'));
+	it('scopes fs:allow-read-file to the vault roots and their .kokobrain folders', () => {
 		expect(permissionScope('fs:allow-read-file')).toEqual([
 			'$DOCUMENT/kokobrain-vaults/**',
 			'$DOCUMENT/kokobrain-vaults/**/.kokobrain/**',

@@ -19,7 +19,7 @@ vi.mock('@tauri-apps/plugin-fs', () => ({
 	copyFile: vi.fn(),
 	readDir: vi.fn(),
 }));
-vi.mock('@tauri-apps/plugin-opener', () => ({ revealItemInDir: vi.fn() }));
+vi.mock('@tauri-apps/plugin-opener', () => ({ revealItemsInDir: vi.fn() }));
 vi.mock('@tauri-apps/plugin-dialog', () => ({ ask: vi.fn() }));
 vi.mock('svelte-sonner', () => ({ toast: { error: vi.fn(), success: vi.fn() } }));
 vi.mock('#lib/core/editor/editor.service.js', () => ({

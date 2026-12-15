@@ -21,3 +21,6 @@ declare const __CHANGELOG__: {
 	since: string;
 	commits: { sha: string; subject: string }[];
 } | null;
+
+/** Badge text for this build (`STABLE`, `NIGHTLY`, `PREVIEW` or `ALPHA`), injected by Vite. */
+declare const __BUILD_BADGE__: string;
