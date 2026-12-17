@@ -54,7 +54,7 @@
     "@tauri-apps/plugin-updater": "^2.14.1",
     "@todoist/sdk": "^24.3.0",
     "@xyflow/svelte": "^1.7.1",
-    "bits-ui": "^2.24.0",
+    "bits-ui": "^2.24.1",
     "chart.js": "^4.6.3",
     "clsx": "^2.1.1",
     "d3-drag": "^3.0.1",
