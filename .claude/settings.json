@@ -3,7 +3,7 @@
     "relay-lite": {
       "source": {
         "source": "github",
-        "repo": "diegorv/agent-relay-lite"
+        "repo": "diegorv/private-koko.agent-relay-lite"
       }
     }
   },
